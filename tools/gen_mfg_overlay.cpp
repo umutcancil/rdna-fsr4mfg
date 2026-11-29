@@ -116,20 +116,20 @@ int main(int argc, char** argv) {
 cbuffer OverlayCB : register(b0) {
     uint  panelW;
     uint  panelH;
-    uint  activeMult;
+    uint  selectedMode; // 0=DFG, 2=2X, 3=3X, 4=4X
     uint  compactMode;
     uint  transferMode;
     uint  numRows;
-    uint  bgraSwap;
-    uint  pad0;
-    uint4 textPacked[20];
+    uint  selectedRow;  // 0=MODE, 1=VRR, 2=DFG_TARGET
+    uint  activeMult;   // 2, 3, or 4 (live scale when DFG active)
+    uint4 textPacked[30]; // 480 bytes = 10 rows x 48 chars
 };
 RWTexture2D<float4> g_patch : register(u0);
 )HLSL";
     hlsl += buildFontTable();
     hlsl += R"HLSL(
 uint getChar(uint row, uint col) {
-    uint idx = row * 44u + col;
+    uint idx = row * 48u + col;
     uint wordIdx = idx >> 2u;
     uint byteShift = (idx & 3u) * 8u;
     uint4 vec = textPacked[wordIdx >> 2u];
@@ -171,13 +171,14 @@ void main(uint3 tid : SV_DispatchThreadID) {
 
     bool isBorder  = (x < 2u || y < 2u || x + 2u >= panelW || y + 2u >= panelH);
     bool isHeader  = (compactMode == 0u && y >= 2u && y < 30u);
-    bool isDivider = (compactMode == 0u && (y == 30u || y == 148u));
+    bool isDivider = (compactMode == 0u && (y == 30u || y == 116u || y == 196u));
 
-    float3 accent = (activeMult == 2u) ? float3(0.20f, 0.72f, 0.98f)
-                  : ((activeMult == 3u) ? float3(0.18f, 0.90f, 0.58f)
-                                        : float3(0.98f, 0.68f, 0.18f));
+    float3 accent = (selectedMode == 0u) ? float3(0.76f, 0.40f, 0.98f)
+                  : ((selectedMode == 2u) ? float3(0.20f, 0.72f, 0.98f)
+                  : ((selectedMode == 3u) ? float3(0.18f, 0.90f, 0.58f)
+                                          : float3(0.98f, 0.68f, 0.18f)));
     float3 cardCol = isHeader ? float3(0.06f, 0.14f, 0.22f) : float3(0.04f, 0.06f, 0.09f);
-    float  cardAlpha = isHeader ? 0.92f : 0.85f;
+    float  cardAlpha = isHeader ? 0.92f : 0.86f;
 
     if (isBorder) {
         cardCol = accent;
@@ -187,16 +188,33 @@ void main(uint3 tid : SV_DispatchThreadID) {
         cardAlpha = 0.85f;
     }
 
-    // Exact pill alignment for "MODE:  [ 2X ] [ 3X ] [ 4X ]" (startX=12, pitch=12 px/char)
-    // "[ 2X ]" = cols 7..12 -> x = 96..166; "[ 3X ]" = cols 14..19 -> x = 180..250; "[ 4X ]" = cols 21..26 -> x = 264..334
-    if (compactMode == 0u && y >= 37u && y < 61u) {
-        uint pillX0 = (activeMult == 2u) ? 92u : ((activeMult == 3u) ? 176u : 260u);
-        uint pillX1 = pillX0 + 78u;
+    // Highlight currently focused interactive row (selectedRow: 0=MODE, 1=VRR, 2=DFG_TARGET)
+    if (compactMode == 0u && !isBorder) {
+        uint hlY0 = (selectedRow == 0u) ? 34u : ((selectedRow == 1u) ? 62u : 88u);
+        uint hlY1 = hlY0 + 24u;
+        if (y >= hlY0 && y < hlY1 && x >= 4u && x + 4u < panelW) {
+            if (x < 8u) {
+                cardCol = accent;
+                cardAlpha = 0.96f;
+            } else {
+                cardCol = float3(0.09f, 0.15f, 0.22f);
+                cardAlpha = 0.90f;
+            }
+        }
+    }
+
+    // Exact pill alignment for "MODE: [DFG] [2X] [3X] [4X]" (startX=14, pitch=12 px/char)
+    // "[DFG]" cols 6..10 -> 86..146; "[2X]" cols 12..15 -> 158..206; "[3X]" cols 17..20 -> 218..266; "[4X]" cols 22..25 -> 278..326
+    if (compactMode == 0u && y >= 35u && y < 57u) {
+        uint pillX0 = (selectedMode == 0u) ? 82u : ((selectedMode == 2u) ? 154u : ((selectedMode == 3u) ? 214u : 274u));
+        uint pillW  = (selectedMode == 0u) ? 66u : 54u;
+        uint pillX1 = pillX0 + pillW;
         if (x >= pillX0 && x < pillX1) {
-            bool pb = (x == pillX0 || x + 1u == pillX1 || y == 37u || y == 60u);
-            float3 ac = (activeMult == 2u) ? float3(0.10f, 0.52f, 0.82f)
-                      : ((activeMult == 3u) ? float3(0.08f, 0.62f, 0.38f)
-                                            : float3(0.80f, 0.44f, 0.08f));
+            bool pb = (x == pillX0 || x + 1u == pillX1 || y == 35u || y == 56u);
+            float3 ac = (selectedMode == 0u) ? float3(0.48f, 0.20f, 0.72f)
+                      : ((selectedMode == 2u) ? float3(0.10f, 0.52f, 0.82f)
+                      : ((selectedMode == 3u) ? float3(0.08f, 0.62f, 0.38f)
+                                              : float3(0.80f, 0.44f, 0.08f)));
             cardCol = pb ? float3(0.95f, 0.98f, 1.0f) : ac;
             cardAlpha = 0.96f;
         }
@@ -207,18 +225,21 @@ void main(uint3 tid : SV_DispatchThreadID) {
     uint rowIdx = 99u;
     uint rowY0 = 0u;
     uint charScale = 2u;
-    uint startX = 12u;
+    uint startX = 14u;
 
     if (compactMode != 0u) {
         if (y >= 9u && y < 23u) { rowIdx = 0u; rowY0 = 9u; charScale = 2u; startX = 12u; }
     } else {
         if      (y >=   9u && y <  23u) { rowIdx = 0u; rowY0 =   9u; charScale = 2u; }
-        else if (y >=  42u && y <  56u) { rowIdx = 1u; rowY0 =  42u; charScale = 2u; }
-        else if (y >=  72u && y <  86u) { rowIdx = 2u; rowY0 =  72u; charScale = 2u; }
-        else if (y >=  96u && y < 110u) { rowIdx = 3u; rowY0 =  96u; charScale = 2u; }
-        else if (y >= 120u && y < 134u) { rowIdx = 4u; rowY0 = 120u; charScale = 2u; }
-        else if (y >= 156u && y < 163u) { rowIdx = 5u; rowY0 = 156u; charScale = 1u; }
-        else if (y >= 169u && y < 176u) { rowIdx = 6u; rowY0 = 169u; charScale = 1u; }
+        else if (y >=  39u && y <  53u) { rowIdx = 1u; rowY0 =  39u; charScale = 2u; }
+        else if (y >=  67u && y <  81u) { rowIdx = 2u; rowY0 =  67u; charScale = 2u; }
+        else if (y >=  93u && y < 107u) { rowIdx = 3u; rowY0 =  93u; charScale = 2u; }
+        else if (y >= 124u && y < 138u) { rowIdx = 4u; rowY0 = 124u; charScale = 2u; }
+        else if (y >= 148u && y < 162u) { rowIdx = 5u; rowY0 = 148u; charScale = 2u; }
+        else if (y >= 172u && y < 186u) { rowIdx = 6u; rowY0 = 172u; charScale = 2u; }
+        else if (y >= 204u && y < 211u) { rowIdx = 7u; rowY0 = 204u; charScale = 1u; }
+        else if (y >= 218u && y < 225u) { rowIdx = 8u; rowY0 = 218u; charScale = 1u; }
+        else if (y >= 232u && y < 239u) { rowIdx = 9u; rowY0 = 232u; charScale = 1u; }
     }
 
     if (rowIdx < numRows && x >= startX) {
@@ -227,12 +248,12 @@ void main(uint3 tid : SV_DispatchThreadID) {
         uint col = relX / pitch;
         uint subX = (relX % pitch) / charScale;
         uint subY = (y - rowY0) / charScale;
-        if (col < 44u && subX < 5u && subY < 7u) {
+        if (col < 48u && subX < 5u && subY < 7u) {
             uint ch = getChar(rowIdx, col);
             if (sampleGlyph(ch, subX, subY)) {
                 float3 textCol = float3(0.96f, 0.98f, 1.0f);
                 if (compactMode == 0u && rowIdx == 0u) textCol = accent;
-                else if (compactMode == 0u && rowIdx >= 5u) textCol = float3(0.72f, 0.80f, 0.88f);
+                else if (compactMode == 0u && rowIdx >= 7u) textCol = float3(0.72f, 0.80f, 0.88f);
                 outRgb = encodeOutput(textCol);
             }
         }

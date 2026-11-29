@@ -16,8 +16,9 @@ An open-source DirectX 12 runtime wrapper, local shader transpilation pipeline, 
 | :--- | :--- |
 | **RDNA 3 Hardware FP16 WMMA** | Lossless OCP FP8 E4M3FN → IEEE 754 FP16 shadow island (`pass156..186`), 27 hand-optimized zero-`alloca` HW-WMMA kernels, and occupancy-tuned fused FasterNet passes (`~1.89–2.01 ms` @ 1440p on RX 7800 XT). |
 | **RDNA 2 Pure SM 6.6 Backend** | Automated DXIL→HLSL Software-WMMA transpiler + 32-wide scalar-SMEM `dot2add` kernels (`93` compressed shaders via native Windows XPRESS-HUFF) for RX 6000 GPUs. |
-| **Multi-Frame Generation (`2× / 3× / 4×`)** | Parametric optical-flow `pass190(t)` synthesis (`t = 0.25, 0.33, 0.50, 0.67, 0.75`) generating `1`, `2`, or `3` intermediate frames per base frame with live mode switching. |
-| **Uniform `1/N` Frame Pacing** | Runtime patch across all **5/5** compiled SwapChain pacer copies in FSR 4.0.2 (`2×: 1/2+1/2`, `3×: 1/3+2/3`, `4×: 1/4+3/4`) plus zero-stall instant 10-frame ring reset on mode changes and automatic VRR-safe base FPS capping. |
+| **Dynamic MFG (`DFG`) & Fixed `2×/3×/4×`** | Parametric optical-flow `pass190(t)` synthesis (`t = 0.25, 0.33, 0.50, 0.67, 0.75`) with **Dynamic MFG (`DFG`)** that automatically scales `2× ↔ 3× ↔ 4×` to fill your VRR ceiling (or custom target FPS) at `~0.00 ms` jitter. |
+| **Auto / Manual Monitor-Hz VRR Cap** | Automatically syncs to the active desktop/game monitor's live refresh rate (Hz) every second, with live `[Home]` menu toggle to uncheck Auto and type/adjust a manual Hz cap (`30–500 Hz`). |
+| **Uniform `1/N` Frame Pacing** | Runtime patch across all **5/5** compiled SwapChain pacer copies in FSR 4.0.2 (`2×: 1/2+1/2`, `3×: 1/3+2/3`, `4×: 1/4+3/4`) plus zero-stall instant 10-frame ring reset on mode changes. |
 | **AMD Anti-Lag 2 Interop** | Tags extra `G1`/`G2` interpolated presents using AMD's SwapChain PrivateData interface (`INTERPOLATED 0x0C`) so Anti-Lag 2 maintains exact `1:1` real-frame accounting in `3×/4×` modes. |
 | **Zero-Dependency DX12 Overlay** | Built-in CS 6.6 compute overlay (`Home` key) with live FPS, base/output frametime, jitter telemetry, SDR/HDR10/scRGB transfer encoding, and instant INI auto-save. |
 | **Windows 10 & 11 + Safe Guards** | Unlocks Windows 10 support, verifies `_orig.dll` via `bcrypt.dll` SHA-256, and includes a clean `>4K` fallback guard and safe SwapChain teardown. |
@@ -47,9 +48,12 @@ For RX 7800 XT 1440p benchmarks comparing FSR 4.0.2 MLFG vs FSR 3.1.6, see [docs
 
 | Key | Action |
 | :--- | :--- |
-| **`Home`** | Show / hide the Multi-Frame Generation overlay menu |
-| **`←` / `→`** or **`2` / `3` / `4`** | Switch live between `2×`, `3×`, and `4×` (when menu is open) |
-| **`F9` / `F10` / `F11`** | Direct hotkeys for `2×` / `3×` / `4×` (auto-saved to `rdna3_mlfg.ini`) |
+| **`Home`** | Show / hide the interactive Dynamic MFG overlay menu |
+| **`↑` / `↓`** | Select menu row (`MODE` / `VRR CAP` / `DFG TARGET`) |
+| **`←` / `→`** | Switch mode (`DFG / 2× / 3× / 4×`) or adjust manual Hz / target FPS (`Shift` for fast/fine step) |
+| **`Space` / `Enter`** | Toggle **`[X] AUTO`** vs **`[ ] MANUAL`** checkboxes (VRR Cap Hz or DFG Target FPS) |
+| **`0–9` / `Backspace`** | Type exact manual monitor Hz (`30–500`) or manual DFG target FPS (`40–500`) directly |
+| **`F12` / `F9` / `F10` / `F11`** | Direct global hotkeys for **`DFG`** / **`2×`** / **`3×`** / **`4×`** (auto-saved to `rdna3_mlfg.ini`) |
 | **`F8`** | Toggle compact status badge |
 
 ---

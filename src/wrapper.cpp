@@ -425,13 +425,30 @@ static void ensureLoaded() {
         if (g_cfgTargetBaseFps < 0) g_cfgTargetBaseFps = 0;
         if (g_cfgTargetBaseFps > 360) g_cfgTargetBaseFps = 360;
 
+        mfg::OverlaySettings initOverlayCfg{};
+        initOverlayCfg.selectedMode = g_cfgFrameGenMultiplier;
+        {
+            char modeBuf[32] = {};
+            if (GetPrivateProfileStringA("Settings", "FrameGenMode", "", modeBuf, sizeof(modeBuf), iniPath.c_str()) > 0) {
+                if (_stricmp(modeBuf, "DFG") == 0 || _stricmp(modeBuf, "0") == 0) {
+                    initOverlayCfg.selectedMode = mfg::MODE_DFG;
+                } else {
+                    int m = atoi(modeBuf);
+                    if (m >= 2 && m <= 4) initOverlayCfg.selectedMode = m;
+                }
+            }
+        }
+        initOverlayCfg.vrrAuto      = g_cfgAutoVrrCap;
+        initOverlayCfg.vrrManualHz  = std::clamp(readIntEnvOrIni("MLFG_MANUAL_VRR_HZ", iniPath.c_str(), "ManualVrrHz", 144), 30, 500);
+        initOverlayCfg.dfgAuto      = readBoolEnvOrIni("MLFG_DFG_AUTO", iniPath.c_str(), "DfgAuto", true);
+        initOverlayCfg.dfgTargetFps = std::clamp(readIntEnvOrIni("MLFG_DFG_TARGET_FPS", iniPath.c_str(), "DfgTargetFps", 180), 40, 500);
+
         QueryPerformanceFrequency(&g_qpcFreq);
         if (g_cfgEnablePacingStats) {
             g_pacingDtMs.reserve(30000);
         }
-        // Enable 1 ms Windows timer resolution so live 3x/4x sub-frame Hybrid Sleep+Spin pacer is sub-0.1 ms accurate!
+        // Enable 1 ms Windows timer resolution so live DFG/3x/4x sub-frame Hybrid Sleep+Spin pacer is sub-0.1 ms accurate!
         initWinmmHighResTimer();
-        mfg::initEngine(logMsg, iniPath, g_cfgFrameGenMultiplier, g_cfgAutoVrrCap);
 
         g_dllDir = dir;
         char localApp[MAX_PATH] = {};
@@ -447,10 +464,11 @@ static void ensureLoaded() {
                 g_logLocal = fopen(localLog.c_str(), "w");
             }
         }
+        mfg::initEngine(logMsg, iniPath, initOverlayCfg);
 
         char exePath[MAX_PATH] = {};
         GetModuleFileNameA(nullptr, exePath, MAX_PATH);
-        const char* kBanner = "v1.3.1-RDNA-MLFG-MFG";
+        const char* kBanner = "v1.4.0-RDNA-MLFG-MFG";
         logMsg("[RDNA3-MLFG] %s Initializing (pid=%lu exe=%s dir=%s scratchTarget=%llu B)\n",
             kBanner, (unsigned long)GetCurrentProcessId(), exePath, dir.c_str(), (unsigned long long)NEW_SCRATCH_SIZE);
         logMsg("[RDNA3-MLFG] Config: FrameGenMultiplier=%dx AutoVrrCap=%d ForceSyncPacing=%d TargetBaseFps=%d EnablePacingStats=%d DebugPacingLines=%d ForceRDNA2=%d AllowAbove4K=%d DisableLog=%d (ini=%s)\n",

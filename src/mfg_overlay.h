@@ -1,6 +1,6 @@
 #pragma once
-// Zero-dependency DX12 Compute In-Game Overlay for Multi-Frame Generation (2x / 3x / 4x)
-// Renders a crisp dark-glass HUD panel onto ANY DXGI SwapChain backbuffer via a small 384x192 CopyTextureRegion patch.
+// Zero-dependency DX12 Compute In-Game Overlay for Dynamic Multi-Frame Generation (DFG / 2x / 3x / 4x)
+// Renders a crisp dark-glass interactive HUD onto ANY DXGI SwapChain backbuffer via a 448x256 CopyTextureRegion patch.
 // Supports SDR (RGBA8/BGRA8), HDR10 PQ (R10G10B10A2), and scRGB Linear (RGBA16F).
 
 #include <windows.h>
@@ -17,33 +17,51 @@
 
 namespace mfg {
 
-static constexpr UINT OVERLAY_MAX_W = 384;
-static constexpr UINT OVERLAY_MAX_H = 192;
+static constexpr UINT OVERLAY_MAX_W = 448;
+static constexpr UINT OVERLAY_MAX_H = 256;
 static constexpr UINT OVERLAY_POS_X = 24;
 static constexpr UINT OVERLAY_POS_Y = 24;
+
+// Mode constants: 0 = Dynamic MFG (DFG), 2 = Fixed 2X, 3 = Fixed 3X, 4 = Fixed 4X
+static constexpr int MODE_DFG = 0;
+
+struct OverlaySettings {
+    int  selectedMode = 2;    // 0=DFG, 2=2X, 3=3X, 4=4X
+    bool vrrAuto      = true; // true = sync to active monitor Hz, false = manual Hz
+    int  vrrManualHz  = 144;  // manual monitor Hz (30..500)
+    bool dfgAuto      = true; // true = fill VRR cap with 0.00ms jitter, false = manual target FPS
+    int  dfgTargetFps = 180;  // manual DFG target output FPS (40..500)
+};
 
 struct OverlayCB {
     uint32_t panelW;
     uint32_t panelH;
-    uint32_t activeMult;
+    uint32_t selectedMode; // 0=DFG, 2=2X, 3=3X, 4=4X
     uint32_t compactMode;
     uint32_t transferMode;
     uint32_t numRows;
-    uint32_t bgraSwap;
-    uint32_t pad0;
-    uint32_t textPacked[80]; // 20 x uint4 = 320 bytes (>= 7 rows * 44 chars = 308 bytes)
+    uint32_t selectedRow;  // 0=MODE, 1=VRR, 2=DFG_TARGET
+    uint32_t activeMult;   // 2, 3, or 4
+    uint32_t textPacked[120]; // 30 x uint4 = 480 bytes (10 rows x 48 chars)
 };
 
 class OverlayRenderer {
 public:
     bool m_menuOpen = false;
     bool m_compactBadge = false;
+    int  m_selectedRow = 0; // 0 = MODE, 1 = VRR CAP, 2 = DFG TARGET
     uint64_t m_toastUntilTick = 0;
 
+    // Numeric typing buffer for manual Hz / manual DFG Target FPS
+    bool m_isTyping = false;
+    int  m_typingVal = 0;
+    int  m_typingDigits = 0;
+
     // Hotkey edge-trigger state
-    bool m_prevIns = false, m_prevHome = false, m_prevLeft = false, m_prevRight = false;
-    bool m_prevF8 = false, m_prevF9 = false, m_prevF10 = false, m_prevF11 = false;
-    bool m_prevKey2 = false, m_prevKey3 = false, m_prevKey4 = false;
+    bool m_prevHome = false, m_prevLeft = false, m_prevRight = false, m_prevUp = false, m_prevDown = false;
+    bool m_prevSpace = false, m_prevEnter = false, m_prevBksp = false;
+    bool m_prevF8 = false, m_prevF9 = false, m_prevF10 = false, m_prevF11 = false, m_prevF12 = false;
+    bool m_prevDigit[10] = {};
 
     void releaseGpu() {
         if (m_patchTex)  { m_patchTex->Release();  m_patchTex = nullptr; }
@@ -55,9 +73,9 @@ public:
         m_patchFmt = DXGI_FORMAT_UNKNOWN;
     }
 
-    // Poll hotkeys once per base/present frame (only when this game process owns the foreground window!)
-    // Returns true if multiplier changed.
-    bool pollInput(HWND gameHwnd, int& inoutMult) {
+    // Poll hotkeys once per base frame (only when this game process owns the foreground window).
+    // Returns true if any setting in `cfg` changed (caller should apply & save to INI).
+    bool pollInput(HWND gameHwnd, OverlaySettings& cfg, int detectedMonHz) {
         HWND fg = GetForegroundWindow();
         if (fg) {
             DWORD fgPid = 0;
@@ -73,40 +91,188 @@ public:
             return trig;
         };
 
+        auto commitTyping = [&](bool& changed) {
+            if (!m_isTyping) return;
+            if (m_typingDigits > 0) {
+                if (m_selectedRow == 1 && !cfg.vrrAuto) {
+                    int clamped = std::clamp(m_typingVal, 30, 500);
+                    if (cfg.vrrManualHz != clamped) { cfg.vrrManualHz = clamped; changed = true; }
+                } else if (m_selectedRow == 2 && !cfg.dfgAuto) {
+                    int clamped = std::clamp(m_typingVal, 40, 500);
+                    if (cfg.dfgTargetFps != clamped) { cfg.dfgTargetFps = clamped; changed = true; }
+                }
+            }
+            m_isTyping = false;
+            m_typingVal = 0;
+            m_typingDigits = 0;
+        };
+
+        bool changed = false;
+
         if (rising(VK_HOME, m_prevHome)) {
+            if (m_menuOpen) commitTyping(changed);
             m_menuOpen = !m_menuOpen;
         }
         if (rising(VK_F8, m_prevF8)) {
             m_compactBadge = !m_compactBadge;
         }
 
-        int newMult = inoutMult;
-        // Global quick-switch hotkeys (work even with menu closed, showing 2.5s toast!)
-        if (rising(VK_F9,  m_prevF9))  newMult = 2;
-        if (rising(VK_F10, m_prevF10)) newMult = 3;
-        if (rising(VK_F11, m_prevF11)) newMult = 4;
-
-        // Menu-open navigation keys
-        if (m_menuOpen) {
-            if (rising(VK_LEFT,  m_prevLeft))  newMult = (inoutMult > 2) ? (inoutMult - 1) : 4;
-            if (rising(VK_RIGHT, m_prevRight)) newMult = (inoutMult < 4) ? (inoutMult + 1) : 2;
-            if (rising('2', m_prevKey2)) newMult = 2;
-            if (rising('3', m_prevKey3)) newMult = 3;
-            if (rising('4', m_prevKey4)) newMult = 4;
-        } else {
-            m_prevLeft = (GetAsyncKeyState(VK_LEFT) & 0x8000) != 0;
-            m_prevRight = (GetAsyncKeyState(VK_RIGHT) & 0x8000) != 0;
-            m_prevKey2 = (GetAsyncKeyState('2') & 0x8000) != 0;
-            m_prevKey3 = (GetAsyncKeyState('3') & 0x8000) != 0;
-            m_prevKey4 = (GetAsyncKeyState('4') & 0x8000) != 0;
-        }
-
-        if (newMult != inoutMult) {
-            inoutMult = newMult;
+        // Global quick-switch hotkeys (work even with menu closed, showing 2.8s toast)
+        int quickMode = cfg.selectedMode;
+        if (rising(VK_F12, m_prevF12)) quickMode = MODE_DFG;
+        if (rising(VK_F9,  m_prevF9))  quickMode = 2;
+        if (rising(VK_F10, m_prevF10)) quickMode = 3;
+        if (rising(VK_F11, m_prevF11)) quickMode = 4;
+        if (quickMode != cfg.selectedMode) {
+            cfg.selectedMode = quickMode;
+            changed = true;
             m_toastUntilTick = GetTickCount64() + 2800ULL;
-            return true;
         }
-        return false;
+
+        if (m_menuOpen) {
+            bool shiftHeld = ((GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0);
+
+            if (rising(VK_UP, m_prevUp)) {
+                commitTyping(changed);
+                m_selectedRow = (m_selectedRow + 2) % 3;
+            }
+            if (rising(VK_DOWN, m_prevDown)) {
+                commitTyping(changed);
+                m_selectedRow = (m_selectedRow + 1) % 3;
+            }
+
+            bool trigLeft  = rising(VK_LEFT,   m_prevLeft);
+            bool trigRight = rising(VK_RIGHT,  m_prevRight);
+            bool trigSpace = rising(VK_SPACE,  m_prevSpace);
+            bool trigEnter = rising(VK_RETURN, m_prevEnter);
+            bool trigBksp  = rising(VK_BACK,   m_prevBksp);
+
+            // Detect digit presses (top row '0'-'9' OR Numpad 0-9)
+            int pressedDigit = -1;
+            for (int d = 0; d <= 9; d++) {
+                bool down = ((GetAsyncKeyState('0' + d) & 0x8000) != 0) ||
+                            ((GetAsyncKeyState(VK_NUMPAD0 + d) & 0x8000) != 0);
+                if (down && !m_prevDigit[d]) pressedDigit = d;
+                m_prevDigit[d] = down;
+            }
+
+            if (m_selectedRow == 0) {
+                // Row 0: MODE [DFG] [2X] [3X] [4X]
+                static const int kOrder[4] = { MODE_DFG, 2, 3, 4 };
+                int curIdx = 1;
+                for (int i = 0; i < 4; i++) if (kOrder[i] == cfg.selectedMode) curIdx = i;
+                if (trigLeft) {
+                    cfg.selectedMode = kOrder[(curIdx + 3) % 4];
+                    changed = true;
+                } else if (trigRight) {
+                    cfg.selectedMode = kOrder[(curIdx + 1) % 4];
+                    changed = true;
+                }
+                if (pressedDigit == 1) { cfg.selectedMode = MODE_DFG; changed = true; }
+                else if (pressedDigit == 2) { cfg.selectedMode = 2; changed = true; }
+                else if (pressedDigit == 3) { cfg.selectedMode = 3; changed = true; }
+                else if (pressedDigit == 4) { cfg.selectedMode = 4; changed = true; }
+            } else if (m_selectedRow == 1) {
+                // Row 1: VRR CAP ([X] AUTO vs [ ] MAN <Hz>)
+                if (trigSpace || (trigEnter && !m_isTyping)) {
+                    cfg.vrrAuto = !cfg.vrrAuto;
+                    if (!cfg.vrrAuto && cfg.vrrManualHz < 30 && detectedMonHz >= 30) {
+                        cfg.vrrManualHz = detectedMonHz;
+                    }
+                    m_isTyping = false; m_typingVal = 0; m_typingDigits = 0;
+                    changed = true;
+                } else if (trigEnter && m_isTyping) {
+                    commitTyping(changed);
+                } else if (!cfg.vrrAuto) {
+                    int step = shiftHeld ? 10 : 1;
+                    if (trigLeft) {
+                        m_isTyping = false; m_typingDigits = 0;
+                        cfg.vrrManualHz = std::clamp(cfg.vrrManualHz - step, 30, 500);
+                        changed = true;
+                    } else if (trigRight) {
+                        m_isTyping = false; m_typingDigits = 0;
+                        cfg.vrrManualHz = std::clamp(cfg.vrrManualHz + step, 30, 500);
+                        changed = true;
+                    }
+                    if (pressedDigit >= 0) {
+                        if (!m_isTyping) { m_isTyping = true; m_typingVal = 0; m_typingDigits = 0; }
+                        if (m_typingDigits < 3) {
+                            m_typingVal = m_typingVal * 10 + pressedDigit;
+                            m_typingDigits++;
+                            if (m_typingVal >= 30 && m_typingVal <= 500) {
+                                cfg.vrrManualHz = m_typingVal;
+                                changed = true;
+                            }
+                        }
+                    } else if (trigBksp && m_isTyping) {
+                        m_typingVal /= 10;
+                        if (m_typingDigits > 0) m_typingDigits--;
+                        if (m_typingDigits == 0) m_isTyping = false;
+                        else if (m_typingVal >= 30 && m_typingVal <= 500) {
+                            cfg.vrrManualHz = m_typingVal;
+                            changed = true;
+                        }
+                    }
+                }
+            } else if (m_selectedRow == 2) {
+                // Row 2: DFG TARGET ([X] AUTO FILL VRR vs [ ] TGT <FPS>)
+                if (trigSpace || (trigEnter && !m_isTyping)) {
+                    cfg.dfgAuto = !cfg.dfgAuto;
+                    m_isTyping = false; m_typingVal = 0; m_typingDigits = 0;
+                    changed = true;
+                } else if (trigEnter && m_isTyping) {
+                    commitTyping(changed);
+                } else if (!cfg.dfgAuto) {
+                    int step = shiftHeld ? 1 : 5;
+                    if (trigLeft) {
+                        m_isTyping = false; m_typingDigits = 0;
+                        cfg.dfgTargetFps = std::clamp(cfg.dfgTargetFps - step, 40, 500);
+                        changed = true;
+                    } else if (trigRight) {
+                        m_isTyping = false; m_typingDigits = 0;
+                        cfg.dfgTargetFps = std::clamp(cfg.dfgTargetFps + step, 40, 500);
+                        changed = true;
+                    }
+                    if (pressedDigit >= 0) {
+                        if (!m_isTyping) { m_isTyping = true; m_typingVal = 0; m_typingDigits = 0; }
+                        if (m_typingDigits < 3) {
+                            m_typingVal = m_typingVal * 10 + pressedDigit;
+                            m_typingDigits++;
+                            if (m_typingVal >= 40 && m_typingVal <= 500) {
+                                cfg.dfgTargetFps = m_typingVal;
+                                changed = true;
+                            }
+                        }
+                    } else if (trigBksp && m_isTyping) {
+                        m_typingVal /= 10;
+                        if (m_typingDigits > 0) m_typingDigits--;
+                        if (m_typingDigits == 0) m_isTyping = false;
+                        else if (m_typingVal >= 40 && m_typingVal <= 500) {
+                            cfg.dfgTargetFps = m_typingVal;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        } else {
+            // Keep edge trackers synced while menu closed so opening menu never fires stale presses
+            m_prevLeft  = (GetAsyncKeyState(VK_LEFT)   & 0x8000) != 0;
+            m_prevRight = (GetAsyncKeyState(VK_RIGHT)  & 0x8000) != 0;
+            m_prevUp    = (GetAsyncKeyState(VK_UP)     & 0x8000) != 0;
+            m_prevDown  = (GetAsyncKeyState(VK_DOWN)   & 0x8000) != 0;
+            m_prevSpace = (GetAsyncKeyState(VK_SPACE)  & 0x8000) != 0;
+            m_prevEnter = (GetAsyncKeyState(VK_RETURN) & 0x8000) != 0;
+            m_prevBksp  = (GetAsyncKeyState(VK_BACK)   & 0x8000) != 0;
+            for (int d = 0; d <= 9; d++) {
+                m_prevDigit[d] = ((GetAsyncKeyState('0' + d) & 0x8000) != 0) ||
+                                 ((GetAsyncKeyState(VK_NUMPAD0 + d) & 0x8000) != 0);
+            }
+        }
+
+        if (changed) {
+            m_toastUntilTick = GetTickCount64() + 2800ULL;
+        }
+        return changed;
     }
 
     bool shouldDraw() const {
@@ -119,7 +285,9 @@ public:
         ID3D12Device* dev,
         ID3D12GraphicsCommandList* cl,
         ID3D12Resource* backBuffer,
+        const OverlaySettings& cfg,
         int activeMult,
+        int detectedMonHz,
         bool fgActive,
         float baseFps,
         float outFps,
@@ -138,44 +306,80 @@ public:
         if (!ensureResources(dev, uavFmt)) return;
 
         const bool compact = !m_menuOpen;
-        const UINT pw = compact ? 344u : 384u;
-        const UINT ph = compact ? 32u  : 184u;
+        const UINT pw = compact ? 368u : OVERLAY_MAX_W;
+        const UINT ph = compact ? 32u  : OVERLAY_MAX_H;
+
+        const int effHz = cfg.vrrAuto ? (detectedMonHz > 0 ? detectedMonHz : 144) : cfg.vrrManualHz;
+        const int vrrOutInt = (int)std::lround((double)effHz * 0.965);
 
         OverlayCB cb = {};
         cb.panelW = pw;
         cb.panelH = ph;
-        cb.activeMult = (uint32_t)activeMult;
+        cb.selectedMode = (uint32_t)cfg.selectedMode;
         cb.compactMode = compact ? 1u : 0u;
         cb.transferMode = detectTransferMode(bbDesc.Format);
-        cb.numRows = compact ? 1u : 7u;
+        cb.numRows = compact ? 1u : 10u;
+        cb.selectedRow = (uint32_t)m_selectedRow;
+        cb.activeMult = (uint32_t)activeMult;
         memset(cb.textPacked, ' ', sizeof(cb.textPacked));
 
         char line[64];
         if (compact) {
             if (fgActive) {
-                snprintf(line, sizeof(line), "MLFG %dX | %3.0f->%3.0f FPS", activeMult, baseFps, outFps);
+                if (cfg.selectedMode == MODE_DFG) {
+                    snprintf(line, sizeof(line), "DFG(%dX) | %3.0f->%3.0f FPS", activeMult, baseFps, outFps);
+                } else {
+                    snprintf(line, sizeof(line), "MLFG %dX | %3.0f->%3.0f FPS", activeMult, baseFps, outFps);
+                }
             } else {
-                snprintf(line, sizeof(line), "MLFG %dX | FG STANDBY", activeMult);
+                if (cfg.selectedMode == MODE_DFG) snprintf(line, sizeof(line), "DFG(%dX) | FG STANDBY", activeMult);
+                else snprintf(line, sizeof(line), "MLFG %dX | FG STANDBY", activeMult);
             }
             writeRow(cb, 0, line);
         } else {
-            writeRow(cb, 0, "RDNA3 MLFG 4.0.2  MULTI-FG");
-            writeRow(cb, 1, "MODE:  [ 2X ] [ 3X ] [ 4X ]");
-            if (fgActive) {
-                snprintf(line, sizeof(line), "BASE:  %5.1f FPS (%5.1f MS)", baseFps, baseMs);
-                writeRow(cb, 2, line);
-                snprintf(line, sizeof(line), "OUT :  %5.1f FPS (%5.1f MS)", outFps, outMs);
-                writeRow(cb, 3, line);
-                snprintf(line, sizeof(line), "JIT :  %4.2f MS   ACTIVE %dX", jitterMs, activeMult);
-                writeRow(cb, 4, line);
+            writeRow(cb, 0, "RDNA MLFG 4.0.2   DYNAMIC MFG");
+            writeRow(cb, 1, "MODE: [DFG] [2X] [3X] [4X]");
+
+            if (cfg.vrrAuto) {
+                snprintf(line, sizeof(line), "VRR : [X] AUTO %3dHZ (%3d FPS)", effHz, vrrOutInt);
+            } else if (m_isTyping && m_selectedRow == 1) {
+                snprintf(line, sizeof(line), "VRR : [ ] MAN  [%d_] HZ", m_typingVal);
             } else {
-                writeRow(cb, 2, "STATUS: FG STANDBY (MENU)");
-                snprintf(line, sizeof(line), "NEXT MODE: %dX FRAME GEN", activeMult);
-                writeRow(cb, 3, line);
-                writeRow(cb, 4, "ENABLE FSR FG IN GAME MENU");
+                snprintf(line, sizeof(line), "VRR : [ ] MAN <%3dHZ> (%3d FPS)", cfg.vrrManualHz, vrrOutInt);
             }
-            writeRow(cb, 5, "[HOME] HIDE  [LEFT/RIGHT] MODE  [F8] BADGE");
-            writeRow(cb, 6, "[F9] 2X  [F10] 3X  [F11] 4X  AUTO-SAVE");
+            writeRow(cb, 2, line);
+
+            if (cfg.dfgAuto) {
+                snprintf(line, sizeof(line), "DFG : [X] AUTO FILL %3d FPS", vrrOutInt);
+            } else if (m_isTyping && m_selectedRow == 2) {
+                snprintf(line, sizeof(line), "DFG : [ ] TGT  [%d_] FPS", m_typingVal);
+            } else {
+                snprintf(line, sizeof(line), "DFG : [ ] TGT <%3d FPS>", cfg.dfgTargetFps);
+            }
+            writeRow(cb, 3, line);
+
+            if (fgActive) {
+                snprintf(line, sizeof(line), "BASE: %5.1f FPS (%5.1f MS)", baseFps, baseMs);
+                writeRow(cb, 4, line);
+                snprintf(line, sizeof(line), "OUT : %5.1f FPS (%5.1f MS) [%dX]", outFps, outMs, activeMult);
+                writeRow(cb, 5, line);
+                snprintf(line, sizeof(line), "JIT : %4.2f MS   MON: %3dHZ", jitterMs, detectedMonHz > 0 ? detectedMonHz : effHz);
+                writeRow(cb, 6, line);
+            } else {
+                writeRow(cb, 4, "STATUS: FG STANDBY (MENU)");
+                if (cfg.selectedMode == MODE_DFG) {
+                    snprintf(line, sizeof(line), "NEXT: DFG TARGET %d FPS", cfg.dfgAuto ? vrrOutInt : cfg.dfgTargetFps);
+                } else {
+                    snprintf(line, sizeof(line), "NEXT: FIXED %dX FRAME GEN", cfg.selectedMode);
+                }
+                writeRow(cb, 5, line);
+                snprintf(line, sizeof(line), "MON : %3dHZ   ENABLE FSR FG", detectedMonHz > 0 ? detectedMonHz : effHz);
+                writeRow(cb, 6, line);
+            }
+
+            writeRow(cb, 7, "[UP/DN] ROW  [SPACE] AUTO/MAN  [L/R] ADJUST");
+            writeRow(cb, 8, "[0-9/BKSP] TYPE HZ OR FPS   [SHIFT] FAST STEP");
+            writeRow(cb, 9, "[F12] DFG [F9] 2X [F10] 3X [F11] 4X [HOME] HIDE");
         }
 
         static constexpr UINT CB_STRIDE = 512u;
@@ -190,7 +394,7 @@ public:
             m_cbUpload->Unmap(0, nullptr);
         }
 
-        // 1. Copy 384x192 region from backBuffer (PRESENT -> COPY_SOURCE) into m_patchTex (UNORDERED_ACCESS -> COPY_DEST)
+        // 1. Copy region from backBuffer (PRESENT -> COPY_SOURCE) into m_patchTex
         D3D12_RESOURCE_BARRIER b1[2] = {};
         b1[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
         b1[0].Transition = {backBuffer, 0, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE};
@@ -198,8 +402,8 @@ public:
         b1[1].Transition = {m_patchTex, 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST};
         cl->ResourceBarrier(2, b1);
 
-        D3D12_TEXTURE_COPY_LOCATION dstLoc = {m_patchTex, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX}; dstLoc.SubresourceIndex = 0;
-        D3D12_TEXTURE_COPY_LOCATION srcLoc = {backBuffer, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX}; srcLoc.SubresourceIndex = 0;
+        D3D12_TEXTURE_COPY_LOCATION dstLoc = {}; dstLoc.pResource = m_patchTex; dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        D3D12_TEXTURE_COPY_LOCATION srcLoc = {}; srcLoc.pResource = backBuffer; srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
         D3D12_BOX srcBox = {OVERLAY_POS_X, OVERLAY_POS_Y, 0, OVERLAY_POS_X + pw, OVERLAY_POS_Y + ph, 1};
         cl->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, &srcBox);
 
@@ -261,9 +465,9 @@ private:
         return 0u;
     }
     static void writeRow(OverlayCB& cb, uint32_t row, const char* s) {
-        if (row >= 7u || !s) return;
-        uint8_t* dst = (uint8_t*)cb.textPacked + row * 44u;
-        for (uint32_t i = 0; i < 44u && s[i] != '\0'; i++) {
+        if (row >= 10u || !s) return;
+        uint8_t* dst = (uint8_t*)cb.textPacked + row * 48u;
+        for (uint32_t i = 0; i < 48u && s[i] != '\0'; i++) {
             char c = s[i];
             if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
             if ((uint8_t)c < 32u || (uint8_t)c >= 128u) c = ' ';
@@ -276,7 +480,6 @@ private:
         releaseGpu();
         m_dev = dev;
 
-        // Root signature: param 0 = CBV(b0), param 1 = DescriptorTable(UAV u0)
         D3D12_DESCRIPTOR_RANGE uavRange = {};
         uavRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
         uavRange.NumDescriptors = 1;
@@ -321,7 +524,7 @@ private:
             releaseGpu(); return false;
         }
 
-        D3D12_HEAP_PROPERTIES hpDef = {D3D12_HEAP_TYPE_DEFAULT};
+        D3D12_HEAP_PROPERTIES hpDef = {}; hpDef.Type = D3D12_HEAP_TYPE_DEFAULT;
         D3D12_RESOURCE_DESC td = {};
         td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
         td.Width = OVERLAY_MAX_W;
@@ -341,10 +544,10 @@ private:
         uavd.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
         dev->CreateUnorderedAccessView(m_patchTex, nullptr, &uavd, m_descHeap->GetCPUDescriptorHandleForHeapStart());
 
-        D3D12_HEAP_PROPERTIES hpUp = {D3D12_HEAP_TYPE_UPLOAD};
+        D3D12_HEAP_PROPERTIES hpUp = {}; hpUp.Type = D3D12_HEAP_TYPE_UPLOAD;
         D3D12_RESOURCE_DESC bd = {};
         bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        bd.Width = 512 * 16; // 16-slot x 512 B CB ring (zero CPU->GPU overwrite race at 4x!)
+        bd.Width = 512 * 16; // 16-slot x 512 B CB ring (512B fits 32B header + 480B text exact!)
         bd.Height = 1; bd.DepthOrArraySize = 1; bd.MipLevels = 1;
         bd.SampleDesc.Count = 1; bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
         if (FAILED(dev->CreateCommittedResource(&hpUp, D3D12_HEAP_FLAG_NONE, &bd,

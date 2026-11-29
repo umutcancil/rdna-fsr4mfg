@@ -85,10 +85,12 @@ jobs:
           > **Zero Proprietary Binaries / Zero Derived Shaders**: Built directly from source on GitHub Actions with **zero AMD dependencies**. Neither the prebuilt ``amd_fidelityfx_framegeneration_dx12.dll`` nor ``tools_bin\`` contains any AMD binaries, weights, or derived DXIL shaders. Local shader packs (``rdna3_island.bin`` / ``rdna2_shaders.bin``) are generated locally on your PC via ``setup_shaders.bat`` from your own official AMD FSR 4.0.2 (``4.0.2.4555``) DLL.
 
           ## Highlights
+          - **Dynamic Multi-Frame Generation (``DFG``)**: Placed left of ``2X`` in the ``Home`` menu (``[DFG] [2X] [3X] [4X]``); automatically scales ``2× ↔ 3× ↔ 4×`` to fill your VRR ceiling (Auto) or custom typed target FPS (Manual) with ``~0.00 ms`` jitter.
+          - **Live Active-Monitor Hz VRR Cap (Auto & Manual)**: Auto-syncs every second to the active desktop/game monitor's refresh rate, or uncheck ``[X] AUTO`` inside the ``Home`` menu to type/adjust a manual Hz cap (``30–500 Hz``).
           - **Zero-Derived-Shader Thin DLL**: Loads local ``rdna3_island.bin`` / ``rdna2_shaders.bin`` from the game directory or ``%LOCALAPPDATA%\RDNA3-MLFG\``.
           - **Safe Passthrough & Strict Version Check**: Automatically passes through safely on non-4.0.2 DLLs (e.g., FSR 3.1.x / 4.0.1) without crashing; ``setup_shaders.bat`` verifies ``4.0.2.*`` before transpiling.
           - **``.dll.old`` Support + 1-Click Setup**: Rename your official AMD FSR 4.0.2 DLL to ``amd_fidelityfx_framegeneration_dx12.dll.old``, extract the ZIP, and double-click ``setup_shaders.bat`` once (no ``g++`` required).
-          - **Full ``2× / 3× / 4×`` MFG + Anti-Lag 2 Interop**: Parametric ``pass190(t)``, 5/5 SwapChain pacer hook, Auto-VRR cap, ``Home`` DX12 compute overlay, and ``INTERPOLATED (0x0C)`` tagging for ``G1/G2``.
+          - **5/5 SwapChain Pacer Hook + Anti-Lag 2 Interop**: Parametric ``pass190(t)``, uniform ``1/N`` pacing, and ``INTERPOLATED (0x0C)`` tagging for ``G1/G2``.
 
           ## Quick Installation
           1. In your game's DX12 Frame Generation DLL folder (e.g. ``bin64\``), place your official **AMD FSR 4.0.2 (``4.0.2.4555``)** DLL renamed to ``amd_fidelityfx_framegeneration_dx12.dll.old``.

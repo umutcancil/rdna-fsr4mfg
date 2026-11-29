@@ -27,9 +27,12 @@ Bu proje **sıfır tescilli binary ve sıfır türetilmiş shader dağıtımı**
 
 | Tuş | İşlev |
 | :--- | :--- |
-| **`Home`** | Multi-Frame Generation menüsünü aç / kapat |
-| **`←` / `→`** veya **`2` / `3` / `4`** | Menü açıkken canlı `2× / 3× / 4×` geçişi |
-| **`F9` / `F10` / `F11`** | Doğrudan `2×` / `3×` / `4×` mod seçimi (`rdna3_mlfg.ini` içine otomatik kaydedilir) |
+| **`Home`** | Dynamic MFG menüsünü aç / kapat (`DFG / 2X / 3X / 4X`, VRR Cap & DFG Target) |
+| **`↑` / `↓`** | Menü satırı seç (`MODE` / `VRR CAP` / `DFG TARGET`) |
+| **`←` / `→`** | Mod değiştir (`DFG / 2X / 3X / 4X`) veya manuel Hz / hedef FPS ayarla (`Shift` ile hızlı/ince adım) |
+| **`Space` / `Enter`** | **`[X] AUTO`** / **`[ ] MANUEL`** tikini aç/kapat (VRR Hz veya DFG Hedef FPS) |
+| **`0–9` / `Backspace`** | Manuel monitör Hz (`30–500`) veya manuel DFG hedef FPS (`40–500`) değerini doğrudan yaz |
+| **`F12` / `F9` / `F10` / `F11`** | Doğrudan **`DFG`** / **`2×`** / **`3×`** / **`4×`** seçimi (`rdna3_mlfg.ini`'ye otomatik kaydedilir) |
 | **`F8`** | Küçük durum rozetini aç / kapat |
 
 ---

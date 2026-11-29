@@ -139,11 +139,19 @@ struct EngineState {
     std::atomic<int>  activeRealPresents{0};
     std::atomic<int>  activeProxyPresents{0};
 
-    // VRR Refresh-Rate Auto-Cap + Uniform 1/N AMD Pacer Hook + Zero-Stall Instant Pacer Reset
+    // VRR Refresh-Rate Auto/Manual Cap + Dynamic MFG (DFG) + Uniform 1/N AMD Pacer Hook
+    OverlaySettings   uiCfg{};
+    std::mutex        cfgMtx;
     bool              autoVrrCap = true;
     std::atomic<int>  cachedMonitorHz{0};
+    std::atomic<double> activeTargetOutFps{0.0};
     uint64_t          lastMonitorPollTick = 0;
     int64_t           vrrNextProxyQpc = 0;
+    double            lastOrigProxyMs = 0.0;
+    double            emaUncappedRenderMs = 10.0;
+    uint64_t          dfgUpSinceTick = 0;
+    uint64_t          dfgDownSinceTick = 0;
+    uint64_t          dfgLastSwitchTick = 0;
     bool              pacerHookActive = false;
     std::atomic<int>  requestPacerReset{0}; // 1 = reset if slow (>11.5ms halfDelta), 2 = force reset (hitch)
     std::atomic<int64_t> amdStepTicks{0};
@@ -202,21 +210,22 @@ static EngineState g_mfg;
 static int queryMonitorRefreshHz(HWND hwnd) {
     DEVMODEW dm{};
     dm.dmSize = sizeof(dm);
-    if (hwnd) {
-        HMONITOR hMon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    HWND targetWnd = hwnd ? hwnd : GetForegroundWindow();
+    if (targetWnd) {
+        HMONITOR hMon = MonitorFromWindow(targetWnd, MONITOR_DEFAULTTONEAREST);
         if (hMon) {
             MONITORINFOEXW mi{};
             mi.cbSize = sizeof(mi);
             if (GetMonitorInfoW(hMon, &mi)) {
-                if (EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm) &&
-                    dm.dmDisplayFrequency >= 48 && dm.dmDisplayFrequency <= 1000) {
+                if (EnumDisplaySettingsExW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm, 0) &&
+                    dm.dmDisplayFrequency >= 30 && dm.dmDisplayFrequency <= 1000) {
                     return (int)dm.dmDisplayFrequency;
                 }
             }
         }
     }
     if (EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &dm) &&
-        dm.dmDisplayFrequency >= 48 && dm.dmDisplayFrequency <= 1000) {
+        dm.dmDisplayFrequency >= 30 && dm.dmDisplayFrequency <= 1000) {
         return (int)dm.dmDisplayFrequency;
     }
     return 0;
@@ -227,9 +236,12 @@ static void refreshMonitorHz(HWND hwnd, bool forceLog = false) {
     if (hz <= 0) return;
     int prev = g_mfg.cachedMonitorHz.exchange(hz, std::memory_order_acq_rel);
     if ((forceLog || hz != prev) && g_mfg.log) {
-        double vrrCeil = (double)hz * 0.965;
-        g_mfg.log("[RDNA3-MLFG] MFG: Active display refresh=%d Hz -> VRR safe ceiling=%.1f FPS (3x maxBase=%.1f FPS, 4x maxBase=%.1f FPS, AutoVrrCap=%d)\n",
-            hz, vrrCeil, vrrCeil / 3.0, vrrCeil / 4.0, g_mfg.autoVrrCap ? 1 : 0);
+        OverlaySettings snap{};
+        { std::lock_guard<std::mutex> lk(g_mfg.cfgMtx); snap = g_mfg.uiCfg; }
+        int effHz = snap.vrrAuto ? hz : snap.vrrManualHz;
+        double vrrCeil = (double)effHz * 0.965;
+        g_mfg.log("[RDNA3-MLFG] MFG: Active display refresh=%d Hz (mode=%s, effHz=%d Hz -> VRR ceiling=%.1f FPS, 3x maxBase=%.1f, 4x maxBase=%.1f)\n",
+            hz, snap.vrrAuto ? "AUTO" : "MANUAL", effHz, vrrCeil, vrrCeil / 3.0, vrrCeil / 4.0);
     }
 }
 
@@ -429,14 +441,22 @@ static void notifyAmdAntiLag2Interpolated(IDXGISwapChain* sc) {
     }
 }
 
-static void initEngine(LogFn logFn, const std::string& iniPath, int initialMult, bool autoVrrCap = true) {
+static void initEngine(LogFn logFn, const std::string& iniPath, const OverlaySettings& initialCfg) {
     g_mfg.log = logFn;
     g_mfg.iniPath = iniPath;
-    g_mfg.autoVrrCap = autoVrrCap;
-    if (initialMult < 2) initialMult = 2;
-    if (initialMult > 4) initialMult = 4;
-    g_mfg.multiplier.store(initialMult, std::memory_order_release);
+    OverlaySettings cfg = initialCfg;
+    if (cfg.selectedMode != MODE_DFG && (cfg.selectedMode < 2 || cfg.selectedMode > 4)) cfg.selectedMode = 2;
+    cfg.vrrManualHz  = std::clamp(cfg.vrrManualHz, 30, 500);
+    cfg.dfgTargetFps = std::clamp(cfg.dfgTargetFps, 40, 500);
+    {
+        std::lock_guard<std::mutex> lk(g_mfg.cfgMtx);
+        g_mfg.uiCfg = cfg;
+    }
+    g_mfg.autoVrrCap = cfg.vrrAuto;
+    int startMult = (cfg.selectedMode == MODE_DFG) ? 2 : cfg.selectedMode;
+    g_mfg.multiplier.store(startMult, std::memory_order_release);
     QueryPerformanceFrequency(&g_mfg.qpcFreq);
+    refreshMonitorHz(nullptr, true);
 }
 
 static void onConfigureFg(bool enabled, bool hasPresentCb) {
@@ -449,6 +469,8 @@ static void onConfigureFg(bool enabled, bool hasPresentCb) {
         g_mfg.haveRealTarget = false;
         g_mfg.vrrNextProxyQpc = 0;
         g_mfg.lastGamePresentQpc = 0;
+        g_mfg.dfgUpSinceTick = 0;
+        g_mfg.dfgDownSinceTick = 0;
     }
 }
 
@@ -461,18 +483,36 @@ static void onSlowPathFgDispatched() {
     g_mfg.presentQueueFifo.push_back({false, 2, -1, 0});
 }
 
-static void saveMultiplierToIni(int mult) {
-    // Seamless mode switch: ZERO GPU drain & ZERO FIFO wipe!
-    // Reset VRR cap deadline immediately; request conditional AMD pacer ring reset ONLY if pacer was slow (<43 FPS).
+static void saveSettingsToIni(const OverlaySettings& cfg, int activeMult, bool multChanged) {
     g_mfg.vrrNextProxyQpc = 0;
     g_mfg.haveRealTarget = false;
-    g_mfg.requestPacerReset.store(1, std::memory_order_release);
-    g_mfg.diagPresentLogsLeft.store(16, std::memory_order_release);
+    g_mfg.autoVrrCap = cfg.vrrAuto;
+    if (multChanged) {
+        g_mfg.requestPacerReset.store(1, std::memory_order_release);
+        g_mfg.diagPresentLogsLeft.store(16, std::memory_order_release);
+    }
     if (g_mfg.iniPath.empty()) return;
-    char buf[16];
-    snprintf(buf, sizeof(buf), "%d", mult);
+    char buf[32];
+    if (cfg.selectedMode == MODE_DFG) {
+        WritePrivateProfileStringA("Settings", "FrameGenMode", "DFG", g_mfg.iniPath.c_str());
+    } else {
+        snprintf(buf, sizeof(buf), "%d", cfg.selectedMode);
+        WritePrivateProfileStringA("Settings", "FrameGenMode", buf, g_mfg.iniPath.c_str());
+    }
+    snprintf(buf, sizeof(buf), "%d", activeMult);
     WritePrivateProfileStringA("Settings", "FrameGenMultiplier", buf, g_mfg.iniPath.c_str());
-    if (g_mfg.log) g_mfg.log("[RDNA3-MLFG] MFG: Switched FrameGenMultiplier=%dx (saved to INI, seamless 1/N transition)\n", mult);
+    WritePrivateProfileStringA("Settings", "AutoVrrCap", cfg.vrrAuto ? "1" : "0", g_mfg.iniPath.c_str());
+    snprintf(buf, sizeof(buf), "%d", cfg.vrrManualHz);
+    WritePrivateProfileStringA("Settings", "ManualVrrHz", buf, g_mfg.iniPath.c_str());
+    WritePrivateProfileStringA("Settings", "DfgAuto", cfg.dfgAuto ? "1" : "0", g_mfg.iniPath.c_str());
+    snprintf(buf, sizeof(buf), "%d", cfg.dfgTargetFps);
+    WritePrivateProfileStringA("Settings", "DfgTargetFps", buf, g_mfg.iniPath.c_str());
+
+    if (g_mfg.log) {
+        g_mfg.log("[RDNA3-MLFG] MFG: Settings saved -> Mode=%s (active=%dx) VrrAuto=%d ManualHz=%d DfgAuto=%d DfgTarget=%d\n",
+            (cfg.selectedMode == MODE_DFG) ? "DFG" : (cfg.selectedMode == 2 ? "2X" : (cfg.selectedMode == 3 ? "3X" : "4X")),
+            activeMult, cfg.vrrAuto ? 1 : 0, cfg.vrrManualHz, cfg.dfgAuto ? 1 : 0, cfg.dfgTargetFps);
+    }
 }
 
 static void releaseExtraTextures() {
@@ -834,9 +874,13 @@ static void submitSubFrameBlitAsync(
     }
 
     if (drawOverlay && g_mfg.overlay.shouldDraw()) {
+        OverlaySettings snap{};
+        { std::lock_guard<std::mutex> lk(g_mfg.cfgMtx); snap = g_mfg.uiCfg; }
         g_mfg.overlay.drawOntoBackBuffer(
             g_mfg.presentDev, cl, bb,
+            snap,
             g_mfg.multiplier.load(std::memory_order_acquire),
+            g_mfg.cachedMonitorHz.load(std::memory_order_relaxed),
             fgActive,
             g_mfg.liveBaseFps.load(std::memory_order_relaxed),
             g_mfg.liveOutFps.load(std::memory_order_relaxed),
@@ -941,27 +985,101 @@ static HRESULT handleProxyPresent(
     const double gameEngineMs = (g_mfg.lastProxyExitQpc > 0)
         ? (double(enterProxyQpc.QuadPart - g_mfg.lastProxyExitQpc) / qpcMs) : 0.0;
 
-    // 1. Poll Home / F8 / F9-F11 / Left-Right hotkeys FIRST so mode changes apply immediately on this frame!
-    int curMult = g_mfg.multiplier.load(std::memory_order_acquire);
-    if (g_mfg.overlay.pollInput(g_mfg.gameHwnd, curMult)) {
-        g_mfg.multiplier.store(curMult, std::memory_order_release);
-        saveMultiplierToIni(curMult);
-    }
-
     const uint64_t nowTick = GetTickCount64();
-    const bool fgOn = g_mfg.fgConfiguredEnabled.load(std::memory_order_acquire) &&
-                      (nowTick - g_mfg.lastFgDispatchTick.load(std::memory_order_acquire) < 500ULL);
 
-    // 2. Dynamic Active-Monitor Refresh Rate VRR Auto-Cap (keeps 100% of 3x/4x sub-frames inside monitor VRR window!)
-    if (nowTick - g_mfg.lastMonitorPollTick >= 2000ULL) {
+    // 1. Refresh active desktop/game monitor Hz every 1s so VRR Auto-Cap stays synced across monitor/mode changes!
+    if (nowTick - g_mfg.lastMonitorPollTick >= 1000ULL) {
         g_mfg.lastMonitorPollTick = nowTick;
         refreshMonitorHz(g_mfg.gameHwnd, false);
     }
     const int monHz = g_mfg.cachedMonitorHz.load(std::memory_order_relaxed);
+
+    // 2. Poll Home / Arrows / Space / Digits / F8-F12 hotkeys FIRST so changes apply immediately!
+    int curMult = g_mfg.multiplier.load(std::memory_order_acquire);
+    OverlaySettings cfg{};
+    { std::lock_guard<std::mutex> lk(g_mfg.cfgMtx); cfg = g_mfg.uiCfg; }
+    if (g_mfg.overlay.pollInput(g_mfg.gameHwnd, cfg, monHz)) {
+        bool multChanged = false;
+        if (cfg.selectedMode != MODE_DFG && curMult != cfg.selectedMode) {
+            curMult = cfg.selectedMode;
+            g_mfg.multiplier.store(curMult, std::memory_order_release);
+            multChanged = true;
+        }
+        { std::lock_guard<std::mutex> lk(g_mfg.cfgMtx); g_mfg.uiCfg = cfg; }
+        g_mfg.dfgUpSinceTick = 0;
+        g_mfg.dfgDownSinceTick = 0;
+        saveSettingsToIni(cfg, curMult, multChanged);
+    }
+
+    const bool fgOn = g_mfg.fgConfiguredEnabled.load(std::memory_order_acquire) &&
+                      (nowTick - g_mfg.lastFgDispatchTick.load(std::memory_order_acquire) < 500ULL);
+
+    // 3. Compute effective VRR ceiling & target output FPS
+    const int effHz = cfg.vrrAuto ? (monHz >= 30 ? monHz : 144) : cfg.vrrManualHz;
+    const double vrrMaxOutFps = (double)effHz * 0.965; // e.g. 231.6 FPS @ 240Hz, 139.0 FPS @ 144Hz
+    const double targetOutFps = (cfg.selectedMode == MODE_DFG)
+        ? (cfg.dfgAuto ? vrrMaxOutFps : (double)cfg.dfgTargetFps)
+        : vrrMaxOutFps;
+    g_mfg.activeTargetOutFps.store(targetOutFps, std::memory_order_relaxed);
+
+    // 4. Track uncapped engine+GPU render time (excluding our VRR sleep!) for Dynamic MFG (DFG)
+    const double rawRenderMs = gameEngineMs + g_mfg.lastOrigProxyMs;
+    if (rawRenderMs > 1.0 && rawRenderMs < 80.0) {
+        double alpha = (rawRenderMs > g_mfg.emaUncappedRenderMs) ? 0.25 : 0.10;
+        g_mfg.emaUncappedRenderMs = g_mfg.emaUncappedRenderMs * (1.0 - alpha) + rawRenderMs * alpha;
+    }
+
+    // 5. Zero-Jitter Dynamic MFG (DFG) Scale Controller: dynamically adjusts 2x <-> 3x <-> 4x to fill targetOutFps!
+    if (cfg.selectedMode == MODE_DFG && fgOn && targetOutFps >= 40.0) {
+        const double rawBaseFps = 1000.0 / std::max(1.5, g_mfg.emaUncappedRenderMs);
+        const double maxOutCur  = rawBaseFps * (double)curMult;
+
+        if (curMult < 4 && maxOutCur < targetOutFps * 0.96) {
+            if (g_mfg.dfgUpSinceTick == 0) g_mfg.dfgUpSinceTick = nowTick;
+            g_mfg.dfgDownSinceTick = 0;
+            if ((nowTick - g_mfg.dfgUpSinceTick >= 350ULL) && (nowTick - g_mfg.dfgLastSwitchTick >= 800ULL)) {
+                int newMult = (curMult == 2 && rawBaseFps * 3.0 < targetOutFps * 0.92) ? 4 : (curMult + 1);
+                if (g_mfg.log) {
+                    g_mfg.log("[RDNA3-MLFG] DFG: Step UP %dx -> %dx (rawBase=%.1f FPS, targetOut=%.1f FPS)\n",
+                        curMult, newMult, rawBaseFps, targetOutFps);
+                }
+                curMult = newMult;
+                g_mfg.multiplier.store(curMult, std::memory_order_release);
+                g_mfg.vrrNextProxyQpc = 0;
+                g_mfg.haveRealTarget = false;
+                g_mfg.requestPacerReset.store(1, std::memory_order_release);
+                g_mfg.dfgLastSwitchTick = nowTick;
+                g_mfg.dfgUpSinceTick = 0;
+            }
+        } else if (curMult > 2 && rawBaseFps * (double)(curMult - 1) >= targetOutFps * 1.10) {
+            if (g_mfg.dfgDownSinceTick == 0) g_mfg.dfgDownSinceTick = nowTick;
+            g_mfg.dfgUpSinceTick = 0;
+            if ((nowTick - g_mfg.dfgDownSinceTick >= 1500ULL) && (nowTick - g_mfg.dfgLastSwitchTick >= 1500ULL)) {
+                int newMult = curMult - 1;
+                if (g_mfg.log) {
+                    g_mfg.log("[RDNA3-MLFG] DFG: Step DOWN %dx -> %dx (rawBase=%.1f FPS, targetOut=%.1f FPS)\n",
+                        curMult, newMult, rawBaseFps, targetOutFps);
+                }
+                curMult = newMult;
+                g_mfg.multiplier.store(curMult, std::memory_order_release);
+                g_mfg.vrrNextProxyQpc = 0;
+                g_mfg.haveRealTarget = false;
+                g_mfg.requestPacerReset.store(1, std::memory_order_release);
+                g_mfg.dfgLastSwitchTick = nowTick;
+                g_mfg.dfgDownSinceTick = 0;
+            }
+        } else {
+            g_mfg.dfgUpSinceTick = 0;
+            g_mfg.dfgDownSinceTick = 0;
+        }
+    }
+
+    // 6. Phase-Locked VRR / DFG Base-FPS Limiter (keeps output locked to targetOutFps with ~0.00 ms jitter!)
+    const bool capActive = fgOn && targetOutFps >= 30.0 && g_mfg.qpcFreq.QuadPart > 0 &&
+                           (cfg.selectedMode == MODE_DFG || curMult >= 2);
     double vrrWaitMs = 0.0;
-    if (g_mfg.autoVrrCap && fgOn && curMult >= 3 && monHz >= 60 && g_mfg.qpcFreq.QuadPart > 0) {
-        const double vrrMaxOutFps = (double)monHz * 0.965; // e.g. 231.6 FPS on 240 Hz (57.9 Base in 4x -> 4.32 ms/frame > 4.17 ms!)
-        const double minBaseDtMs  = (1000.0 * (double)curMult) / vrrMaxOutFps;
+    if (capActive) {
+        const double minBaseDtMs  = (1000.0 * (double)curMult) / targetOutFps;
         const int64_t minTicks    = (int64_t)(minBaseDtMs * qpcMs);
         LARGE_INTEGER curQ{};
         QueryPerformanceCounter(&curQ);
@@ -969,7 +1087,7 @@ static HRESULT handleProxyPresent(
             int64_t targetQ = g_mfg.vrrNextProxyQpc + minTicks;
             if (curQ.QuadPart < targetQ) {
                 double wMs = double(targetQ - curQ.QuadPart) / qpcMs;
-                if (wMs > 0.05 && wMs < 25.0) {
+                if (wMs > 0.05 && wMs < 40.0) {
                     LARGE_INTEGER vw0 = curQ;
                     hybridWaitUntil(targetQ, wMs);
                     QueryPerformanceCounter(&curQ);
@@ -1033,6 +1151,7 @@ static HRESULT handleProxyPresent(
     QueryPerformanceCounter(&p1);
     g_mfg.lastProxyExitQpc = p1.QuadPart;
     const double origProxyMs = double(p1.QuadPart - p0.QuadPart) / qpcMs;
+    g_mfg.lastOrigProxyMs = origProxyMs;
 
     // Stall profiler: if any frame exceeded 55 ms while FG is active, log the EXACT culprit breakdown!
     if (fgOn && (dtMs > 55.0 || origProxyMs > 40.0) && (nowTick - g_mfg.lastAutoResetTick > 2500ULL)) {
@@ -1151,9 +1270,9 @@ static HRESULT handleRealPresent(
             subTicks = std::min(amdStep, maxSubTicks);
         } else if (g_mfg.pacerHookActive) {
             // 10-frame post-reset warmup (amdD1 == 0):
-            // NEVER drop to 1.2 ms (833 Hz burst!) — keep subDt safely above physical monitor refresh (e.g. 4.3 ms @ 240 Hz)!
-            const int monHzWarm = g_mfg.cachedMonitorHz.load(std::memory_order_relaxed);
-            const double safeWarmMs = (monHzWarm >= 60) ? std::clamp(1000.0 / ((double)monHzWarm * 0.965), 3.0, 5.5) : 4.2;
+            // Keep subDt safely synced to active target output cap (VRR ceiling or Manual DFG target)!
+            const double tgtCap = g_mfg.activeTargetOutFps.load(std::memory_order_relaxed);
+            const double safeWarmMs = (tgtCap >= 30.0) ? std::clamp(1000.0 / tgtCap, 2.5, 16.0) : 4.2;
             subTicks = (int64_t)(safeWarmMs * qpcMs);
         } else {
             const double baseDtMs = std::clamp(g_mfg.emaGameBaseDtMs.load(std::memory_order_relaxed), 5.0, 22.0);
