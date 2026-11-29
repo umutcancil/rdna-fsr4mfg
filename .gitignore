@@ -1,0 +1,31 @@
+# Build outputs & generated shader artifacts (reproducibly built via scripts/build.ps1)
+build/
+dist/
+*.o
+*.res
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.dxbc
+*.dxil
+*.ll
+*.hlsl
+*.bin
+*.bmp
+*.log
+*.csv
+
+# Generated C++ shader headers
+src/island_shaders_4k.h
+src/rdna3_opt_shaders.h
+src/mfg_pass190_shaders.h
+src/mfg_overlay_shader.h
+
+# IDE & OS clutter
+.vscode/
+.vs/
+*.user
+.DS_Store
+Thumbs.db

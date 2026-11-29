@@ -1,0 +1,1259 @@
+#include <windows.h>
+#include <d3d12.h>
+#include <dxgi1_4.h>
+#include <cstdio>
+#include <cstdint>
+#include <cstring>
+#include <cmath>
+#include <mutex>
+#include <atomic>
+#include <unordered_map>
+#include <string>
+#include <vector>
+#include <algorithm>
+
+#include "island_shaders_4k.h"
+#include "rdna3_opt_shaders.h"
+#include "mfg_swapchain.h"
+
+// Native Windows RtlDecompressBufferEx (built into ntdll.dll) for embedded RDNA 2 shader pack
+typedef LONG (NTAPI *PFN_RtlGetCompressionWorkSpaceSize)(USHORT, PULONG, PULONG);
+typedef LONG (NTAPI *PFN_RtlDecompressBufferEx)(USHORT, PUCHAR, ULONG, PUCHAR, ULONG, PULONG, PVOID);
+static constexpr uint16_t FMT_XPRESS_HUFF_DECOMP = 0x0004;
+
+#pragma pack(push, 1)
+struct R2PackEntry { uint32_t passId; uint32_t offset; uint32_t size; };
+struct R2PackHeader { uint32_t magic; uint32_t count; uint32_t rawSize; uint32_t compSize; };
+#pragma pack(pop)
+
+struct R2Slice { const uint8_t* data; size_t size; };
+static std::vector<uint8_t> g_r2DecompBuf;
+static std::unordered_map<int, R2Slice> g_r2Shaders;
+static bool g_r2Loaded = false;
+
+static bool loadR2ShaderPack(HMODULE selfMod);
+
+// Official FFX API C types
+typedef uint32_t ffxReturnCode_t;
+typedef void*    ffxContext;
+struct ffxApiHeader { uint64_t type; ffxApiHeader* pNext; };
+struct ffxCreateBackendDX12Desc { ffxApiHeader header; ID3D12Device* device; };
+
+typedef ffxReturnCode_t (*PFN_ffxCreateContext)(ffxContext*, ffxApiHeader*, const void*);
+typedef ffxReturnCode_t (*PFN_ffxDestroyContext)(ffxContext*, const void*);
+typedef ffxReturnCode_t (*PFN_ffxConfigure)(ffxContext*, const ffxApiHeader*);
+typedef ffxReturnCode_t (*PFN_ffxQuery)(ffxContext*, ffxApiHeader*);
+typedef ffxReturnCode_t (*PFN_ffxDispatch)(ffxContext*, const ffxApiHeader*);
+
+// AMD D3D12 Extension COM interfaces for Device8 WaveMatrix query & ShaderIntrinsics::Enable()
+static const GUID IID_IAmdExtD3DFactory =
+    {0x014937ec, 0x9288, 0x446f, {0xa9,0xac,0xd7,0x5a,0x8e,0x3a,0x98,0x4f}};
+static const GUID IID_IAmdExtD3DDevice8 =
+    {0xf714e11a, 0xb54e, 0x4e0f, {0xab,0xc5,0xdf,0x58,0xb1,0x81,0x33,0xd1}};
+static const GUID IID_IAmdExtD3DShaderIntrinsics =
+    {0xba019d53, 0xccab, 0x4cbd, {0xb5,0x6a,0x72,0x30,0xed,0x43,0x30,0xad}};
+struct AmdWaveMatrixProps {
+    uint64_t M, N, K;
+    uint32_t A, B, C, D;
+    uint8_t  sat;
+    uint8_t  pad[7];
+};
+struct IAmdExtD3DFactory : IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE CreateInterface(IUnknown*, REFIID, void**) = 0;
+};
+struct IAmdExtD3DShaderIntrinsics : IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE CheckSupport(uint32_t) = 0;
+    virtual HRESULT STDMETHODCALLTYPE Enable() = 0;
+};
+typedef HRESULT (WINAPI *PFN_AmdExtD3DCreateInterface)(IUnknown*, REFIID, void**);
+
+// Constants matching our transpiled island_shaders_4k.h
+// Max FP8 ScratchBuffer offset in pass156..186 is pass176/177/178:
+//   8,555,136 + 3 * 2,097,664 = 14,848,128 B -> 2x FP16 shadow = 29,696,256 B (total 88,093,504 B at 4K).
+// Allocate +32 MB (33,554,432 B) -> 91,951,680 B total (+3.68 MB safety headroom above 4K max!).
+static constexpr uint64_t ORIG_SCRATCH_SIZE  = 58397248ULL;
+static constexpr uint64_t EXTRA_SCRATCH_SIZE = 33554432ULL; // +32 MB FP16 shadow island (covers full 4K 88.09 MB max)
+static constexpr uint64_t NEW_SCRATCH_SIZE   = ORIG_SCRATCH_SIZE + EXTRA_SCRATCH_SIZE; // 91,951,680 B
+
+static constexpr uint64_t ORIG_INIT_SIZE     = 10657152ULL;
+static constexpr uint64_t INIT_FP8_START     = 10385664ULL;
+static constexpr uint64_t INIT_FP8_END       = 10647680ULL;
+static constexpr uint64_t INIT_FP8_LEN       = INIT_FP8_END - INIT_FP8_START; // 262,016 B
+static constexpr uint64_t EXTRA_INIT_SIZE    = 524288ULL;   // +512 KB (>= 2 * 262,016 B)
+static constexpr uint64_t NEW_INIT_SIZE      = ORIG_INIT_SIZE + EXTRA_INIT_SIZE; // 11,181,440 B
+
+// Logging helper (dual log: DLL directory + %LOCALAPPDATA%\RDNA3-MLFG\last_run.log on C:)
+static FILE* g_log = nullptr;
+static FILE* g_logLocal = nullptr;
+static std::mutex g_logMtx;
+static void logMsg(const char* fmt, ...) {
+    std::lock_guard<std::mutex> lk(g_logMtx);
+    if (!g_log && !g_logLocal) return;
+    if (g_log) {
+        va_list ap; va_start(ap, fmt);
+        vfprintf(g_log, fmt, ap);
+        va_end(ap);
+        fflush(g_log);
+    }
+    if (g_logLocal) {
+        va_list ap2; va_start(ap2, fmt);
+        vfprintf(g_logLocal, fmt, ap2);
+        va_end(ap2);
+        fflush(g_logLocal);
+    }
+}
+
+// Bit-exact OCP FP8 E4M3FN -> IEEE 754 FP16 (100% lossless!)
+static uint16_t fp8_e4m3fn_to_fp16(uint8_t b) {
+    uint16_t s = (uint16_t)(b & 0x80u) << 8;
+    uint32_t e = (b >> 3) & 0xFu;
+    uint32_t m = b & 0x7u;
+    if (e == 0) {
+        if (m == 0) return s; // +/-0.0
+        // Subnormal FP8: value = m * 2^-9 -> always NORMAL in FP16! (min FP16 normal = 2^-14)
+        // Normalize m (1..7):
+        int shift = 0;
+        uint32_t mm = m;
+        while ((mm & 0x8u) == 0) { mm <<= 1; shift++; }
+        // m * 2^-9 = (mm/8) * 2^(-9 - shift + 3)? Check:
+        // m=4 (100b): shift=1, mm=8 -> 1.0 * 2^-7 (4 * 2^-9 = 2^-7!). exp16 = 15 - 7 = 8.
+        // m=2 (010b): shift=2, mm=8 -> 1.0 * 2^-8. exp16 = 15 - 8 = 7.
+        // m=1 (001b): shift=3, mm=8 -> 1.0 * 2^-9. exp16 = 15 - 9 = 6.
+        // Formula: exp16 = 9 - shift!
+        uint16_t exp16 = (uint16_t)(9 - shift);
+        uint16_t mant16 = (uint16_t)((mm & 0x7u) << 7);
+        return (uint16_t)(s | (exp16 << 10) | mant16);
+    }
+    if (e == 15 && m == 7) {
+        return (uint16_t)(s | 0x7E00u); // NaN
+    }
+    // Normal FP8: exponent bias 7 -> FP16 bias 15 (delta = +8), 3-bit mantissa -> 10-bit mantissa (<< 7)
+    uint16_t exp16 = (uint16_t)(e + 8);
+    uint16_t mant16 = (uint16_t)(m << 7);
+    return (uint16_t)(s | (exp16 << 10) | mant16);
+}
+
+static uint16_t g_fp8Lut[256];
+static void initFp8Lut() {
+    for (int i = 0; i < 256; i++) g_fp8Lut[i] = fp8_e4m3fn_to_fp16((uint8_t)i);
+}
+
+// Original DLL handles & functions
+static HMODULE g_selfMod = nullptr;
+static HMODULE g_origDll = nullptr;
+static PFN_ffxCreateContext  g_origCreateContext  = nullptr;
+static PFN_ffxDestroyContext g_origDestroyContext = nullptr;
+static PFN_ffxConfigure      g_origConfigure      = nullptr;
+static PFN_ffxQuery          g_origQuery          = nullptr;
+static PFN_ffxDispatch       g_origDispatch       = nullptr;
+static std::once_flag g_initOnce;
+
+// Official AMD FSR 4.0.2 amd_fidelityfx_framegeneration_dx12.dll SHA-256
+static const char* kExpectedOrigSha256 = "E6843252F58B0341A0D80F6A20BC0D840643EE95BC48C22CAC08745344577BB6";
+
+// Runtime configuration (loaded from rdna3_mlfg.ini next to DLL, overridable via env vars)
+static bool g_cfgDisableLog       = false;
+static bool g_cfgForceRdna2       = false;
+static bool g_cfgForceSync        = false;
+static bool g_cfgAllowAbove4K     = false;
+static bool g_cfgEnablePacingStats = false;
+static bool g_cfgDebugPacingLines  = false;
+static bool g_cfgAutoVrrCap        = true;
+static int  g_cfgTargetBaseFps     = 0;
+static int  g_cfgFrameGenMultiplier = 2;
+
+// Built-in frame pacing telemetry & hybrid Sleep+Spin base-FPS pacer
+static std::string g_dllDir;
+static std::string g_localDir;
+static LARGE_INTEGER g_qpcFreq{};
+static LARGE_INTEGER g_lastFgQpc{};
+static LARGE_INTEGER g_pacerNextQpc{};
+static std::vector<float> g_pacingDtMs;
+static std::mutex g_pacingMtx;
+static bool g_winmmTimerActive = false;
+typedef UINT (WINAPI *PFN_timePeriod)(UINT);
+static PFN_timePeriod g_pTimeEndPeriod = nullptr;
+
+static void initWinmmHighResTimer() {
+    if (g_winmmTimerActive) return;
+    HMODULE hWinmm = LoadLibraryA("winmm.dll");
+    if (!hWinmm) return;
+    auto pBegin = (PFN_timePeriod)GetProcAddress(hWinmm, "timeBeginPeriod");
+    auto pEnd   = (PFN_timePeriod)GetProcAddress(hWinmm, "timeEndPeriod");
+    if (pBegin && pEnd && pBegin(1) == 0) {
+        g_pTimeEndPeriod = pEnd;
+        g_winmmTimerActive = true;
+    }
+}
+
+static void shutdownWinmmHighResTimer() {
+    if (g_winmmTimerActive && g_pTimeEndPeriod) {
+        g_pTimeEndPeriod(1);
+        g_winmmTimerActive = false;
+    }
+}
+
+static void pacingWaitTargetFps() {
+    if (g_cfgTargetBaseFps <= 0 || g_qpcFreq.QuadPart <= 0) return;
+    LARGE_INTEGER now{};
+    QueryPerformanceCounter(&now);
+    const int64_t intervalTicks = (int64_t)((double)g_qpcFreq.QuadPart / (double)g_cfgTargetBaseFps);
+    if (g_pacerNextQpc.QuadPart == 0) {
+        g_pacerNextQpc.QuadPart = now.QuadPart + intervalTicks;
+        return;
+    }
+    // If we fell behind by more than 1.5 frame intervals (e.g. loading screen / hitch), resync cleanly
+    if (now.QuadPart > g_pacerNextQpc.QuadPart + intervalTicks + (intervalTicks >> 1)) {
+        g_pacerNextQpc.QuadPart = now.QuadPart + intervalTicks;
+        return;
+    }
+    const int64_t spinMarginTicks = (g_qpcFreq.QuadPart * 15LL) / 10000LL; // 1.5 ms spin margin
+    while (now.QuadPart < g_pacerNextQpc.QuadPart) {
+        int64_t rem = g_pacerNextQpc.QuadPart - now.QuadPart;
+        if (rem > spinMarginTicks) {
+            DWORD sleepMs = (DWORD)(((rem - spinMarginTicks) * 1000LL) / g_qpcFreq.QuadPart);
+            if (sleepMs >= 1) Sleep(sleepMs);
+            else SwitchToThread();
+        } else {
+            YieldProcessor();
+        }
+        QueryPerformanceCounter(&now);
+    }
+    g_pacerNextQpc.QuadPart += intervalTicks;
+}
+
+static void flushPacingReport(const char* reason, bool writeCsv) {
+    std::lock_guard<std::mutex> lk(g_pacingMtx);
+    if (g_pacingDtMs.size() < 10) return;
+    const size_t n = g_pacingDtMs.size();
+    double sum = 0.0;
+    std::vector<float> sorted = g_pacingDtMs;
+    std::sort(sorted.begin(), sorted.end());
+    for (float v : sorted) sum += v;
+    const double avgMs = sum / (double)n;
+    const double medMs = sorted[n / 2];
+    const double p95Ms = sorted[(size_t)(0.95 * (n - 1))];
+    const double p99Ms = sorted[(size_t)(0.99 * (n - 1))];
+    const double maxMs = sorted.back();
+    // 1% Low = average of worst 1% frametimes; 0.1% Low = worst 0.1%
+    const size_t n1 = (n >= 100) ? (n / 100) : 1;
+    const size_t n01 = (n >= 1000) ? (n / 1000) : 1;
+    double sum1 = 0.0, sum01 = 0.0;
+    for (size_t i = n - n1; i < n; ++i) sum1 += sorted[i];
+    for (size_t i = n - n01; i < n; ++i) sum01 += sorted[i];
+    const double low1Fps  = (sum1  > 0.0) ? (1000.0 * (double)n1  / sum1)  : 0.0;
+    const double low01Fps = (sum01 > 0.0) ? (1000.0 * (double)n01 / sum01) : 0.0;
+
+    // Consecutive frame-to-frame delta |dt[i] - dt[i-1]| = true pacing jitter metric
+    std::vector<float> deltas;
+    deltas.reserve(n - 1);
+    double sumJit = 0.0;
+    size_t stut15 = 0, stut20 = 0;
+    for (size_t i = 0; i < n; ++i) {
+        if (g_pacingDtMs[i] > medMs * 1.5) stut15++;
+        if (g_pacingDtMs[i] > medMs * 2.0) stut20++;
+        if (i > 0) {
+            float d = fabsf(g_pacingDtMs[i] - g_pacingDtMs[i - 1]);
+            deltas.push_back(d);
+            sumJit += d;
+        }
+    }
+    std::sort(deltas.begin(), deltas.end());
+    const double avgJit = deltas.empty() ? 0.0 : (sumJit / (double)deltas.size());
+    const double p95Jit = deltas.empty() ? 0.0 : deltas[(size_t)(0.95 * (deltas.size() - 1))];
+    const double avgBaseFps = (avgMs > 0.0) ? (1000.0 / avgMs) : 0.0;
+
+    logMsg("[RDNA3-MLFG] === PACING REPORT (%s, %zu frames) ===\n", reason, n);
+    logMsg("[RDNA3-MLFG]   Base FPS : Avg=%.1f | 1%%Low=%.1f | 0.1%%Low=%.1f  (Output 2x FG ~%.1f FPS)\n",
+        avgBaseFps, low1Fps, low01Fps, avgBaseFps * 2.0);
+    logMsg("[RDNA3-MLFG]   Frametime: Avg=%.2f ms | Med=%.2f | P95=%.2f | P99=%.2f | Max=%.2f ms\n",
+        avgMs, medMs, p95Ms, p99Ms, maxMs);
+    logMsg("[RDNA3-MLFG]   Jitter   : Avg|dDT|=%.2f ms | P95|dDT|=%.2f ms | Stutter(>1.5x=%zu, >2.0x=%zu)\n",
+        avgJit, p95Jit, stut15, stut20);
+
+    if (writeCsv) {
+        auto dumpCsv = [&](const std::string& p) {
+            if (p.empty()) return;
+            FILE* f = fopen(p.c_str(), "w");
+            if (!f) return;
+            fprintf(f, "frame,dt_ms,abs_delta_ms\n");
+            for (size_t i = 0; i < n; ++i) {
+                float d = (i > 0) ? fabsf(g_pacingDtMs[i] - g_pacingDtMs[i - 1]) : 0.0f;
+                fprintf(f, "%zu,%.4f,%.4f\n", i + 1, g_pacingDtMs[i], d);
+            }
+            fclose(f);
+        };
+        if (!g_dllDir.empty())   dumpCsv(g_dllDir + "rdna3_mlfg_pacing.csv");
+        if (!g_localDir.empty()) dumpCsv(g_localDir + "\\pacing.csv");
+    }
+}
+
+static void recordFgPacingSample() {
+    LARGE_INTEGER now{};
+    QueryPerformanceCounter(&now);
+    bool shouldPeriodicLog = false;
+    bool shouldPeriodicCsv = false;
+    {
+        std::lock_guard<std::mutex> lk(g_pacingMtx);
+        if (g_lastFgQpc.QuadPart != 0 && g_qpcFreq.QuadPart > 0) {
+            float dtMs = (float)(1000.0 * (double)(now.QuadPart - g_lastFgQpc.QuadPart) / (double)g_qpcFreq.QuadPart);
+            // Ignore pause/alt-tab gaps > 500 ms so menu pauses don't skew pacing percentiles
+            if (dtMs > 0.1f && dtMs < 500.0f && g_pacingDtMs.size() < 30000) {
+                g_pacingDtMs.push_back(dtMs);
+                if (g_pacingDtMs.size() % 300 == 0) shouldPeriodicLog = true;
+                if (g_pacingDtMs.size() % 1200 == 0) shouldPeriodicCsv = true;
+            }
+        }
+        g_lastFgQpc = now;
+    }
+    if (shouldPeriodicLog) {
+        flushPacingReport("periodic", shouldPeriodicCsv);
+    }
+}
+
+static int readIntEnvOrIni(const char* envName, const char* iniPath, const char* keyName, int defVal) {
+    char envBuf[32] = {};
+    if (GetEnvironmentVariableA(envName, envBuf, sizeof(envBuf)) > 0) {
+        return atoi(envBuf);
+    }
+    return (int)GetPrivateProfileIntA("Settings", keyName, defVal, iniPath);
+}
+
+static bool computeFileSha256Hex(const std::string& filePath, char outHex[65]) {
+    outHex[0] = '\0';
+    HMODULE hBcrypt = LoadLibraryA("bcrypt.dll");
+    if (!hBcrypt) return false;
+    typedef LONG (WINAPI *PFN_OpenAlg)(void**, LPCWSTR, LPCWSTR, ULONG);
+    typedef LONG (WINAPI *PFN_CloseAlg)(void*, ULONG);
+    typedef LONG (WINAPI *PFN_GetProp)(void*, LPCWSTR, PUCHAR, ULONG, PULONG, ULONG);
+    typedef LONG (WINAPI *PFN_CreateHash)(void*, void**, PUCHAR, ULONG, PUCHAR, ULONG, ULONG);
+    typedef LONG (WINAPI *PFN_HashData)(void*, PUCHAR, ULONG, ULONG);
+    typedef LONG (WINAPI *PFN_FinishHash)(void*, PUCHAR, ULONG, ULONG);
+    typedef LONG (WINAPI *PFN_DestroyHash)(void*);
+    auto pOpen   = (PFN_OpenAlg)GetProcAddress(hBcrypt, "BCryptOpenAlgorithmProvider");
+    auto pClose  = (PFN_CloseAlg)GetProcAddress(hBcrypt, "BCryptCloseAlgorithmProvider");
+    auto pProp   = (PFN_GetProp)GetProcAddress(hBcrypt, "BCryptGetProperty");
+    auto pCreate = (PFN_CreateHash)GetProcAddress(hBcrypt, "BCryptCreateHash");
+    auto pData   = (PFN_HashData)GetProcAddress(hBcrypt, "BCryptHashData");
+    auto pFinish = (PFN_FinishHash)GetProcAddress(hBcrypt, "BCryptFinishHash");
+    auto pDestr  = (PFN_DestroyHash)GetProcAddress(hBcrypt, "BCryptDestroyHash");
+    if (!pOpen || !pClose || !pProp || !pCreate || !pData || !pFinish || !pDestr) return false;
+
+    HANDLE hFile = CreateFileA(filePath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (hFile == INVALID_HANDLE_VALUE) return false;
+
+    void* hAlg = nullptr;
+    void* hHash = nullptr;
+    bool ok = false;
+    if (pOpen(&hAlg, L"SHA256", nullptr, 0) == 0) {
+        DWORD objLen = 0, cbRes = 0;
+        if (pProp(hAlg, L"ObjectLength", (PUCHAR)&objLen, sizeof(objLen), &cbRes, 0) == 0 && objLen > 0) {
+            std::vector<uint8_t> hashObj(objLen);
+            if (pCreate(hAlg, &hHash, hashObj.data(), objLen, nullptr, 0, 0) == 0) {
+                std::vector<uint8_t> buf(262144);
+                DWORD rd = 0;
+                bool readOk = true;
+                while (ReadFile(hFile, buf.data(), (DWORD)buf.size(), &rd, nullptr) && rd > 0) {
+                    if (pData(hHash, buf.data(), rd, 0) != 0) { readOk = false; break; }
+                }
+                uint8_t digest[32] = {};
+                if (readOk && pFinish(hHash, digest, 32, 0) == 0) {
+                    static const char* kHex = "0123456789ABCDEF";
+                    for (int i = 0; i < 32; ++i) {
+                        outHex[i * 2]     = kHex[digest[i] >> 4];
+                        outHex[i * 2 + 1] = kHex[digest[i] & 0xF];
+                    }
+                    outHex[64] = '\0';
+                    ok = true;
+                }
+                pDestr(hHash);
+            }
+        }
+        pClose(hAlg, 0);
+    }
+    CloseHandle(hFile);
+    return ok;
+}
+
+static bool readBoolEnvOrIni(const char* envName, const char* iniPath, const char* keyName, bool defVal) {
+    char envBuf[16] = {};
+    if (GetEnvironmentVariableA(envName, envBuf, sizeof(envBuf)) > 0) {
+        return (envBuf[0] == '1' || envBuf[0] == 't' || envBuf[0] == 'T' || envBuf[0] == 'y' || envBuf[0] == 'Y');
+    }
+    return GetPrivateProfileIntA("Settings", keyName, defVal ? 1 : 0, iniPath) != 0;
+}
+
+static void ensureLoaded() {
+    std::call_once(g_initOnce, []() {
+        initFp8Lut();
+        char path[MAX_PATH] = {};
+        GetModuleFileNameA(g_selfMod, path, MAX_PATH);
+        std::string dir(path);
+        auto slash = dir.find_last_of("\\/");
+        if (slash != std::string::npos) dir = dir.substr(0, slash + 1);
+        else dir.clear();
+
+        std::string iniPath = dir + "rdna3_mlfg.ini";
+        g_dllDir = dir;
+        g_cfgDisableLog        = readBoolEnvOrIni("MLFG_DISABLE_LOG",   iniPath.c_str(), "DisableLog",        false);
+        g_cfgForceRdna2        = readBoolEnvOrIni("MLFG_FORCE_RDNA2",   iniPath.c_str(), "ForceRDNA2",        false);
+        g_cfgForceSync         = readBoolEnvOrIni("MLFG_FORCE_SYNC",    iniPath.c_str(), "ForceSyncPacing",   false);
+        g_cfgAllowAbove4K      = readBoolEnvOrIni("MLFG_ALLOW_ABOVE_4K", iniPath.c_str(), "AllowAbove4K",     false);
+        g_cfgEnablePacingStats = readBoolEnvOrIni("MLFG_PACING_STATS",  iniPath.c_str(), "EnablePacingStats", false);
+        g_cfgDebugPacingLines  = readBoolEnvOrIni("MLFG_DEBUG_PACING",  iniPath.c_str(), "DebugPacingLines",  false);
+        g_cfgAutoVrrCap        = readBoolEnvOrIni("MLFG_AUTO_VRR_CAP",  iniPath.c_str(), "AutoVrrCap",        true);
+        g_cfgTargetBaseFps     = readIntEnvOrIni ("MLFG_TARGET_BASE_FPS", iniPath.c_str(), "TargetBaseFps",   0);
+        g_cfgFrameGenMultiplier = readIntEnvOrIni("MLFG_MULTIPLIER",      iniPath.c_str(), "FrameGenMultiplier", 2);
+        if (g_cfgFrameGenMultiplier < 2) g_cfgFrameGenMultiplier = 2;
+        if (g_cfgFrameGenMultiplier > 4) g_cfgFrameGenMultiplier = 4;
+        if (g_cfgTargetBaseFps < 0) g_cfgTargetBaseFps = 0;
+        if (g_cfgTargetBaseFps > 360) g_cfgTargetBaseFps = 360;
+
+        QueryPerformanceFrequency(&g_qpcFreq);
+        if (g_cfgEnablePacingStats) {
+            g_pacingDtMs.reserve(30000);
+        }
+        // Enable 1 ms Windows timer resolution so live 3x/4x sub-frame Hybrid Sleep+Spin pacer is sub-0.1 ms accurate!
+        initWinmmHighResTimer();
+        mfg::initEngine(logMsg, iniPath, g_cfgFrameGenMultiplier, g_cfgAutoVrrCap);
+
+        if (!g_cfgDisableLog) {
+            std::string logPath = dir + "rdna3_mlfg.log";
+            g_log = fopen(logPath.c_str(), "w");
+
+            char localApp[MAX_PATH] = {};
+            if (GetEnvironmentVariableA("LOCALAPPDATA", localApp, MAX_PATH) > 0) {
+                g_localDir = std::string(localApp) + "\\RDNA3-MLFG";
+                CreateDirectoryA(g_localDir.c_str(), nullptr);
+                std::string localLog = g_localDir + "\\last_run.log";
+                g_logLocal = fopen(localLog.c_str(), "w");
+            }
+        }
+
+        char exePath[MAX_PATH] = {};
+        GetModuleFileNameA(nullptr, exePath, MAX_PATH);
+        const char* kBanner = "v1.2.3-RDNA-MLFG-MFG";
+        logMsg("[RDNA3-MLFG] %s Initializing (pid=%lu exe=%s dir=%s scratchTarget=%llu B)\n",
+            kBanner, (unsigned long)GetCurrentProcessId(), exePath, dir.c_str(), (unsigned long long)NEW_SCRATCH_SIZE);
+        logMsg("[RDNA3-MLFG] Config: FrameGenMultiplier=%dx AutoVrrCap=%d ForceSyncPacing=%d TargetBaseFps=%d EnablePacingStats=%d DebugPacingLines=%d ForceRDNA2=%d AllowAbove4K=%d DisableLog=%d (ini=%s)\n",
+            g_cfgFrameGenMultiplier, (int)g_cfgAutoVrrCap, (int)g_cfgForceSync, g_cfgTargetBaseFps, (int)g_cfgEnablePacingStats, (int)g_cfgDebugPacingLines,
+            (int)g_cfgForceRdna2, (int)g_cfgAllowAbove4K, (int)g_cfgDisableLog, iniPath.c_str());
+
+        std::string origPath = dir + "amd_fidelityfx_framegeneration_dx12_orig.dll";
+        HMODULE extOrig = LoadLibraryA(origPath.c_str());
+        if (extOrig) {
+            char shaHex[65] = {};
+            if (computeFileSha256Hex(origPath, shaHex)) {
+                bool hashMatch = (_stricmp(shaHex, kExpectedOrigSha256) == 0);
+                logMsg("[RDNA3-MLFG] External _orig.dll SHA-256: %s (%s)\n",
+                    shaHex, hashMatch ? "VERIFIED Official AMD FSR 4.0.2" : "UNVERIFIED hash - checking gate bytes");
+            }
+            const uint8_t* gateChk = (const uint8_t*)extOrig + 0x1060B0;
+            const uint8_t exp402[6] = {0x48, 0x89, 0x5C, 0x24, 0x10, 0x55};
+            const uint8_t patched402[6] = {0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3};
+            if (memcmp(gateChk, exp402, 6) == 0 || memcmp(gateChk, patched402, 6) == 0) {
+                g_origDll = extOrig;
+                logMsg("[RDNA3-MLFG] Using external 4.0.2 _orig.dll -> %p\n", g_origDll);
+            } else {
+                logMsg("[RDNA3-MLFG] ERROR: External _orig.dll is NOT AMD FSR 4.0.2 (gate signature mismatch)!\n");
+                FreeLibrary(extOrig);
+            }
+        }
+        if (!g_origDll) {
+            logMsg("[RDNA3-MLFG] ERROR: Missing official AMD FSR 4.0.2 core DLL!\n");
+            logMsg("[RDNA3-MLFG] Place official AMD FSR 4.0.2 'amd_fidelityfx_framegeneration_dx12.dll' renamed as 'amd_fidelityfx_framegeneration_dx12_orig.dll' in: %s\n", dir.c_str());
+            return;
+        }
+
+        // Verify signature and unlock 4.0.2 hardware gate (RVA 0x1060B0)
+        uint8_t* gate = (uint8_t*)g_origDll + 0x1060B0;
+        const uint8_t expected[6] = {0x48, 0x89, 0x5C, 0x24, 0x10, 0x55};
+        if (memcmp(gate, expected, 6) == 0) {
+            DWORD oldP = 0;
+            if (VirtualProtect(gate, 16, PAGE_EXECUTE_READWRITE, &oldP)) {
+                const uint8_t patch[6] = {0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3}; // mov eax, 1; ret
+                memcpy(gate, patch, 6);
+                VirtualProtect(gate, 16, oldP, &oldP);
+                FlushInstructionCache(GetCurrentProcess(), gate, 16);
+                logMsg("[RDNA3-MLFG] Patched MLFG 4.0.2 RDNA4 gate at RVA 0x1060B0 -> OK\n");
+            }
+        } else {
+            logMsg("[RDNA3-MLFG] WARNING: Unexpected bytes at RVA 0x1060B0: %02X %02X %02X %02X %02X %02X\n",
+                gate[0], gate[1], gate[2], gate[3], gate[4], gate[5]);
+        }
+
+        // Also unlock Windows 10 build check in FSR 4.0.2 IsSupported (RVA 0xF3051: cmp build, 22000; jb +4)
+        uint8_t* win11Gate = (uint8_t*)g_origDll + 0xF3051;
+        const uint8_t expWin11[10] = {0x81, 0x7C, 0x24, 0x3C, 0xEC, 0x55, 0x00, 0x00, 0x72, 0x04};
+        if (memcmp(win11Gate, expWin11, 10) == 0) {
+            DWORD oldP = 0;
+            if (VirtualProtect(win11Gate + 8, 4, PAGE_EXECUTE_READWRITE, &oldP)) {
+                win11Gate[8] = 0x90; // nop
+                win11Gate[9] = 0x90; // nop
+                VirtualProtect(win11Gate + 8, 4, oldP, &oldP);
+                FlushInstructionCache(GetCurrentProcess(), win11Gate + 8, 4);
+                logMsg("[RDNA3-MLFG] Patched MLFG 4.0.2 Win11-only gate at RVA 0xF3059 -> OK (Win10 unlocked)\n");
+            }
+        }
+
+        // Install uniform 1/N pacer & zero-stall instant reset hook in AMD ML Interpolation Thread (RVA 0xFF3F6)
+        mfg::installAmdPacerHook(g_origDll);
+
+        g_origCreateContext  = (PFN_ffxCreateContext) GetProcAddress(g_origDll, "ffxCreateContext");
+        g_origDestroyContext = (PFN_ffxDestroyContext)GetProcAddress(g_origDll, "ffxDestroyContext");
+        g_origConfigure      = (PFN_ffxConfigure)     GetProcAddress(g_origDll, "ffxConfigure");
+        g_origQuery          = (PFN_ffxQuery)         GetProcAddress(g_origDll, "ffxQuery");
+        g_origDispatch       = (PFN_ffxDispatch)      GetProcAddress(g_origDll, "ffxDispatch");
+        logMsg("[RDNA3-MLFG] Loaded original DLL=%p, all 5 exports resolved=%d\n",
+            g_origDll, (g_origCreateContext && g_origDestroyContext && g_origConfigure && g_origQuery && g_origDispatch) ? 1 : 0);
+    });
+}
+
+// Active hook state protected by mutex during ffxCreateContext / first ffxDispatch
+static std::mutex g_hookMtx;
+static thread_local bool g_inCreateContext = false;
+
+static ID3D12Resource* g_lastScratchRes = nullptr;
+static ID3D12Resource* g_lastInitDefRes = nullptr;
+static ID3D12Resource* g_lastInitUpRes  = nullptr;
+static int g_replacedPsoCount = 0;
+static bool g_useRdna2Swm = false;
+
+static bool loadR2ShaderPack(HMODULE selfMod) {
+    if (g_r2Loaded) return !g_r2Shaders.empty();
+    g_r2Loaded = true;
+    HRSRC hRes = FindResourceA(selfMod, MAKEINTRESOURCEA(101), RT_RCDATA);
+    if (!hRes) { logMsg("[RDNA3-MLFG] ERROR: RDNA2 RCDATA resource 101 not found!\n"); return false; }
+    DWORD resSz = SizeofResource(selfMod, hRes);
+    HGLOBAL hMem = LoadResource(selfMod, hRes);
+    const uint8_t* ptr = hMem ? (const uint8_t*)LockResource(hMem) : nullptr;
+    if (!ptr || resSz < sizeof(R2PackHeader)) { logMsg("[RDNA3-MLFG] ERROR: Invalid RDNA2 resource\n"); return false; }
+    R2PackHeader hdr{};
+    memcpy(&hdr, ptr, sizeof(hdr));
+    if (hdr.magic != 0x48533252u || sizeof(hdr) + hdr.compSize > resSz) {
+        logMsg("[RDNA3-MLFG] ERROR: Corrupt RDNA2 pack header\n"); return false;
+    }
+    HMODULE ntdll = GetModuleHandleA("ntdll.dll");
+    auto pWork = (PFN_RtlGetCompressionWorkSpaceSize)GetProcAddress(ntdll, "RtlGetCompressionWorkSpaceSize");
+    auto pDec  = (PFN_RtlDecompressBufferEx)GetProcAddress(ntdll, "RtlDecompressBufferEx");
+    if (!pWork || !pDec) { logMsg("[RDNA3-MLFG] ERROR: ntdll decompression unavailable\n"); return false; }
+    ULONG wsComp = 0, wsFrag = 0;
+    pWork(FMT_XPRESS_HUFF_DECOMP, &wsComp, &wsFrag);
+    std::vector<uint8_t> ws(wsFrag);
+    g_r2DecompBuf.resize(hdr.rawSize);
+    ULONG outSz = 0;
+    LONG st = pDec(FMT_XPRESS_HUFF_DECOMP, g_r2DecompBuf.data(), hdr.rawSize,
+                   (PUCHAR)(ptr + sizeof(hdr)), hdr.compSize, &outSz, ws.data());
+    if (st != 0 || outSz != hdr.rawSize) {
+        logMsg("[RDNA3-MLFG] ERROR: RtlDecompressBufferEx failed st=0x%08lX\n", st);
+        g_r2DecompBuf.clear();
+        return false;
+    }
+    const R2PackEntry* ents = (const R2PackEntry*)g_r2DecompBuf.data();
+    const uint8_t* payload = g_r2DecompBuf.data() + hdr.count * sizeof(R2PackEntry);
+    for (uint32_t i = 0; i < hdr.count; i++) {
+        g_r2Shaders[(int)ents[i].passId] = { payload + ents[i].offset, (size_t)ents[i].size };
+    }
+    logMsg("[RDNA3-MLFG] Decompressed RDNA2 Pure-SM6.6 shader pack: %u shaders (%u B -> %u B)\n",
+        hdr.count, hdr.compSize, hdr.rawSize);
+    return true;
+}
+
+struct ContextState {
+    ID3D12Resource* initDef = nullptr;
+    ID3D12Resource* initUp  = nullptr;
+    bool fp16TailUploaded   = false;
+    int  dispatchTries      = 0;
+};
+static std::unordered_map<ffxContext, ContextState> g_contexts;
+static std::atomic<int> g_pendingTailUploads{0};
+
+// Original ID3D12Device vtable function pointers
+static HRESULT (STDMETHODCALLTYPE *g_origCreateComputePSO)(ID3D12Device*, const D3D12_COMPUTE_PIPELINE_STATE_DESC*, REFIID, void**) = nullptr;
+static void    (STDMETHODCALLTYPE *g_origCreateSRV)(ID3D12Device*, ID3D12Resource*, const D3D12_SHADER_RESOURCE_VIEW_DESC*, D3D12_CPU_DESCRIPTOR_HANDLE) = nullptr;
+static void    (STDMETHODCALLTYPE *g_origCreateUAV)(ID3D12Device*, ID3D12Resource*, ID3D12Resource*, const D3D12_UNORDERED_ACCESS_VIEW_DESC*, D3D12_CPU_DESCRIPTOR_HANDLE) = nullptr;
+static HRESULT (STDMETHODCALLTYPE *g_origCreateCommittedResource)(ID3D12Device*, const D3D12_HEAP_PROPERTIES*, D3D12_HEAP_FLAGS, const D3D12_RESOURCE_DESC*, D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE*, REFIID, void**) = nullptr;
+
+static int findMlfi4kPass(const void* bc, size_t len, bool* outIs8k = nullptr) {
+    if (!bc || len < 32) return -1;
+    const char* p = (const char*)bc;
+    for (size_t i = 0; i + 15 < len; i++) {
+        if (memcmp(p + i, "mlfi_4k_pass", 12) == 0) {
+            return atoi(p + i + 12);
+        }
+        if (outIs8k && memcmp(p + i, "mlfi_8k_pass", 12) == 0) {
+            *outIs8k = true;
+            return atoi(p + i + 12);
+        }
+    }
+    return -1;
+}
+
+static HRESULT STDMETHODCALLTYPE hook_CreateComputePSO(ID3D12Device* dev, const D3D12_COMPUTE_PIPELINE_STATE_DESC* desc, REFIID riid, void** pp) {
+    if (g_inCreateContext && desc && desc->CS.pShaderBytecode) {
+        bool is8k = false;
+        int pn = findMlfi4kPass(desc->CS.pShaderBytecode, desc->CS.BytecodeLength, &is8k);
+        if (is8k) {
+            static int s_8kWarn = 0;
+            if (s_8kWarn < 3) {
+                s_8kWarn++;
+                logMsg("[RDNA3-MLFG] WARNING: Unpatched mlfi_8k_pass%d shader encountered (>4K not supported on RDNA 3 FP16 path)\n", pn);
+            }
+            return g_origCreateComputePSO(dev, desc, riid, pp);
+        }
+        if (g_useRdna2Swm) {
+            auto it = g_r2Shaders.find(pn);
+            if (it != g_r2Shaders.end()) {
+                D3D12_COMPUTE_PIPELINE_STATE_DESC mod = *desc;
+                mod.CS.pShaderBytecode = it->second.data;
+                mod.CS.BytecodeLength  = it->second.size;
+                HRESULT hr = g_origCreateComputePSO(dev, &mod, riid, pp);
+                g_replacedPsoCount++;
+                if (FAILED(hr)) {
+                    logMsg("[RDNA3-MLFG] ERROR: RDNA2 PSO mlfi_4k_pass%d FAILED hr=0x%08lX\n", pn, hr);
+                }
+                return hr;
+            }
+        } else {
+            for (const auto& opt : k_r3opt_shaders) {
+                if (opt.passId == pn) {
+                    D3D12_COMPUTE_PIPELINE_STATE_DESC mod = *desc;
+                    mod.CS.pShaderBytecode = opt.data;
+                    mod.CS.BytecodeLength  = opt.size;
+                    HRESULT hr = g_origCreateComputePSO(dev, &mod, riid, pp);
+                    g_replacedPsoCount++;
+                    if (FAILED(hr)) {
+                        logMsg("[RDNA3-MLFG] ERROR: R3Opt PSO mlfi_4k_pass%d FAILED hr=0x%08lX\n", pn, hr);
+                    }
+                    return hr;
+                }
+            }
+            if (pn >= 156 && pn <= 186) {
+                D3D12_COMPUTE_PIPELINE_STATE_DESC mod = *desc;
+                const auto& entry = k_island_4k[pn - 156];
+                mod.CS.pShaderBytecode = entry.data;
+                mod.CS.BytecodeLength  = entry.size;
+                HRESULT hr = g_origCreateComputePSO(dev, &mod, riid, pp);
+                g_replacedPsoCount++;
+                if (FAILED(hr)) {
+                    logMsg("[RDNA3-MLFG] ERROR: Replacement PSO mlfi_4k_pass%d FAILED hr=0x%08lX\n", pn, hr);
+                }
+                return hr;
+            }
+        }
+        // Unreplaced pass inside ffxCreateContext: still log if driver rejects it!
+        HRESULT hr = g_origCreateComputePSO(dev, desc, riid, pp);
+        if (SUCCEEDED(hr) && pn == 190 && pp && *pp) {
+            mfg::onPass190Created(dev, desc, (ID3D12PipelineState*)(*pp), g_origCreateComputePSO);
+        } else if (FAILED(hr)) {
+            logMsg("[RDNA3-MLFG] ERROR: Unreplaced PSO pass=%d (len=%zu) FAILED hr=0x%08lX\n",
+                pn, desc->CS.BytecodeLength, hr);
+        }
+        return hr;
+    }
+    return g_origCreateComputePSO(dev, desc, riid, pp);
+}
+
+static HRESULT STDMETHODCALLTYPE hook_CreateCommittedResource(
+    ID3D12Device* dev, const D3D12_HEAP_PROPERTIES* hp, D3D12_HEAP_FLAGS fl,
+    const D3D12_RESOURCE_DESC* rd, D3D12_RESOURCE_STATES st,
+    const D3D12_CLEAR_VALUE* cv, REFIID riid, void** pp)
+{
+    if (g_inCreateContext && rd && hp && rd->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+        if (rd->Width == ORIG_SCRATCH_SIZE && hp->Type == D3D12_HEAP_TYPE_DEFAULT) {
+            D3D12_RESOURCE_DESC mod = *rd;
+            mod.Width = NEW_SCRATCH_SIZE;
+            HRESULT hr = g_origCreateCommittedResource(dev, hp, fl, &mod, st, cv, riid, pp);
+            if (SUCCEEDED(hr) && pp && *pp) {
+                g_lastScratchRes = (ID3D12Resource*)(*pp);
+                logMsg("[RDNA3-MLFG] Expanded ScratchBuffer %p: %llu -> %llu B\n",
+                    g_lastScratchRes, (unsigned long long)ORIG_SCRATCH_SIZE, (unsigned long long)NEW_SCRATCH_SIZE);
+            }
+            return hr;
+        }
+        if (rd->Width == ORIG_INIT_SIZE) {
+            D3D12_RESOURCE_DESC mod = *rd;
+            mod.Width = NEW_INIT_SIZE;
+            HRESULT hr = g_origCreateCommittedResource(dev, hp, fl, &mod, st, cv, riid, pp);
+            if (SUCCEEDED(hr) && pp && *pp) {
+                if (hp->Type == D3D12_HEAP_TYPE_DEFAULT) {
+                    g_lastInitDefRes = (ID3D12Resource*)(*pp);
+                    logMsg("[RDNA3-MLFG] Expanded InitializerBuffer DEFAULT %p: %llu -> %llu B\n",
+                        g_lastInitDefRes, (unsigned long long)ORIG_INIT_SIZE, (unsigned long long)NEW_INIT_SIZE);
+                } else if (hp->Type == D3D12_HEAP_TYPE_UPLOAD) {
+                    g_lastInitUpRes = (ID3D12Resource*)(*pp);
+                    logMsg("[RDNA3-MLFG] Expanded InitializerBuffer UPLOAD  %p: %llu -> %llu B\n",
+                        g_lastInitUpRes, (unsigned long long)ORIG_INIT_SIZE, (unsigned long long)NEW_INIT_SIZE);
+                }
+            }
+            return hr;
+        }
+    }
+    return g_origCreateCommittedResource(dev, hp, fl, rd, st, cv, riid, pp);
+}
+
+static void STDMETHODCALLTYPE hook_CreateSRV(
+    ID3D12Device* dev, ID3D12Resource* res, const D3D12_SHADER_RESOURCE_VIEW_DESC* desc, D3D12_CPU_DESCRIPTOR_HANDLE h)
+{
+    if (g_inCreateContext && res && desc && desc->ViewDimension == D3D12_SRV_DIMENSION_BUFFER) {
+        if (res == g_lastScratchRes && desc->Buffer.NumElements == (UINT)(ORIG_SCRATCH_SIZE / 4)) {
+            D3D12_SHADER_RESOURCE_VIEW_DESC mod = *desc;
+            mod.Buffer.NumElements = (UINT)(NEW_SCRATCH_SIZE / 4);
+            g_origCreateSRV(dev, res, &mod, h);
+            return;
+        }
+        if (res == g_lastInitDefRes && desc->Buffer.NumElements == (UINT)(ORIG_INIT_SIZE / 4)) {
+            D3D12_SHADER_RESOURCE_VIEW_DESC mod = *desc;
+            mod.Buffer.NumElements = (UINT)(NEW_INIT_SIZE / 4);
+            g_origCreateSRV(dev, res, &mod, h);
+            return;
+        }
+    }
+    g_origCreateSRV(dev, res, desc, h);
+}
+
+static void STDMETHODCALLTYPE hook_CreateUAV(
+    ID3D12Device* dev, ID3D12Resource* res, ID3D12Resource* cnt, const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc, D3D12_CPU_DESCRIPTOR_HANDLE h)
+{
+    if (g_inCreateContext && res && desc && desc->ViewDimension == D3D12_UAV_DIMENSION_BUFFER) {
+        if (res == g_lastScratchRes && desc->Buffer.NumElements == (UINT)(ORIG_SCRATCH_SIZE / 4)) {
+            D3D12_UNORDERED_ACCESS_VIEW_DESC mod = *desc;
+            mod.Buffer.NumElements = (UINT)(NEW_SCRATCH_SIZE / 4);
+            g_origCreateUAV(dev, res, cnt, &mod, h);
+            return;
+        }
+    }
+    g_origCreateUAV(dev, res, cnt, desc, h);
+}
+
+// CommandList CopyBufferRegion hook for first-frame InitializerBuffer FP16 tail copy
+static void (STDMETHODCALLTYPE *g_origCopyBufferRegion)(ID3D12GraphicsCommandList*, ID3D12Resource*, UINT64, ID3D12Resource*, UINT64, UINT64) = nullptr;
+static ID3D12Resource* g_activeCopyDst = nullptr;
+static ID3D12Resource* g_activeCopySrc = nullptr;
+static bool g_didExpandCopy = false;
+
+static void STDMETHODCALLTYPE hook_CopyBufferRegion(
+    ID3D12GraphicsCommandList* cl, ID3D12Resource* dst, UINT64 dstOff, ID3D12Resource* src, UINT64 srcOff, UINT64 numBytes)
+{
+    if (dst == g_activeCopyDst && src == g_activeCopySrc && dstOff == 0 && srcOff == 0 && numBytes == ORIG_INIT_SIZE) {
+        logMsg("[RDNA3-MLFG] Expanded CopyBufferRegion InitializerBuffer: %llu -> %llu B\n",
+            (unsigned long long)numBytes, (unsigned long long)NEW_INIT_SIZE);
+        numBytes = NEW_INIT_SIZE;
+        g_didExpandCopy = true;
+    }
+    g_origCopyBufferRegion(cl, dst, dstOff, src, srcOff, numBytes);
+}
+
+static bool isRdna3Or4PciDevice(uint32_t vendorId, uint32_t deviceId) {
+    if (vendorId != 0x1002u) return false;
+    // Navi 31/32/33 (RDNA 3 discrete RX 7000) & Navi 4x (RDNA 4 RX 9000)
+    if (deviceId >= 0x7440u && deviceId <= 0x749Fu) return true;
+    if (deviceId >= 0x7550u && deviceId <= 0x759Fu) return true;
+    // RDNA 3 / 3.5 APUs (Phoenix, Hawk Point, Strix Point, Strix Halo, Krackan)
+    if (deviceId == 0x15BFu || deviceId == 0x15C8u || deviceId == 0x150Eu ||
+        deviceId == 0x1586u || deviceId == 0x1681u || deviceId == 0x1114u) return true;
+    return false;
+}
+
+static bool detectHardwareWmmaFp16(ID3D12Device* dev) {
+    if (g_cfgForceRdna2) {
+        logMsg("[RDNA3-MLFG] ForceRDNA2 enabled -> forcing RDNA 2 Pure-SM6.6 Software-WMMA path (ZERO AmdExt)\n");
+        return false;
+    }
+    if (!dev) return false;
+
+    bool probeRan = false;
+    bool hasFp16Wmma = false;
+    HMODULE hAmd = LoadLibraryA("amdxc64.dll");
+    if (hAmd) {
+        auto fn = (PFN_AmdExtD3DCreateInterface)GetProcAddress(hAmd, "AmdExtD3DCreateInterface");
+        if (fn) {
+            IAmdExtD3DFactory* fac = nullptr;
+            HRESULT hrFac = fn(dev, IID_IAmdExtD3DFactory, (void**)&fac);
+            if (SUCCEEDED(hrFac) && fac) {
+                IUnknown* dev8 = nullptr;
+                HRESULT hrDev8 = fac->CreateInterface(dev, IID_IAmdExtD3DDevice8, (void**)&dev8);
+                if (SUCCEEDED(hrDev8) && dev8) {
+                    typedef HRESULT (STDMETHODCALLTYPE *PFN_GetWM)(IUnknown*, uint64_t*, AmdWaveMatrixProps*);
+                    auto vt = *reinterpret_cast<void***>(dev8);
+                    auto pGetWM = reinterpret_cast<PFN_GetWM>(vt[16]);
+                    uint64_t cnt = 32;
+                    AmdWaveMatrixProps props[32]{};
+                    HRESULT hrWM = pGetWM(dev8, &cnt, props);
+                    if (SUCCEEDED(hrWM)) {
+                        probeRan = true;
+                        for (uint64_t i = 0; i < cnt && i < 32; ++i) {
+                            if (props[i].M == 16 && props[i].N == 16 && props[i].K == 16 && props[i].A == 0 && props[i].B == 0) {
+                                hasFp16Wmma = true;
+                                break;
+                            }
+                        }
+                    }
+                    dev8->Release();
+                } else {
+                    logMsg("[RDNA3-MLFG] IAmdExtD3DDevice8 unavailable hr=0x%08lX\n", hrDev8);
+                }
+                fac->Release();
+            } else {
+                logMsg("[RDNA3-MLFG] AmdExtD3DCreateInterface(dev) failed hr=0x%08lX (wrapped ID3D12Device or non-AMD)\n", hrFac);
+            }
+        }
+    }
+
+    if (!probeRan) {
+        // Fallback for wrapped ID3D12Device* (e.g. AGS/OptiScaler/Overlay): query DXGI adapter LUID
+        LUID luid = dev->GetAdapterLuid();
+        IDXGIFactory4* dxgiFac = nullptr;
+        if (SUCCEEDED(CreateDXGIFactory1(__uuidof(IDXGIFactory4), (void**)&dxgiFac)) && dxgiFac) {
+            IDXGIAdapter1* adp = nullptr;
+            if (SUCCEEDED(dxgiFac->EnumAdapterByLuid(luid, __uuidof(IDXGIAdapter1), (void**)&adp)) && adp) {
+                DXGI_ADAPTER_DESC1 ad{};
+                if (SUCCEEDED(adp->GetDesc1(&ad))) {
+                    hasFp16Wmma = isRdna3Or4PciDevice(ad.VendorId, ad.DeviceId);
+                    logMsg("[RDNA3-MLFG] DXGI LUID fallback: Vendor=0x%04X Device=0x%04X -> %s\n",
+                        ad.VendorId, ad.DeviceId, hasFp16Wmma ? "RDNA3/4 HW-WMMA" : "RDNA2/Generic Pure-SM6.6");
+                }
+                adp->Release();
+            }
+            dxgiFac->Release();
+        }
+    }
+
+    logMsg("[RDNA3-MLFG] Hardware FP16 WMMA probe: %s\n", hasFp16Wmma ? "SUPPORTED (RDNA 3 HW-WMMA path)" : "NOT SUPPORTED (RDNA 2 Pure-SM6.6 Software-WMMA path)");
+    return hasFp16Wmma;
+}
+
+static ID3D12Device* g_lastAmdExtEnabledDev = nullptr;
+static void enableAmdExtIntrinsics(ID3D12Device* dev) {
+    if (!dev || dev == g_lastAmdExtEnabledDev) return;
+    HMODULE hAmd = LoadLibraryA("amdxc64.dll");
+    if (!hAmd) return;
+    auto fn = (PFN_AmdExtD3DCreateInterface)GetProcAddress(hAmd, "AmdExtD3DCreateInterface");
+    if (!fn) return;
+    IAmdExtD3DFactory* fac = nullptr;
+    if (SUCCEEDED(fn(dev, IID_IAmdExtD3DFactory, (void**)&fac)) && fac) {
+        IAmdExtD3DShaderIntrinsics* intr = nullptr;
+        if (SUCCEEDED(fac->CreateInterface(dev, IID_IAmdExtD3DShaderIntrinsics, (void**)&intr)) && intr) {
+            HRESULT hr = intr->Enable();
+            logMsg("[RDNA3-MLFG] IAmdExtD3DShaderIntrinsics::Enable() hr=0x%08lX\n", hr);
+            if (SUCCEEDED(hr)) g_lastAmdExtEnabledDev = dev;
+            intr->Release();
+        }
+        fac->Release();
+    }
+}
+
+static ID3D12Device* g_lastLoggedAdapterDev = nullptr;
+static void logAdapterIdentityOnce(ID3D12Device* dev) {
+    if (!dev || dev == g_lastLoggedAdapterDev) return;
+    g_lastLoggedAdapterDev = dev;
+    LUID luid = dev->GetAdapterLuid();
+    IDXGIFactory4* dxgiFac = nullptr;
+    if (SUCCEEDED(CreateDXGIFactory1(__uuidof(IDXGIFactory4), (void**)&dxgiFac)) && dxgiFac) {
+        IDXGIAdapter1* adp = nullptr;
+        if (SUCCEEDED(dxgiFac->EnumAdapterByLuid(luid, __uuidof(IDXGIAdapter1), (void**)&adp)) && adp) {
+            DXGI_ADAPTER_DESC1 ad{};
+            if (SUCCEEDED(adp->GetDesc1(&ad))) {
+                char nameUtf8[256] = {};
+                WideCharToMultiByte(CP_UTF8, 0, ad.Description, -1, nameUtf8, sizeof(nameUtf8), nullptr, nullptr);
+                logMsg("[RDNA3-MLFG] Adapter: %s (Vendor=0x%04X Device=0x%04X VRAM=%llu MB)\n",
+                    nameUtf8, ad.VendorId, ad.DeviceId, (unsigned long long)(ad.DedicatedVideoMemory / (1024ULL * 1024ULL)));
+            }
+            adp->Release();
+        }
+        dxgiFac->Release();
+    }
+}
+
+static ID3D12Device* findDeviceInChain(ffxApiHeader* head) {
+    for (auto* p = head; p != nullptr; p = p->pNext) {
+        if (p->type == 0x00000002ULL) { // FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_DX12
+            return ((ffxCreateBackendDX12Desc*)p)->device;
+        }
+    }
+    return nullptr;
+}
+
+static ID3D12GraphicsCommandList* findCmdListInDispatch(const ffxApiHeader* head) {
+    for (const auto* p = head; p != nullptr; p = p->pNext) {
+        if (p->type == 0x00020003ULL) { // FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION -> commandList is right after header (offset 16)
+            return *(ID3D12GraphicsCommandList* const*)((const uint8_t*)p + 16);
+        }
+        if (p->type == 0x00020004ULL || p->type == 0x0002000CULL) { // PREPARE / PREPARE_V2 -> frameID(8)+flags(4)+pad(4) -> commandList at offset 32
+            return *(ID3D12GraphicsCommandList* const*)((const uint8_t*)p + 32);
+        }
+    }
+    return nullptr;
+}
+
+static const ffxApiHeader* findFrameGenCreateDesc(const ffxApiHeader* head) {
+    for (const auto* p = head; p != nullptr; p = p->pNext) {
+        if (p->type == 0x00020001ULL) return p; // FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION
+    }
+    return nullptr;
+}
+
+struct FfxOverrideVersionDesc { ffxApiHeader header; uint64_t versionId; };
+static const FfxOverrideVersionDesc* findOverrideVersion(const ffxApiHeader* head) {
+    for (const auto* p = head; p != nullptr; p = p->pNext) {
+        if (p->type == 5ULL) return (const FfxOverrideVersionDesc*)p; // FFX_API_DESC_TYPE_OVERRIDE_VERSION
+    }
+    return nullptr;
+}
+
+static void logDescChain(const char* apiName, const ffxApiHeader* head) {
+    std::string s;
+    int n = 0;
+    for (const auto* p = head; p != nullptr && n < 16; p = p->pNext, ++n) {
+        char buf[32];
+        snprintf(buf, sizeof(buf), "%s0x%08llX", n ? "->" : "", (unsigned long long)p->type);
+        s += buf;
+    }
+    logMsg("[RDNA3-MLFG] %s desc=[%s]\n", apiName, s.c_str());
+}
+
+extern "C" {
+
+ffxReturnCode_t ffxCreateContext(ffxContext* context, ffxApiHeader* desc, const void* memCb) {
+    ensureLoaded();
+    if (!g_origCreateContext) return 1;
+
+    logDescChain("ffxCreateContext", desc);
+
+    ID3D12Device* dev = findDeviceInChain(desc);
+    const ffxApiHeader* fgDesc = findFrameGenCreateDesc(desc);
+    if (!dev || !fgDesc) {
+        uint32_t scRc = 0;
+        if (mfg::tryHandleSwapChainCreate(context, desc, memCb,
+                (uint32_t(*)(void*, void*, const void*))g_origCreateContext, scRc)) {
+            logMsg("[RDNA3-MLFG] ffxCreateContext (SwapChain MFG hook) rc=%u ctx=%p\n",
+                scRc, context ? *context : nullptr);
+            return scRc;
+        }
+        ffxReturnCode_t rc = g_origCreateContext(context, desc, memCb);
+        logMsg("[RDNA3-MLFG] ffxCreateContext (passthrough, dev=%p) rc=%u ctx=%p\n",
+            dev, rc, context ? *context : nullptr);
+        return rc;
+    }
+
+    // 4K+ (>3840x2160) Safe Fallback Guard: mlfi_8k FP8 shaders are not transpiled for RDNA 3.
+    // ffxCreateContextDescFrameGeneration layout: header(16) + flags(4) + displaySize{w(4),h(4)} + maxRenderSize{w(4),h(4)}
+    const uint32_t dispW = *(const uint32_t*)((const uint8_t*)fgDesc + 20);
+    const uint32_t dispH = *(const uint32_t*)((const uint8_t*)fgDesc + 24);
+    const FfxOverrideVersionDesc* ovDesc = findOverrideVersion(desc);
+    const uint64_t reqVer = ovDesc ? ovDesc->versionId : 0ULL;
+    const bool isExplicit316 = (reqVer == 0xF600000000C01006ULL);
+
+    if ((dispW > 3840u || dispH > 2160u) && !g_cfgAllowAbove4K) {
+        if (isExplicit316) {
+            logMsg("[RDNA3-MLFG] Resolution %ux%u (>4K) with explicit FSR 3.1.6 -> passthrough OK\n", dispW, dispH);
+            return g_origCreateContext(context, desc, memCb);
+        }
+        if (reqVer == 0ULL) {
+            // Game did not pin a version: seamlessly fall back to built-in FSR 3.1.6 instead of crashing on mlfi_8k!
+            logMsg("[RDNA3-MLFG] Resolution %ux%u exceeds 4K (3840x2160); auto-falling back to FSR 3.1.6 for stability\n", dispW, dispH);
+            ffxApiHeader* tail = desc;
+            while (tail->pNext) tail = tail->pNext;
+            FfxOverrideVersionDesc fbOv = { { 5ULL, nullptr }, 0xF600000000C01006ULL };
+            tail->pNext = &fbOv.header;
+            ffxReturnCode_t rc = g_origCreateContext(context, desc, memCb);
+            tail->pNext = nullptr;
+            logMsg("[RDNA3-MLFG] >4K FSR 3.1.6 auto-fallback rc=%u ctx=%p\n", rc, context ? *context : nullptr);
+            return rc;
+        }
+        // Game explicitly requested FSR 4.0.2 at >4K: decline cleanly so host selects FSR 3.1.6
+        logMsg("[RDNA3-MLFG] Resolution %ux%u exceeds 4K (3840x2160); declining explicit MLFG 4.0.2 (rc=4 NO_PROVIDER -> fallback to FSR 3.1.6)\n", dispW, dispH);
+        return 4; // FFX_API_RETURN_NO_PROVIDER
+    }
+
+    if (isExplicit316) {
+        // Explicit FSR 3.1.6 request needs zero MLFG shader hooks
+        ffxReturnCode_t rc = g_origCreateContext(context, desc, memCb);
+        logMsg("[RDNA3-MLFG] ffxCreateContext (explicit FSR 3.1.6 passthrough, %ux%u) rc=%u ctx=%p\n",
+            dispW, dispH, rc, context ? *context : nullptr);
+        return rc;
+    }
+
+    std::lock_guard<std::mutex> lk(g_hookMtx);
+    logAdapterIdentityOnce(dev);
+    // Log D3D12 HighestShaderModel for diagnostics (MLFG 4.0.2 requires SM 6.6 = 0x66)
+    {
+        D3D12_FEATURE_DATA_SHADER_MODEL smData = { (D3D_SHADER_MODEL)0x68 };
+        HRESULT hrSm = dev->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &smData, sizeof(smData));
+        if (FAILED(hrSm)) {
+            smData.HighestShaderModel = (D3D_SHADER_MODEL)0x66;
+            hrSm = dev->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &smData, sizeof(smData));
+        }
+        logMsg("[RDNA3-MLFG] Device ShaderModel probe: hr=0x%08lX HighestSM=0x%X display=%ux%u\n",
+            hrSm, (unsigned)smData.HighestShaderModel, dispW, dispH);
+    }
+    bool hasHwWmma = detectHardwareWmmaFp16(dev);
+    g_useRdna2Swm = !hasHwWmma;
+    if (g_useRdna2Swm) {
+        if (!loadR2ShaderPack(g_selfMod)) {
+            logMsg("[RDNA3-MLFG] ERROR: RDNA 2 GPU detected in RDNA 3-only build (no RDNA2 shader pack); declining MLFG 4.0.2\n");
+            return 4; // FFX_API_RETURN_NO_PROVIDER -> graceful fallback to FSR 3.1.6!
+        }
+    } else {
+        enableAmdExtIntrinsics(dev);
+    }
+
+    g_lastScratchRes = nullptr;
+    g_lastInitDefRes = nullptr;
+    g_lastInitUpRes  = nullptr;
+    g_replacedPsoCount = 0;
+
+    // Temporarily hook ID3D12Device vtable slots 11 (PSO), 18 (SRV), 19 (UAV), 27 (CommittedResource)
+    // Always capture fresh originals from THIS device's vtable (never reuse stale vtable pointers!)
+    void** vt = *(void***)dev;
+    DWORD oldP = 0;
+    VirtualProtect(vt, 32 * sizeof(void*), PAGE_READWRITE, &oldP);
+    auto savedPSO = (decltype(g_origCreateComputePSO))vt[11];
+    auto savedSRV = (decltype(g_origCreateSRV))vt[18];
+    auto savedUAV = (decltype(g_origCreateUAV))vt[19];
+    auto savedRes = (decltype(g_origCreateCommittedResource))vt[27];
+    g_origCreateComputePSO        = savedPSO;
+    g_origCreateSRV               = savedSRV;
+    g_origCreateUAV               = savedUAV;
+    g_origCreateCommittedResource = savedRes;
+    InterlockedExchangePointer(&vt[11], (void*)hook_CreateComputePSO);
+    InterlockedExchangePointer(&vt[18], (void*)hook_CreateSRV);
+    InterlockedExchangePointer(&vt[19], (void*)hook_CreateUAV);
+    InterlockedExchangePointer(&vt[27], (void*)hook_CreateCommittedResource);
+
+    mfg::beginCreateContextPsos();
+    g_inCreateContext = true;
+    ffxReturnCode_t rc = g_origCreateContext(context, desc, memCb);
+    g_inCreateContext = false;
+    mfg::commitCreateContextPsos((rc == 0 && context) ? *context : nullptr);
+
+    // Restore THIS device's exact original vtable entries immediately!
+    InterlockedExchangePointer(&vt[11], (void*)savedPSO);
+    InterlockedExchangePointer(&vt[18], (void*)savedSRV);
+    InterlockedExchangePointer(&vt[19], (void*)savedUAV);
+    InterlockedExchangePointer(&vt[27], (void*)savedRes);
+    VirtualProtect(vt, 32 * sizeof(void*), oldP, &oldP);
+
+    logMsg("[RDNA3-MLFG] ffxCreateContext rc=%u ctx=%p replacedPSOs=%d initDef=%p initUp=%p\n",
+        rc, context ? *context : nullptr, g_replacedPsoCount, g_lastInitDefRes, g_lastInitUpRes);
+
+    // Pre-unpack 262,016 B of FP8 E4M3FN weights -> 524,032 B of IEEE FP16 at offset 10,657,152 in upload buffer!
+    if (rc == 0 && context && *context && g_lastInitUpRes && g_lastInitDefRes) {
+        uint8_t* ptr = nullptr;
+        HRESULT hr = g_lastInitUpRes->Map(0, nullptr, (void**)&ptr);
+        if (SUCCEEDED(hr) && ptr) {
+            const uint8_t* srcFp8 = ptr + INIT_FP8_START;
+            uint16_t* dstFp16 = (uint16_t*)(ptr + ORIG_INIT_SIZE);
+            for (uint64_t i = 0; i < INIT_FP8_LEN; i++) {
+                dstFp16[i] = g_fp8Lut[srcFp8[i]];
+            }
+            // Zero any trailing padding bytes
+            memset((uint8_t*)(dstFp16 + INIT_FP8_LEN), 0, (size_t)(EXTRA_INIT_SIZE - INIT_FP8_LEN * 2));
+            g_lastInitUpRes->Unmap(0, nullptr);
+            logMsg("[RDNA3-MLFG] Unpacked %llu FP8 E4M3FN weights -> %llu B FP16 at InitializerBuffer+%llu\n",
+                (unsigned long long)INIT_FP8_LEN, (unsigned long long)(INIT_FP8_LEN * 2), (unsigned long long)ORIG_INIT_SIZE);
+        } else {
+            logMsg("[RDNA3-MLFG] ERROR: Failed to Map InitializerBuffer upload staging hr=0x%08lX\n", hr);
+        }
+        ContextState cs;
+        cs.initDef = g_lastInitDefRes;
+        cs.initUp  = g_lastInitUpRes;
+        cs.fp16TailUploaded = false;
+        cs.dispatchTries = 0;
+        g_contexts[*context] = cs;
+        g_pendingTailUploads.fetch_add(1, std::memory_order_release);
+    }
+
+    return rc;
+}
+
+ffxReturnCode_t ffxDestroyContext(ffxContext* context, const void* memCb) {
+    ensureLoaded();
+    if (!g_origDestroyContext) return 1;
+    if (g_cfgEnablePacingStats) {
+        flushPacingReport("destroy", true);
+        std::lock_guard<std::mutex> plk(g_pacingMtx);
+        g_pacingDtMs.clear();
+        g_lastFgQpc.QuadPart = 0;
+    }
+    if (g_cfgTargetBaseFps > 0) {
+        g_pacerNextQpc.QuadPart = 0;
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_hookMtx);
+        if (context && *context) {
+            auto it = g_contexts.find(*context);
+            if (it != g_contexts.end()) {
+                if (!it->second.fp16TailUploaded) {
+                    int prev = g_pendingTailUploads.fetch_sub(1, std::memory_order_acq_rel);
+                    if (prev <= 0) g_pendingTailUploads.store(0, std::memory_order_release);
+                }
+                g_contexts.erase(it);
+            }
+        }
+    }
+    ffxContext destroyingCtx = context ? *context : nullptr;
+    mfg::beginDestroyContext(destroyingCtx);
+    ffxReturnCode_t rc = g_origDestroyContext(context, memCb);
+    mfg::finishDestroyContext(destroyingCtx);
+    return rc;
+}
+
+static int g_queryLogCount = 0;
+static int g_cfgLogCount = 0;
+
+ffxReturnCode_t ffxConfigure(ffxContext* context, const ffxApiHeader* desc) {
+    ensureLoaded();
+    if (!g_origConfigure) return 1;
+    const int forceSync = g_cfgForceSync ? 1 : 0;
+    if (desc && desc->type == 0x00020002ULL) {
+        const uint8_t* raw = (const uint8_t*)desc;
+        bool fgEn = raw[56] != 0;
+        bool asyncW = raw[57] != 0;
+        void* pCb = *(void* const*)(raw + 24);
+        void* hudRes = *(void* const*)(raw + 64);
+        bool onlyGen = raw[116] != 0;
+        mfg::onConfigureFg(fgEn, pCb != nullptr);
+        uint32_t origFlags = *(const uint32_t*)(raw + 112);
+        if (g_cfgLogCount < 8) {
+            g_cfgLogCount++;
+            logMsg("[RDNA3-MLFG] ffxConfigure FG: enabled=%d allowAsync=%d flags=0x%X presentCb=%p hudless=%p onlyGen=%d forceSync=%d\n",
+                fgEn ? 1 : 0, asyncW ? 1 : 0, origFlags, pCb, hudRes, onlyGen ? 1 : 0, forceSync);
+        }
+        bool modAsync = (forceSync == 1 && asyncW);
+        bool modFlags = (g_cfgDebugPacingLines && ((origFlags & 0x10u) == 0));
+        if (modAsync || modFlags) {
+            uint8_t* mut = const_cast<uint8_t*>(raw);
+            if (modAsync) mut[57] = 0;
+            if (modFlags) *(uint32_t*)(mut + 112) = (origFlags | 0x10u);
+            ffxReturnCode_t rc = g_origConfigure(context, desc);
+            if (modAsync) mut[57] = 1;
+            if (modFlags) *(uint32_t*)(mut + 112) = origFlags;
+            return rc;
+        }
+    } else if (g_cfgLogCount < 8) {
+        g_cfgLogCount++;
+        logDescChain("ffxConfigure", desc);
+    }
+    return g_origConfigure(context, desc);
+}
+
+ffxReturnCode_t ffxQuery(ffxContext* context, ffxApiHeader* desc) {
+    ensureLoaded();
+    if (!g_origQuery) return 1;
+    ffxReturnCode_t rc = g_origQuery(context, desc);
+    if (g_queryLogCount < 12) {
+        g_queryLogCount++;
+        logDescChain("ffxQuery", desc);
+        if (desc && desc->type == 0x00000004ULL) {
+            // ffxQueryDescGetVersions: +16 createDescType, +24 device, +32 outputCount*, +40 versionIds*, +48 versionNames*
+            uint64_t createType = *(const uint64_t*)((const uint8_t*)desc + 16);
+            void* qDev = *(void* const*)((const uint8_t*)desc + 24);
+            uint64_t* pCount = *(uint64_t* const*)((const uint8_t*)desc + 32);
+            const uint64_t* pIds = *(const uint64_t* const*)((const uint8_t*)desc + 40);
+            uint64_t cnt = pCount ? *pCount : 0;
+            logMsg("[RDNA3-MLFG] ffxQuery GetVersions: createType=0x%llX dev=%p rc=%u count=%llu\n",
+                (unsigned long long)createType, qDev, rc, (unsigned long long)cnt);
+            if (pIds && cnt > 0 && cnt <= 8) {
+                for (uint64_t i = 0; i < cnt; ++i) {
+                    logMsg("[RDNA3-MLFG]   version[%llu] = 0x%016llX\n", (unsigned long long)i, (unsigned long long)pIds[i]);
+                }
+            }
+        } else {
+            logMsg("[RDNA3-MLFG] ffxQuery rc=%u\n", rc);
+        }
+    }
+    return rc;
+}
+
+ffxReturnCode_t ffxDispatch(ffxContext* context, const ffxApiHeader* desc) {
+    // Lock-free hot path once InitializerBuffer FP16 tail is uploaded (zero mutex at 2x!)
+    if (g_origDispatch && g_pendingTailUploads.load(std::memory_order_acquire) == 0) {
+        if (desc && desc->type == 0x00020003ULL) {
+            if (g_cfgTargetBaseFps > 0) pacingWaitTargetFps();
+            if (g_cfgEnablePacingStats) recordFgPacingSample();
+            return mfg::dispatchFrameGenMfg(context, desc, (uint32_t(*)(void*, const void*))g_origDispatch);
+        }
+        return g_origDispatch(context, desc);
+    }
+    ensureLoaded();
+    if (!g_origDispatch) return 1;
+
+    // Slow path (first frame only): check if this context still needs InitializerBuffer CopyBufferRegion expanded
+    ID3D12GraphicsCommandList* cl = nullptr;
+    ID3D12Resource* initDef = nullptr;
+    ID3D12Resource* initUp  = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_hookMtx);
+        if (context && *context) {
+            auto it = g_contexts.find(*context);
+            if (it != g_contexts.end() && !it->second.fp16TailUploaded) {
+                cl = findCmdListInDispatch(desc);
+                if (cl) {
+                    initDef = it->second.initDef;
+                    initUp  = it->second.initUp;
+                }
+            }
+        }
+    }
+
+    if (cl && initDef && initUp) {
+        std::lock_guard<std::mutex> lk(g_hookMtx);
+        void** clvt = *(void***)cl;
+        if (clvt) {
+            DWORD oldP = 0;
+            VirtualProtect(clvt, 32 * sizeof(void*), PAGE_READWRITE, &oldP);
+            auto savedCopy = (decltype(g_origCopyBufferRegion))clvt[15];
+            g_origCopyBufferRegion = savedCopy;
+            g_activeCopyDst = initDef;
+            g_activeCopySrc = initUp;
+            g_didExpandCopy = false;
+            InterlockedExchangePointer(&clvt[15], (void*)hook_CopyBufferRegion);
+
+            ffxReturnCode_t rc = g_origDispatch(context, desc);
+            if (rc == 0 && desc && desc->type == 0x00020003ULL) {
+                mfg::onSlowPathFgDispatched();
+            }
+
+            InterlockedExchangePointer(&clvt[15], (void*)savedCopy);
+            VirtualProtect(clvt, 32 * sizeof(void*), oldP, &oldP);
+
+            if (context && *context) {
+                auto it = g_contexts.find(*context);
+                if (it != g_contexts.end() && !it->second.fp16TailUploaded) {
+                    it->second.dispatchTries++;
+                    if (g_didExpandCopy || it->second.dispatchTries >= 16) {
+                        it->second.fp16TailUploaded = true;
+                        int prev = g_pendingTailUploads.fetch_sub(1, std::memory_order_acq_rel);
+                        if (prev <= 0) g_pendingTailUploads.store(0, std::memory_order_release);
+                        if (!g_didExpandCopy) {
+                            logMsg("[RDNA3-MLFG] WARNING: CopyBufferRegion not observed after 16 dispatches; disabling hook for zero-overhead pacing\n");
+                        }
+                    }
+                }
+            }
+            return rc;
+        }
+    }
+
+    ffxReturnCode_t rc = g_origDispatch(context, desc);
+    if (rc == 0 && desc && desc->type == 0x00020003ULL) {
+        mfg::onSlowPathFgDispatched();
+    }
+    return rc;
+}
+
+} // extern "C"
+
+BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID) {
+    if (reason == DLL_PROCESS_ATTACH) {
+        g_selfMod = hinst;
+        DisableThreadLibraryCalls(hinst);
+    } else if (reason == DLL_PROCESS_DETACH) {
+        if (g_cfgEnablePacingStats) flushPacingReport("detach", true);
+        shutdownWinmmHighResTimer();
+        if (g_log) { fclose(g_log); g_log = nullptr; }
+        if (g_logLocal) { fclose(g_logLocal); g_logLocal = nullptr; }
+    }
+    return TRUE;
+}

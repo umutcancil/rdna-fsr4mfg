@@ -1,0 +1,70 @@
+# Technical Architecture
+
+This document explains the core engineering mechanisms behind **RDNA MLFG + Multi-Frame Generation**.
+
+---
+
+## 1. Enabling FSR 4.0.2 MLFG on RDNA 3 (HW FP16 WMMA)
+
+AMD FSR 4.0.2 MLFG targets RDNA 4's native FP8 Wave Matrix Multiply-Accumulate (WMMA) hardware and uses a 31-pass FP8 neural island (`mlfi_4k_pass156` through `mlfi_4k_pass186`). RDNA 3 (RX 7000) supports hardware `16×16×16` **FP16** WMMA (`v_wmma_f32_16x16x16_f16`), not native FP8 WMMA.
+
+### Runtime Hooks (`src/wrapper.cpp`)
+1. **Hardware & OS Gate Unlock**:
+   - Patches the RDNA 4 capability gate (`RVA 0x1060B0`) and the Windows 11-only build check (`RVA 0xF3051`) in-memory after loading the user's official `amd_fidelityfx_framegeneration_dx12_orig.dll`.
+   - Hooks `IAmdExtD3DDevice8` wave-matrix capability queries so the FFX backend proceeds on RDNA 3 and RDNA 2 adapters.
+2. **Lossless OCP FP8 E4M3FN → IEEE 754 FP16 Shadow Buffers**:
+   - Intercepts `ID3D12Device::CreateCommittedResource` to expand:
+     - `InitializerBuffer` (`10.65 MB → 11.18 MB`, appending `+512 KB` for FP16 weights).
+     - `ScratchBuffer` (`58.39 MB → 91.95 MB`, appending a `+32 MB` FP16 shadow island covering up to full `3840×2160` 4K).
+   - Converts the `262,016 B` FP8 weight tail (`[10,385,664 .. 10,647,680)`) bit-exactly into IEEE 754 FP16 (including subnormal normalization) and uploads it on first dispatch.
+3. **Shader Pipeline (`tools/`)**:
+   - `transpile_fp8_island.cpp`: Reconstructs structured control flow from DXIL disassembly and rewrites all 31 FP8 island passes to FP16 WMMA operating on the shadow region.
+   - `gen_rdna3_wmma.cpp`: Replaces 27 hottest convolution, ResBlock, upsample, and 5-channel softmax passes with hand-written zero-`alloca`, multi-wave/split-K RDNA 3 HW-WMMA HLSL kernels.
+   - `gen_rdna3_fasternet.cpp`: Emits hybrid occupancy-tuned fused FasterNet kernels (`mode48=1` 1-way for 48ch, `mode64=4` 2-way for 64ch) eliminating intermediate scratch round-trips.
+
+---
+
+## 2. RDNA 2 Pure SM 6.6 Software-WMMA Backend
+
+RDNA 2 (RX 6000) lacks hardware WMMA instructions altogether.
+- `transpile_rdna2_swm.cpp` lowers all 78 WMMA passes from DXIL into standard Shader Model 6.6 HLSL using `WaveReadLaneAt` / `dot2add`.
+- `patch_rdna2_fast_swm.cpp` optimizes the weight loads to eliminate `bpermute` overhead on matrix A.
+- `gen_rdna2_conv.cpp` and `gen_rdna2_fasternet.cpp` replace the hottest 40 passes with 32-wide scalar-SMEM `dot2add` and compact I-cache-friendly fused kernels.
+- `pack_rdna2.cpp` packs all 93 shaders (`78` SWM + `15` odd FP16 island passes) using native Windows `ntdll!RtlCompressBuffer` (`XPRESS_HUFF`), embedded as `RCDATA 101` (`~2.2 MB` compressed).
+
+---
+
+## 3. Multi-Frame Generation (`2× / 3× / 4×`) Engine (`src/mfg_swapchain.h`)
+
+### Parametric `pass190(t)` Optical-Flow Synthesis
+FSR 4.0.2 computes dense bidirectional optical flow (`rw_output_flow_0to05`, `rw_output_flow_1to05`), game motion-vector splats, and 5-channel occlusion/blending masks once per base frame (`pass0..189`), then synthesizes the midpoint frame in `pass190`.
+
+- `tools/gen_mfg_pass190.cpp` compiles 5 clean-room HLSL variants of `pass190` parameterized by `TARGET_T ∈ {0.25, 0.333, 0.50, 0.667, 0.75}`:
+  - **`2×`**: Native AMD `pass190` (`t = 0.50`) — zero extra dispatches.
+  - **`3×`**: Dispatches `t = 0.333` (`G0`) and `t = 0.667` (`G1`).
+  - **`4×`**: Dispatches `t = 0.25` (`G0`), `t = 0.50` (`G1`), and `t = 0.75` (`G2`).
+- Uses wave-friendly 4-tap discontinuity detection: >95% of pixels execute a 5-sample fast path (`~0.20 ms` @ 1440p), while motion boundaries execute fixed-point photometric occlusion resolution.
+
+### Uniform `1/N` AMD Pacer Hook Across All 5 SwapChain Copies
+Binary analysis of FSR 4.0.2 revealed **5 compiled copies** of `FrameInterpolationSwapChainDX12`'s pacer thread (`RVA 0x00D117`, `0x00F836`, `0x00FE26`, `0x0103D7`, `0x0FF3F6`).
+- `installAmdPacerHook()` patches all 5/5 copies with a shared executable trampoline that:
+  1. Splits `delay[0]` (real → `G0`) and `delay[1]` (`G0` → next real) dynamically according to `N`:
+     - `2×`: `1/2` + `1/2`
+     - `3×`: `1/3` + `2/3` (leaving exact `2/3` budget for `G0 → G1 → R`)
+     - `4×`: `1/4` + `3/4` (leaving exact `3/4` budget for `G0 → G1 → G2 → R`)
+  2. Performs a **zero-stall instant 10-frame ring reset** (`ringIdx=0, sampleCount=0`) whenever the multiplier changes live, eliminating post-switch pacing oscillation.
+- Real SwapChain buffers are upgraded to `MIN_REAL_SWAPCHAIN_BUFFERS = 8` (`MaxFrameLatency = 8`) with a `32`-slot async blit command-allocator ring to guarantee zero GPU queue stalls during `4×` bursts.
+
+### AMD Anti-Lag 2 `INTERPOLATED (0x0C)` Protocol
+Games integrating AMD Anti-Lag 2 (`amd_ags_x64.dll`) track frame balance on the SwapChain via PrivateData GUID `{5083AE5B-8070-4FCA-8EE5-3582DD367D13}`.
+- AMD's presenter thread marks `G0` as `INTERPOLATED (0x0C)` before calling `realSC->Present()`.
+- Without tagging our additional `G1` (`3×/4×`) and `G2` (`4×`) presents, Anti-Lag 2 miscounts them as extra REAL frames (`3` REAL presents per `1` `AntiLag2::Update()`), eventually stalling the game thread for `158–198 ms`.
+- `notifyAmdAntiLag2Interpolated()` submits the exact `0xB0`-byte `INTERPOLATED (0x0C)` notification immediately prior to `G1` and `G2`, keeping Anti-Lag 2 balanced `1:1` with real frames.
+
+---
+
+## 4. Zero-Dependency DX12 Compute Overlay (`src/mfg_overlay.h`)
+
+- Renders directly onto a staging patch copied to the backbuffer via a single CS 6.6 compute shader (`tools/gen_mfg_overlay.cpp`) with a bit-packed 5×7 ASCII bitmap font (`kFont5x7[96]`).
+- Supports SDR (`sRGB`), HDR10 (`PQ / ST.2084`), and scRGB (`FP16 linear`) swapchain formats with automatic BGRA channel swizzle.
+- Requires no ImGui, no D3D11On12, and no external hook libraries (no MinHook / Detours).
