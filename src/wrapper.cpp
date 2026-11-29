@@ -12,26 +12,30 @@
 #include <vector>
 #include <algorithm>
 
-#include "island_shaders_4k.h"
 #include "rdna3_opt_shaders.h"
 #include "mfg_swapchain.h"
 
-// Native Windows RtlDecompressBufferEx (built into ntdll.dll) for embedded RDNA 2 shader pack
+// Native Windows RtlDecompressBufferEx (built into ntdll.dll) for local user-generated shader packs
 typedef LONG (NTAPI *PFN_RtlGetCompressionWorkSpaceSize)(USHORT, PULONG, PULONG);
 typedef LONG (NTAPI *PFN_RtlDecompressBufferEx)(USHORT, PUCHAR, ULONG, PUCHAR, ULONG, PULONG, PVOID);
 static constexpr uint16_t FMT_XPRESS_HUFF_DECOMP = 0x0004;
 
 #pragma pack(push, 1)
-struct R2PackEntry { uint32_t passId; uint32_t offset; uint32_t size; };
-struct R2PackHeader { uint32_t magic; uint32_t count; uint32_t rawSize; uint32_t compSize; };
+struct ShaderPackEntry { uint32_t passId; uint32_t offset; uint32_t size; };
+struct ShaderPackHeader { uint32_t magic; uint32_t count; uint32_t rawSize; uint32_t compSize; };
 #pragma pack(pop)
 
-struct R2Slice { const uint8_t* data; size_t size; };
+struct ShaderSlice { const uint8_t* data; size_t size; };
+static std::vector<uint8_t> g_r3IslandDecompBuf;
+static std::unordered_map<int, ShaderSlice> g_r3IslandShaders;
+static bool g_r3IslandLoaded = false;
+
 static std::vector<uint8_t> g_r2DecompBuf;
-static std::unordered_map<int, R2Slice> g_r2Shaders;
+static std::unordered_map<int, ShaderSlice> g_r2Shaders;
 static bool g_r2Loaded = false;
 
-static bool loadR2ShaderPack(HMODULE selfMod);
+static bool loadR3IslandPack();
+static bool loadR2ShaderPack();
 
 // Official FFX API C types
 typedef uint32_t ffxReturnCode_t;
@@ -417,14 +421,16 @@ static void ensureLoaded() {
         initWinmmHighResTimer();
         mfg::initEngine(logMsg, iniPath, g_cfgFrameGenMultiplier, g_cfgAutoVrrCap);
 
+        g_dllDir = dir;
+        char localApp[MAX_PATH] = {};
+        if (GetEnvironmentVariableA("LOCALAPPDATA", localApp, MAX_PATH) > 0) {
+            g_localDir = std::string(localApp) + "\\RDNA3-MLFG";
+            CreateDirectoryA(g_localDir.c_str(), nullptr);
+        }
         if (!g_cfgDisableLog) {
             std::string logPath = dir + "rdna3_mlfg.log";
             g_log = fopen(logPath.c_str(), "w");
-
-            char localApp[MAX_PATH] = {};
-            if (GetEnvironmentVariableA("LOCALAPPDATA", localApp, MAX_PATH) > 0) {
-                g_localDir = std::string(localApp) + "\\RDNA3-MLFG";
-                CreateDirectoryA(g_localDir.c_str(), nullptr);
+            if (!g_localDir.empty()) {
                 std::string localLog = g_localDir + "\\last_run.log";
                 g_logLocal = fopen(localLog.c_str(), "w");
             }
@@ -432,36 +438,42 @@ static void ensureLoaded() {
 
         char exePath[MAX_PATH] = {};
         GetModuleFileNameA(nullptr, exePath, MAX_PATH);
-        const char* kBanner = "v1.2.3-RDNA-MLFG-MFG";
+        const char* kBanner = "v1.3.0-RDNA-MLFG-MFG";
         logMsg("[RDNA3-MLFG] %s Initializing (pid=%lu exe=%s dir=%s scratchTarget=%llu B)\n",
             kBanner, (unsigned long)GetCurrentProcessId(), exePath, dir.c_str(), (unsigned long long)NEW_SCRATCH_SIZE);
         logMsg("[RDNA3-MLFG] Config: FrameGenMultiplier=%dx AutoVrrCap=%d ForceSyncPacing=%d TargetBaseFps=%d EnablePacingStats=%d DebugPacingLines=%d ForceRDNA2=%d AllowAbove4K=%d DisableLog=%d (ini=%s)\n",
             g_cfgFrameGenMultiplier, (int)g_cfgAutoVrrCap, (int)g_cfgForceSync, g_cfgTargetBaseFps, (int)g_cfgEnablePacingStats, (int)g_cfgDebugPacingLines,
             (int)g_cfgForceRdna2, (int)g_cfgAllowAbove4K, (int)g_cfgDisableLog, iniPath.c_str());
 
-        std::string origPath = dir + "amd_fidelityfx_framegeneration_dx12_orig.dll";
-        HMODULE extOrig = LoadLibraryA(origPath.c_str());
-        if (extOrig) {
+        const char* kCoreNames[] = {
+            "amd_fidelityfx_framegeneration_dx12.dll.old",
+            "amd_fidelityfx_framegeneration_dx12_orig.dll"
+        };
+        for (const char* cname : kCoreNames) {
+            std::string origPath = dir + cname;
+            HMODULE extOrig = LoadLibraryA(origPath.c_str());
+            if (!extOrig) continue;
             char shaHex[65] = {};
             if (computeFileSha256Hex(origPath, shaHex)) {
                 bool hashMatch = (_stricmp(shaHex, kExpectedOrigSha256) == 0);
-                logMsg("[RDNA3-MLFG] External _orig.dll SHA-256: %s (%s)\n",
-                    shaHex, hashMatch ? "VERIFIED Official AMD FSR 4.0.2" : "UNVERIFIED hash - checking gate bytes");
+                logMsg("[RDNA3-MLFG] External %s SHA-256: %s (%s)\n",
+                    cname, shaHex, hashMatch ? "VERIFIED Official AMD FSR 4.0.2" : "UNVERIFIED hash - checking gate bytes");
             }
             const uint8_t* gateChk = (const uint8_t*)extOrig + 0x1060B0;
             const uint8_t exp402[6] = {0x48, 0x89, 0x5C, 0x24, 0x10, 0x55};
             const uint8_t patched402[6] = {0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3};
             if (memcmp(gateChk, exp402, 6) == 0 || memcmp(gateChk, patched402, 6) == 0) {
                 g_origDll = extOrig;
-                logMsg("[RDNA3-MLFG] Using external 4.0.2 _orig.dll -> %p\n", g_origDll);
+                logMsg("[RDNA3-MLFG] Using external FSR 4.0.2 core '%s' -> %p\n", cname, g_origDll);
+                break;
             } else {
-                logMsg("[RDNA3-MLFG] ERROR: External _orig.dll is NOT AMD FSR 4.0.2 (gate signature mismatch)!\n");
+                logMsg("[RDNA3-MLFG] ERROR: '%s' is NOT AMD FSR 4.0.2 (gate signature mismatch)!\n", cname);
                 FreeLibrary(extOrig);
             }
         }
         if (!g_origDll) {
             logMsg("[RDNA3-MLFG] ERROR: Missing official AMD FSR 4.0.2 core DLL!\n");
-            logMsg("[RDNA3-MLFG] Place official AMD FSR 4.0.2 'amd_fidelityfx_framegeneration_dx12.dll' renamed as 'amd_fidelityfx_framegeneration_dx12_orig.dll' in: %s\n", dir.c_str());
+            logMsg("[RDNA3-MLFG] Rename official AMD FSR 4.0.2 'amd_fidelityfx_framegeneration_dx12.dll' to 'amd_fidelityfx_framegeneration_dx12.dll.old' (or '_orig.dll') in: %s\n", dir.c_str());
             return;
         }
 
@@ -519,20 +531,45 @@ static ID3D12Resource* g_lastInitUpRes  = nullptr;
 static int g_replacedPsoCount = 0;
 static bool g_useRdna2Swm = false;
 
-static bool loadR2ShaderPack(HMODULE selfMod) {
-    if (g_r2Loaded) return !g_r2Shaders.empty();
-    g_r2Loaded = true;
-    HRSRC hRes = FindResourceA(selfMod, MAKEINTRESOURCEA(101), RT_RCDATA);
-    if (!hRes) { logMsg("[RDNA3-MLFG] ERROR: RDNA2 RCDATA resource 101 not found!\n"); return false; }
-    DWORD resSz = SizeofResource(selfMod, hRes);
-    HGLOBAL hMem = LoadResource(selfMod, hRes);
-    const uint8_t* ptr = hMem ? (const uint8_t*)LockResource(hMem) : nullptr;
-    if (!ptr || resSz < sizeof(R2PackHeader)) { logMsg("[RDNA3-MLFG] ERROR: Invalid RDNA2 resource\n"); return false; }
-    R2PackHeader hdr{};
-    memcpy(&hdr, ptr, sizeof(hdr));
-    if (hdr.magic != 0x48533252u || sizeof(hdr) + hdr.compSize > resSz) {
-        logMsg("[RDNA3-MLFG] ERROR: Corrupt RDNA2 pack header\n"); return false;
+static bool loadExternalShaderPack(
+    const char* fileName, uint32_t expectedMagic, const char* label,
+    std::vector<uint8_t>& outBuf, std::unordered_map<int, ShaderSlice>& outMap)
+{
+    std::vector<std::string> candidates;
+    if (!g_dllDir.empty())   candidates.push_back(g_dllDir + fileName);
+    if (!g_localDir.empty()) candidates.push_back(g_localDir + "\\" + fileName);
+
+    std::vector<uint8_t> fileBytes;
+    std::string foundPath;
+    for (const auto& p : candidates) {
+        FILE* f = fopen(p.c_str(), "rb");
+        if (!f) continue;
+        fseek(f, 0, SEEK_END);
+        long sz = ftell(f);
+        fseek(f, 0, SEEK_SET);
+        if (sz >= (long)sizeof(ShaderPackHeader)) {
+            fileBytes.resize((size_t)sz);
+            if (fread(fileBytes.data(), 1, (size_t)sz, f) == (size_t)sz) {
+                foundPath = p;
+                fclose(f);
+                break;
+            }
+            fileBytes.clear();
+        }
+        fclose(f);
     }
+    if (foundPath.empty()) {
+        logMsg("[RDNA3-MLFG] ERROR: Local shader pack '%s' not found! Run setup_shaders.bat once on your PC to generate it from your official AMD FSR 4.0.2 DLL.\n", fileName);
+        return false;
+    }
+
+    ShaderPackHeader hdr{};
+    memcpy(&hdr, fileBytes.data(), sizeof(hdr));
+    if (hdr.magic != expectedMagic || sizeof(hdr) + hdr.compSize > fileBytes.size() || hdr.rawSize == 0) {
+        logMsg("[RDNA3-MLFG] ERROR: Corrupt %s header in %s (magic=0x%08X)\n", label, foundPath.c_str(), hdr.magic);
+        return false;
+    }
+
     HMODULE ntdll = GetModuleHandleA("ntdll.dll");
     auto pWork = (PFN_RtlGetCompressionWorkSpaceSize)GetProcAddress(ntdll, "RtlGetCompressionWorkSpaceSize");
     auto pDec  = (PFN_RtlDecompressBufferEx)GetProcAddress(ntdll, "RtlDecompressBufferEx");
@@ -540,23 +577,35 @@ static bool loadR2ShaderPack(HMODULE selfMod) {
     ULONG wsComp = 0, wsFrag = 0;
     pWork(FMT_XPRESS_HUFF_DECOMP, &wsComp, &wsFrag);
     std::vector<uint8_t> ws(wsFrag);
-    g_r2DecompBuf.resize(hdr.rawSize);
+    outBuf.resize(hdr.rawSize);
     ULONG outSz = 0;
-    LONG st = pDec(FMT_XPRESS_HUFF_DECOMP, g_r2DecompBuf.data(), hdr.rawSize,
-                   (PUCHAR)(ptr + sizeof(hdr)), hdr.compSize, &outSz, ws.data());
+    LONG st = pDec(FMT_XPRESS_HUFF_DECOMP, outBuf.data(), hdr.rawSize,
+                   (PUCHAR)(fileBytes.data() + sizeof(hdr)), hdr.compSize, &outSz, ws.data());
     if (st != 0 || outSz != hdr.rawSize) {
-        logMsg("[RDNA3-MLFG] ERROR: RtlDecompressBufferEx failed st=0x%08lX\n", st);
-        g_r2DecompBuf.clear();
+        logMsg("[RDNA3-MLFG] ERROR: RtlDecompressBufferEx failed for %s st=0x%08lX\n", label, st);
+        outBuf.clear();
         return false;
     }
-    const R2PackEntry* ents = (const R2PackEntry*)g_r2DecompBuf.data();
-    const uint8_t* payload = g_r2DecompBuf.data() + hdr.count * sizeof(R2PackEntry);
+    const ShaderPackEntry* ents = (const ShaderPackEntry*)outBuf.data();
+    const uint8_t* payload = outBuf.data() + hdr.count * sizeof(ShaderPackEntry);
     for (uint32_t i = 0; i < hdr.count; i++) {
-        g_r2Shaders[(int)ents[i].passId] = { payload + ents[i].offset, (size_t)ents[i].size };
+        outMap[(int)ents[i].passId] = { payload + ents[i].offset, (size_t)ents[i].size };
     }
-    logMsg("[RDNA3-MLFG] Decompressed RDNA2 Pure-SM6.6 shader pack: %u shaders (%u B -> %u B)\n",
-        hdr.count, hdr.compSize, hdr.rawSize);
+    logMsg("[RDNA3-MLFG] Loaded %s from '%s': %u shaders (%u B -> %u B)\n",
+        label, foundPath.c_str(), hdr.count, hdr.compSize, hdr.rawSize);
     return true;
+}
+
+static bool loadR3IslandPack() {
+    if (g_r3IslandLoaded) return !g_r3IslandShaders.empty();
+    g_r3IslandLoaded = true;
+    return loadExternalShaderPack("rdna3_island.bin", 0x53493352u, "RDNA3 FP16 island pack", g_r3IslandDecompBuf, g_r3IslandShaders);
+}
+
+static bool loadR2ShaderPack() {
+    if (g_r2Loaded) return !g_r2Shaders.empty();
+    g_r2Loaded = true;
+    return loadExternalShaderPack("rdna2_shaders.bin", 0x48533252u, "RDNA2 Pure-SM6.6 shader pack", g_r2DecompBuf, g_r2Shaders);
 }
 
 struct ContextState {
@@ -629,16 +678,18 @@ static HRESULT STDMETHODCALLTYPE hook_CreateComputePSO(ID3D12Device* dev, const 
                 }
             }
             if (pn >= 156 && pn <= 186) {
-                D3D12_COMPUTE_PIPELINE_STATE_DESC mod = *desc;
-                const auto& entry = k_island_4k[pn - 156];
-                mod.CS.pShaderBytecode = entry.data;
-                mod.CS.BytecodeLength  = entry.size;
-                HRESULT hr = g_origCreateComputePSO(dev, &mod, riid, pp);
-                g_replacedPsoCount++;
-                if (FAILED(hr)) {
-                    logMsg("[RDNA3-MLFG] ERROR: Replacement PSO mlfi_4k_pass%d FAILED hr=0x%08lX\n", pn, hr);
+                auto it = g_r3IslandShaders.find(pn);
+                if (it != g_r3IslandShaders.end()) {
+                    D3D12_COMPUTE_PIPELINE_STATE_DESC mod = *desc;
+                    mod.CS.pShaderBytecode = it->second.data;
+                    mod.CS.BytecodeLength  = it->second.size;
+                    HRESULT hr = g_origCreateComputePSO(dev, &mod, riid, pp);
+                    g_replacedPsoCount++;
+                    if (FAILED(hr)) {
+                        logMsg("[RDNA3-MLFG] ERROR: Replacement PSO mlfi_4k_pass%d FAILED hr=0x%08lX\n", pn, hr);
+                    }
+                    return hr;
                 }
-                return hr;
             }
         }
         // Unreplaced pass inside ffxCreateContext: still log if driver rejects it!
@@ -990,11 +1041,15 @@ ffxReturnCode_t ffxCreateContext(ffxContext* context, ffxApiHeader* desc, const 
     bool hasHwWmma = detectHardwareWmmaFp16(dev);
     g_useRdna2Swm = !hasHwWmma;
     if (g_useRdna2Swm) {
-        if (!loadR2ShaderPack(g_selfMod)) {
-            logMsg("[RDNA3-MLFG] ERROR: RDNA 2 GPU detected in RDNA 3-only build (no RDNA2 shader pack); declining MLFG 4.0.2\n");
+        if (!loadR2ShaderPack()) {
+            logMsg("[RDNA3-MLFG] ERROR: RDNA 2 GPU detected but local 'rdna2_shaders.bin' not found; declining MLFG 4.0.2 (fallback to FSR 3.1.6)\n");
             return 4; // FFX_API_RETURN_NO_PROVIDER -> graceful fallback to FSR 3.1.6!
         }
     } else {
+        if (!loadR3IslandPack()) {
+            logMsg("[RDNA3-MLFG] ERROR: RDNA 3 GPU detected but local 'rdna3_island.bin' not found; declining MLFG 4.0.2 (fallback to FSR 3.1.6)\n");
+            return 4; // FFX_API_RETURN_NO_PROVIDER -> graceful fallback to FSR 3.1.6!
+        }
         enableAmdExtIntrinsics(dev);
     }
 

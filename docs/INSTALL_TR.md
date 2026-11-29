@@ -1,50 +1,29 @@
 # Kurulum ve Derleme Rehberi (Türkçe)
 
-Bu depo **sıfır tescilli binary (Zero Proprietary Binaries / User-Supplied Core DLL)** prensibiyle tasarlanmıştır. Hiçbir tescilli AMD `.dll` dosyası, model ağırlığı veya türetilmiş shader blob'u barındırmaz; tüm shader paketleri `scripts/build.ps1` ile yalnızca kendi bilgisayarınızda yerelde üretilir.
+Bu proje **sıfır tescilli binary ve sıfır türetilmiş shader dağıtımı** prensibiyle tasarlanmıştır. Hazır yayınlanan `amd_fidelityfx_framegeneration_dx12.dll` (`~1.5 MB`) içinde **hiçbir AMD DLL'i, model ağırlığı veya türetilmiş shader yoktur**. Gerekli yerel shader paketleri (`rdna3_island.bin` ve `rdna2_shaders.bin`), tek tıkla çalışan `setup_shaders.bat` ile kullanıcının kendi bilgisayarında kendi yasal AMD FSR 4.0.2 DLL'inden üretilir.
 
 > [!CAUTION]
 > **Sadece Tek Oyunculu (Single-Player) Oyunlar İçindir — Anti-Cheat Uyarısı**: Bu proje DLL değişimi, DirectX 12 PSO/SwapChain hook'ları ve çalışma zamanı bellek yaması (runtime patch) kullanır. **EAC, BattlEye, Ricochet, Vanguard, VAC gibi Anti-Cheat koruyuculu çevrimiçi / çok oyunculu oyunlarda kesinlikle kullanmayın!** Hesabınız yasaklanabilir (ban).
 
 ---
 
-## 1. Kaynak Koddan Tek Komutla Derleme
+## 1. Oyuncular İçin Hızlı Kurulum (Derleyici / `g++` Gerekmez!)
 
-### Gereksinimler
-- **Windows 10 / 11 (64-bit)**
-- **MinGW-w64 / w64devkit** (`g++.exe` ve `windres.exe`)
-- **DirectX Shader Compiler (`dxc.exe`)** (Windows SDK veya Microsoft DXC sürümü)
-- Kendi yasal kopyanız olan resmi **AMD FidelityFX FSR 4.0.2** `amd_fidelityfx_framegeneration_dx12.dll` dosyası
-
-### Derleme Komutu
-PowerShell'de proje kök klasöründen çalıştırın:
-
-```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\build.ps1 `
-    -OrigDll "C:\resmi_amd_dll_yolu\amd_fidelityfx_framegeneration_dx12.dll" `
-    -RunTests
-```
-
-Bu komut sırasıyla:
-1. `tools/` altındaki tüm shader transpiler ve generator araçlarını derler.
-2. Verdiğiniz resmi FSR 4.0.2 DLL'inden `mlfi_4k_*` shader'larını çıkarıp RDNA 3 FP16 WMMA ve RDNA 2 Pure SM 6.6 paketlerini üretir.
-3. Multi-Frame Generation (`2× / 3× / 4×`) parametrik `pass190` shader'larını ve `Home` DX12 overlay shader'ını derler.
-4. `dist\amd_fidelityfx_framegeneration_dx12.dll` (thin wrapper) dosyasını oluşturur ve hafif `720p` DX12 SwapChain doğrulama testlerini (`2× / 3× / 4×`) çalıştırır.
-
----
-
-## 2. Oyuna Kurulum
-
-1. Oyunun `amd_fidelityfx_framegeneration_dx12.dll` dosyasının bulunduğu klasörü açın (ör. `bin64\`).
-2. Resmi AMD FSR 4.0.2 DLL dosyasını aynı klasöre şu isimle kopyalayın:
+1. **GitHub Releases** sayfasından en son **`rdna3-rdna2-fsr4mfg-v1.3.0-release.zip`** dosyasını indirin.
+2. Oyunun `amd_fidelityfx_framegeneration_dx12.dll` dosyasının bulunduğu klasörü açın (ör. `bin64\`) ve elinizdeki resmi AMD FSR 4.0.2 DLL'inin sonuna `.old` ekleyin:
    ```text
-   amd_fidelityfx_framegeneration_dx12_orig.dll
+   amd_fidelityfx_framegeneration_dx12.dll  -->  amd_fidelityfx_framegeneration_dx12.dll.old
    ```
-3. Derlediğiniz `dist\amd_fidelityfx_framegeneration_dx12.dll` ve `dist\rdna3_mlfg.ini` dosyalarını aynı klasöre kopyalayın.
-4. Oyunu açıp grafik ayarlarından **FSR Frame Generation**'ı aktif edin.
+   *(Not: Eski `amd_fidelityfx_framegeneration_dx12_orig.dll` adlandırması da desteklenir.)*
+3. İndirdiğiniz ZIP içindeki tüm dosyaları (`amd_fidelityfx_framegeneration_dx12.dll`, `rdna3_mlfg.ini`, `setup_shaders.bat`, `setup_shaders.ps1` ve `tools_bin\` klasörü) aynı klasöre çıkarın.
+4. **`setup_shaders.bat`** dosyasına bir kez **çift tıklayın**:
+   - Sisteminizde Microsoft'un açık kaynak `dxc.exe` aracı yoksa otomatik indirir ve ~15 saniyede kendi bilgisayarınızda `rdna3_island.bin` + `rdna2_shaders.bin` paketlerini oluşturur.
+   - Paketler ayrıca `%LOCALAPPDATA%\RDNA3-MLFG\` içine önbelleklenir — yani `setup_shaders.bat` aracını bilgisayarınızda **sadece 1 kez** çalıştırmanız tüm oyunlar için yeterlidir!
+5. Oyunu açın, ayarlardan **FSR Frame Generation**'ı aktif edin ve oyun içinde **`Home`** tuşuna basın.
 
 ---
 
-## 3. Oyun İçi Kısayollar
+## 2. Oyun İçi Kısayollar
 
 | Tuş | İşlev |
 | :--- | :--- |
@@ -55,10 +34,23 @@ Bu komut sırasıyla:
 
 ---
 
-## 4. `rdna3_mlfg.ini` Ayarları
+## 3. Geliştiriciler İçin Kaynak Koddan Derleme
 
-- `FrameGenMultiplier=2` (`2`, `3` veya `4`)
-- `AutoVrrCap=1` (Monitör yenileme hızının `%96.5`'ine göre otomatik VRR uyumlu taban FPS sınırlaması)
-- `TargetBaseFps=0` (İsteğe bağlı manuel taban FPS limiti)
-- `EnablePacingStats=0` (`1` yapılırsa `rdna3_mlfg_pacing.csv` ve frame pacing istatistikleri kaydedilir)
-- `ForceRDNA2=0` (RDNA 3 kartta RDNA 2 SM 6.6 motorunu test etmek için `1` yapılabilir)
+### Gereksinimler
+- **Windows 10 / 11 (64-bit)**
+- **MinGW-w64 / w64devkit** (`g++.exe` ve `windres.exe`)
+- **DirectX Shader Compiler (`dxc.exe`)**
+
+Dağıtılabilir ince DLL'i ve `tools_bin\` araçlarını derlemek için **hiçbir AMD dosyasına ihtiyaç yoktur**:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\build.ps1
+```
+
+Canlı `720p` DX12 SwapChain (`2× / 3× / 4×`) testlerini de çalıştırmak için kendi resmi AMD FSR 4.0.2 DLL yolunuzu ekleyebilirsiniz:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\build.ps1 `
+    -OrigDll "C:\resmi_amd_dll_yolu\amd_fidelityfx_framegeneration_dx12.dll" `
+    -RunTests
+```

@@ -30,7 +30,7 @@ RDNA 2 (RX 6000) lacks hardware WMMA instructions altogether.
 - `transpile_rdna2_swm.cpp` lowers all 78 WMMA passes from DXIL into standard Shader Model 6.6 HLSL using `WaveReadLaneAt` / `dot2add`.
 - `patch_rdna2_fast_swm.cpp` optimizes the weight loads to eliminate `bpermute` overhead on matrix A.
 - `gen_rdna2_conv.cpp` and `gen_rdna2_fasternet.cpp` replace the hottest 40 passes with 32-wide scalar-SMEM `dot2add` and compact I-cache-friendly fused kernels.
-- `pack_rdna2.cpp` packs all 93 shaders (`78` SWM + `15` odd FP16 island passes) using native Windows `ntdll!RtlCompressBuffer` (`XPRESS_HUFF`), embedded as `RCDATA 101` (`~2.2 MB` compressed).
+- `pack_rdna2.cpp` packs all 93 shaders (`78` SWM + `15` odd FP16 island passes) using native Windows `ntdll!RtlCompressBuffer` (`XPRESS_HUFF`) into an external local file `rdna2_shaders.bin` (`~2.2 MB` compressed), while `pack_island.cpp` packs the 31 RDNA 3 FP16 island passes into `rdna3_island.bin` (`~1.2 MB` compressed). Both packs are generated locally on the user's PC via `setup_shaders.bat` and loaded from the game directory or `%LOCALAPPDATA%\RDNA3-MLFG\` — never embedded in the distributed wrapper DLL.
 
 ---
 

@@ -6,7 +6,7 @@ An open-source DirectX 12 runtime wrapper, local shader transpilation pipeline, 
 > **Single-Player Only — Anti-Cheat Warning**: This project uses DLL proxying, DirectX 12 PSO/SwapChain hooking, and runtime in-memory patching. **Do NOT use it in online or multiplayer games protected by Anti-Cheat** (Easy Anti-Cheat, BattlEye, Ricochet, Vanguard, VAC, etc.). Doing so may trigger anti-cheat detection and result in a permanent account ban.
 
 > [!IMPORTANT]
-> **Zero Proprietary Binaries / User-Supplied Core DLL**: This repository contains **zero proprietary AMD binaries, weights, models, or pre-transpiled DXIL blobs**. All shader artifacts (`island_shaders_4k.h`, `rdna3_opt_shaders.h`, `rdna2_shaders.bin`, etc.) are generated **locally on your machine** by `scripts/build.ps1` using your own official AMD FSR 4.0.2 `amd_fidelityfx_framegeneration_dx12.dll`. No prebuilt DLL containing derived shaders is distributed in Releases.
+> **Zero Proprietary Binaries / Zero Derived Shaders**: Neither this repository nor its binary releases contain **any AMD DLLs, model weights, or derived DXIL shaders**. The prebuilt `amd_fidelityfx_framegeneration_dx12.dll` (`~1.5 MB`) contains **only original C++ and HLSL code** and builds with zero AMD dependencies. The local shader packs (`rdna3_island.bin` and `rdna2_shaders.bin`) are generated **locally on your own PC** by double-clicking `setup_shaders.bat` against your own official AMD FSR 4.0.2 DLL.
 
 ---
 
@@ -54,15 +54,38 @@ For RX 7800 XT 1440p benchmarks comparing FSR 4.0.2 MLFG vs FSR 3.1.6, see [docs
 
 ---
 
-## Building From Source (Reproducible Pipeline)
+## Quick Installation (Players — No Compiler Required!)
+
+1. Download the latest **`rdna3-rdna2-fsr4mfg-v1.3.0-release.zip`** from **GitHub Releases**.
+2. Open your game's DX12 FidelityFX Frame Generation DLL folder (e.g. `bin64\`) and rename your official AMD FSR 4.0.2 core DLL:
+   ```text
+   amd_fidelityfx_framegeneration_dx12.dll  -->  amd_fidelityfx_framegeneration_dx12.dll.old
+   ```
+   *(Alternatively `amd_fidelityfx_framegeneration_dx12_orig.dll` is also supported.)*
+3. Extract the release ZIP into the same folder (placing our `amd_fidelityfx_framegeneration_dx12.dll`, `rdna3_mlfg.ini`, `setup_shaders.bat`, `setup_shaders.ps1`, and `tools_bin\` next to `.dll.old`).
+4. Double-click **`setup_shaders.bat`** once:
+   - It automatically locates Microsoft's open-source `dxc.exe` (or downloads it automatically if missing) and generates `rdna3_island.bin` and `rdna2_shaders.bin` **locally on your PC** in ~15 seconds.
+   - Packs are cached in `%LOCALAPPDATA%\RDNA3-MLFG\`, so you only need to run `setup_shaders.bat` **once** for all games on your PC!
+5. Launch the game, enable **FSR Frame Generation** in-game, and press **`Home`** to switch between `2×`, `3×`, and `4×`.
+
+> Türkçe kurulum rehberi için: [docs/INSTALL_TR.md](docs/INSTALL_TR.md)
+
+---
+
+## Building From Source (Developers — Zero AMD Dependency)
 
 ### Prerequisites
 - **Windows 10 / 11 (x64)**
 - **MinGW-w64 / w64devkit** (`g++` with C++17 support and `windres`)
 - **DirectX Shader Compiler (`dxc.exe`)** (from Windows SDK or [DirectXShaderCompiler releases](https://github.com/microsoft/DirectXShaderCompiler/releases))
-- Your own official AMD FidelityFX FSR 4.0.2 `amd_fidelityfx_framegeneration_dx12.dll`
 
 ### One-Command Build
+Building the distributable `amd_fidelityfx_framegeneration_dx12.dll` and `tools_bin\` requires **no AMD DLL at all**:
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\build.ps1
+```
+
+To also run the end-to-end 720p live DX12 SwapChain verification suite (`2× / 3× / 4×` + `ResizeBuffers`), pass your local official AMD FSR 4.0.2 DLL:
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\scripts\build.ps1 `
     -OrigDll "C:\path\to\official\amd_fidelityfx_framegeneration_dx12.dll" `
@@ -75,25 +98,6 @@ Optional flags:
 - `-SkipShaders`: Fast incremental C++ rebuild when `build/generated/` is already populated.
 - `-Jobs <N>`: Parallel DXC worker count (default `8`).
 
-The build outputs:
-- `dist/amd_fidelityfx_framegeneration_dx12.dll` (thin wrapper DLL, zero embedded AMD binaries)
-- `dist/rdna3_mlfg.ini` (sample configuration)
-- `dist/SHA256SUMS.txt`
-
----
-
-## Installation (Game Directory)
-
-1. Locate the game's DirectX 12 FidelityFX Frame Generation DLL (`amd_fidelityfx_framegeneration_dx12.dll`).
-2. Place your official AMD FSR 4.0.2 core DLL next to it renamed as:
-   ```text
-   amd_fidelityfx_framegeneration_dx12_orig.dll
-   ```
-3. Copy `dist/amd_fidelityfx_framegeneration_dx12.dll` and `dist/rdna3_mlfg.ini` into the same directory.
-4. Launch the game, enable **FSR Frame Generation** in-game, and press **`Home`** to switch between `2×`, `3×`, and `4×`.
-
-> Türkçe kurulum rehberi için: [docs/INSTALL_TR.md](docs/INSTALL_TR.md)
-
 ---
 
 ## Repository Layout
@@ -104,12 +108,12 @@ The build outputs:
 │   ├── mfg_swapchain.h       # 2x/3x/4x burst engine, 5/5 pacer hook, Anti-Lag 2 0x0C tagger
 │   ├── mfg_overlay.h         # DX12 CS 6.6 overlay renderer & hotkey controller
 │   ├── exports.def           # Official FFX API exports
-│   └── version.rc            # Resource metadata & local build-time RDNA 2 shader pack mount (not committed)
+│   └── version.rc            # DLL version metadata (zero embedded derived shader packs)
 ├── tools/                    # Source shader transpilers, HLSL generators & packers
 ├── tests/                    # Lightweight 720p DX12 SwapChain 2x/3x/4x verification harness
 ├── third_party/ffx_sdk/      # Official MIT-licensed AMD FidelityFX SDK API headers
 ├── config/                   # Documented sample rdna3_mlfg.ini
-├── scripts/                  # One-command reproducible PowerShell build pipeline
+├── scripts/                  # build.ps1 (zero-AMD DLL build) & setup_shaders.bat/.ps1 (1-click local setup)
 └── docs/                     # Architecture deep dive, RX 7800 XT benchmarks, TR install guide
 ```
 
