@@ -1,5 +1,5 @@
 #pragma once
-// Zero-dependency DX12 Compute In-Game Overlay for Single-DLL Multi-Frame Generation (2x / 3x / 4x)
+// Zero-dependency DX12 Compute In-Game Overlay for Multi-Frame Generation (2x / 3x / 4x)
 // Renders a crisp dark-glass HUD panel onto ANY DXGI SwapChain backbuffer via a small 384x192 CopyTextureRegion patch.
 // Supports SDR (RGBA8/BGRA8), HDR10 PQ (R10G10B10A2), and scRGB Linear (RGBA16F).
 

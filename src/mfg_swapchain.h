@@ -1,5 +1,5 @@
 #pragma once
-// Single-DLL Multi-Frame Generation (2x / 3x / 4x) SwapChain & Synthesis Engine (v2 - Lock-Step FIFO + Zero-Stall Ring)
+// Multi-Frame Generation (2x / 3x / 4x) SwapChain & Synthesis Engine (Lock-Step FIFO + Zero-Stall Ring)
 // Key Guarantees:
 //   1. Strict FIFO phase lock between ffxSC->Present() and realSC->Present(): NEVER swaps Generated vs Real frames
 //      even under mid-frame 2x/3x/4x switching or deep GPU pipelining!

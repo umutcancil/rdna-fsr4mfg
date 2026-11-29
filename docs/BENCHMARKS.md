@@ -1,7 +1,7 @@
 # AMD Radeon RX 7800 XT (RDNA 3) — FSR 4.0.2 MLFG vs. FSR 3.1.6 Benchmark, Latency & Frame Pacing Report
 
 **Test Platform:** AMD Radeon RX 7800 XT (RDNA 3 / Navi 32, 60 CUs, DirectX 12, Hardware FP16 WMMA `16×16×16`)  
-**Wrapper Build:** RDNA 3 FP16 WMMA Optimized (`v2.3.1` / Public Thin `v1.0.0`, 9 zero-`alloca` WMMA kernels + hybrid occupancy-tuned fused FasterNet blocks)
+**Wrapper Build:** RDNA 3 FP16 WMMA Optimized (`v1.0.0` baseline core — `9` zero-`alloca` WMMA kernels + hybrid occupancy-tuned fused FasterNet blocks; `v1.2.3` further expands this to `27` optimized WMMA kernels plus `2× / 3× / 4×` Multi-Frame Generation)
 
 ---
 
@@ -9,7 +9,7 @@
 
 Measured across all 196 dispatches at steady-state boost clock (`80` warmup + `20` averaged frames, clock-normalized against unmodified `pass190`):
 
-| Metric / Pass (1440p) | Baseline (`v2.2.3`) | Optimized (`v2.3.1 / v1.0.0`) | Delta / Speedup |
+| Metric / Pass (1440p) | Unoptimized FP16 Island | Optimized (`v1.0.0+`) | Delta / Speedup |
 | :--- | :---: | :---: | :---: |
 | `pass156` (Stride-2 Conv, `alloca[48] → 0`) | `0.0273 ms` | **`0.0181 ms`** | **`1.51×`** |
 | `pass166` (Stride-2 Conv, `alloca[64] → 0`) | `0.0267 ms` | **`< 0.0174 ms`** | **`> 1.53×`** |

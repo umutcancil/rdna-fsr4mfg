@@ -1,8 +1,8 @@
-// End-to-End Windowed DXGI SwapChain + FFX 0x00030006 + MLFG 4.0.2 + MFG (2x/3x/4x) + Insert Overlay Test
+// End-to-End Windowed DXGI SwapChain + FFX 0x00030006 + MLFG 4.0.2 + MFG (2x/3x/4x) + Home Overlay Test
 // Verifies:
-//   1. ffxCreateContext(0x00030006) SwapChain hook captures real DXGI SwapChain + presentQueue + BufferCount>=4
+//   1. ffxCreateContext(0x00030006) SwapChain hook captures real DXGI SwapChain + presentQueue + BufferCount>=8
 //   2. Live 2x / 3x / 4x mode switching produces exact 2x / 3x / 4x real DXGI Present counts & even pacing
-//   3. Zero-dependency DX12 Insert overlay renders crisp menu card onto real backbuffer (saved as BMP->PNG)
+//   3. Zero-dependency DX12 Home overlay renders crisp menu card onto real backbuffer (saved as BMP)
 //   4. ResizeBuffers succeeds cleanly without refcount leak or DeviceRemoved!
 
 #include <windows.h>
@@ -153,7 +153,7 @@ int main() {
     D3D12_COMMAND_QUEUE_DESC qd = {}; qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
     ID3D12CommandQueue* cq = nullptr; dev->CreateCommandQueue(&qd, IID_PPV_ARGS(&cq));
 
-    // 1. Standalone visual test of our zero-dependency DX12 Insert overlay (full menu + compact badge)!
+    // 1. Standalone visual test of our zero-dependency DX12 Home overlay (full menu + compact badge)
     {
         D3D12_HEAP_PROPERTIES hpDef = {D3D12_HEAP_TYPE_DEFAULT}, hpUp = {D3D12_HEAP_TYPE_UPLOAD}, hpRb = {D3D12_HEAP_TYPE_READBACK};
         D3D12_RESOURCE_DESC td = {};
@@ -281,7 +281,7 @@ int main() {
     QueryPerformanceFrequency(&freq);
     QueryPerformanceCounter(&tStart);
 
-    // Run 24 real frames with 3x MFG active on the real SwapChain!
+    // Run 24 real frames with MFG active on the real SwapChain
     const int NFRAMES = 24;
     for (int f = 1; f <= NFRAMES; f++) {
         MSG msg; while (PeekMessageA(&msg, nullptr, 0, 0, PM_REMOVE)) { TranslateMessage(&msg); DispatchMessageA(&msg); }
@@ -315,7 +315,7 @@ int main() {
         ID3D12CommandList* lists[] = {cl}; cq->ExecuteCommandLists(1, lists);
         cq->Signal(fen, ++fv); fen->SetEventOnCompletion(fv, ev); WaitForSingleObject(ev, 5000);
 
-        // Present via AMD's FrameInterpolationSwapChainDX12 -> triggers fgCallback -> triggers our 3x MFG hook!
+        // Present via AMD's FrameInterpolationSwapChainDX12 -> triggers fgCallback -> triggers our MFG hook
         HRESULT hrP = ffxSC->Present(0, DXGI_PRESENT_ALLOW_TEARING);
         if (FAILED(hrP) || FAILED(dev->GetDeviceRemovedReason())) {
             printf("FAIL at frame %d: Present hr=0x%08lX devRem=0x%08lX\n", f, hrP, dev->GetDeviceRemovedReason());
@@ -326,7 +326,7 @@ int main() {
     }
     QueryPerformanceCounter(&tEnd);
     double elapsedMs = 1000.0 * double(tEnd.QuadPart - tStart.QuadPart) / double(freq.QuadPart);
-    printf("[3x MFG LIVE SWAPCHAIN] %d base frames presented in %.1f ms | fgCallbacks=%d | devRem=0x%08lX\n",
+    printf("[MFG LIVE SWAPCHAIN] %d base frames presented in %.1f ms | fgCallbacks=%d | devRem=0x%08lX\n",
         NFRAMES, elapsedMs, g_fgCbCalls.load(), dev->GetDeviceRemovedReason());
 
     // 3. Test ResizeBuffers safety!
