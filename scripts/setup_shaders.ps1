@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Generates local RDNA 3 (rdna3_island.bin) and RDNA 2 (rdna2_shaders.bin) shader packs
     on the user's machine from their own official AMD FSR 4.0.2 DLL.
@@ -42,6 +42,20 @@ if (!$OrigDll -or !(Test-Path $OrigDll)) {
 $OrigDllAbs = (Resolve-Path $OrigDll).Path
 $TargetDir = if ($OutDir) { $OutDir } else { Split-Path $OrigDllAbs -Parent }
 Write-Host "Using official AMD DLL: $OrigDllAbs" -ForegroundColor Green
+
+# Verify this is official AMD FSR 4.0.2 (4.0.2.4555) — NOT FSR 3.1.x or FSR 4.0.1!
+$fvi = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($OrigDllAbs)
+$sha = (Get-FileHash $OrigDllAbs -Algorithm SHA256).Hash.ToLower()
+Write-Host "  Detected FileVersion: $($fvi.FileVersion) | SHA-256: $sha" -ForegroundColor Gray
+if ($fvi.FileVersion -notlike "4.0.2.*") {
+    Write-Host ""
+    Write-Host "[ERROR] Wrong AMD FSR Frame Generation DLL version!" -ForegroundColor Red
+    Write-Host "  Found:    $($fvi.FileVersion) ($OrigDllAbs)" -ForegroundColor Red
+    Write-Host "  Required: Official AMD FSR 4.0.2 (4.0.2.4555)" -ForegroundColor Yellow
+    Write-Host "  Note: Many games ship with FSR 3.1.x or FSR 4.0.1 by default." -ForegroundColor Yellow
+    Write-Host "  Please place an official AMD FSR 4.0.2 (4.0.2.4555) DLL as 'amd_fidelityfx_framegeneration_dx12.dll.old' and re-run setup_shaders.bat." -ForegroundColor Yellow
+    exit 1
+}
 
 # 2. Locate tools_bin directory
 if (!$ToolsDir) {

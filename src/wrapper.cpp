@@ -34,6 +34,18 @@ static std::vector<uint8_t> g_r2DecompBuf;
 static std::unordered_map<int, ShaderSlice> g_r2Shaders;
 static bool g_r2Loaded = false;
 
+static bool g_isFsr402Core = false;
+
+static size_t getModuleImageSize(HMODULE mod) {
+    if (!mod) return 0;
+    const uint8_t* base = (const uint8_t*)mod;
+    const auto* dos = (const IMAGE_DOS_HEADER*)base;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return 0;
+    const auto* nt = (const IMAGE_NT_HEADERS*)(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return 0;
+    return (size_t)nt->OptionalHeader.SizeOfImage;
+}
+
 static bool loadR3IslandPack();
 static bool loadR2ShaderPack();
 
@@ -438,7 +450,7 @@ static void ensureLoaded() {
 
         char exePath[MAX_PATH] = {};
         GetModuleFileNameA(nullptr, exePath, MAX_PATH);
-        const char* kBanner = "v1.3.0-RDNA-MLFG-MFG";
+        const char* kBanner = "v1.3.1-RDNA-MLFG-MFG";
         logMsg("[RDNA3-MLFG] %s Initializing (pid=%lu exe=%s dir=%s scratchTarget=%llu B)\n",
             kBanner, (unsigned long)GetCurrentProcessId(), exePath, dir.c_str(), (unsigned long long)NEW_SCRATCH_SIZE);
         logMsg("[RDNA3-MLFG] Config: FrameGenMultiplier=%dx AutoVrrCap=%d ForceSyncPacing=%d TargetBaseFps=%d EnablePacingStats=%d DebugPacingLines=%d ForceRDNA2=%d AllowAbove4K=%d DisableLog=%d (ini=%s)\n",
@@ -449,6 +461,8 @@ static void ensureLoaded() {
             "amd_fidelityfx_framegeneration_dx12.dll.old",
             "amd_fidelityfx_framegeneration_dx12_orig.dll"
         };
+        HMODULE fallbackOrig = nullptr;
+        std::string fallbackName;
         for (const char* cname : kCoreNames) {
             std::string origPath = dir + cname;
             HMODULE extOrig = LoadLibraryA(origPath.c_str());
@@ -459,17 +473,35 @@ static void ensureLoaded() {
                 logMsg("[RDNA3-MLFG] External %s SHA-256: %s (%s)\n",
                     cname, shaHex, hashMatch ? "VERIFIED Official AMD FSR 4.0.2" : "UNVERIFIED hash - checking gate bytes");
             }
-            const uint8_t* gateChk = (const uint8_t*)extOrig + 0x1060B0;
-            const uint8_t exp402[6] = {0x48, 0x89, 0x5C, 0x24, 0x10, 0x55};
-            const uint8_t patched402[6] = {0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3};
-            if (memcmp(gateChk, exp402, 6) == 0 || memcmp(gateChk, patched402, 6) == 0) {
+            size_t imgSz = getModuleImageSize(extOrig);
+            bool is402 = false;
+            if (imgSz > 0x1060C0) {
+                const uint8_t* gateChk = (const uint8_t*)extOrig + 0x1060B0;
+                const uint8_t exp402[6] = {0x48, 0x89, 0x5C, 0x24, 0x10, 0x55};
+                const uint8_t patched402[6] = {0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3};
+                is402 = (memcmp(gateChk, exp402, 6) == 0 || memcmp(gateChk, patched402, 6) == 0);
+            }
+            if (is402) {
                 g_origDll = extOrig;
+                g_isFsr402Core = true;
                 logMsg("[RDNA3-MLFG] Using external FSR 4.0.2 core '%s' -> %p\n", cname, g_origDll);
                 break;
             } else {
-                logMsg("[RDNA3-MLFG] ERROR: '%s' is NOT AMD FSR 4.0.2 (gate signature mismatch)!\n", cname);
-                FreeLibrary(extOrig);
+                logMsg("[RDNA3-MLFG] WARNING: '%s' is NOT AMD FSR 4.0.2 (imgSz=0x%zX, gate mismatch)!\n", cname, imgSz);
+                if (!fallbackOrig && GetProcAddress(extOrig, "ffxCreateContext")) {
+                    fallbackOrig = extOrig;
+                    fallbackName = cname;
+                } else {
+                    FreeLibrary(extOrig);
+                }
             }
+        }
+        if (!g_origDll && fallbackOrig) {
+            g_origDll = fallbackOrig;
+            g_isFsr402Core = false;
+            logMsg("[RDNA3-MLFG] SAFE PASSTHROUGH MODE: Forwarding calls to non-4.0.2 '%s' (no crash). Replace it with official AMD FSR 4.0.2 (4.0.2.4555) to enable RDNA 3/2 MLFG + 2x/3x/4x MFG!\n", fallbackName.c_str());
+        } else if (fallbackOrig) {
+            FreeLibrary(fallbackOrig);
         }
         if (!g_origDll) {
             logMsg("[RDNA3-MLFG] ERROR: Missing official AMD FSR 4.0.2 core DLL!\n");
@@ -477,39 +509,41 @@ static void ensureLoaded() {
             return;
         }
 
-        // Verify signature and unlock 4.0.2 hardware gate (RVA 0x1060B0)
-        uint8_t* gate = (uint8_t*)g_origDll + 0x1060B0;
-        const uint8_t expected[6] = {0x48, 0x89, 0x5C, 0x24, 0x10, 0x55};
-        if (memcmp(gate, expected, 6) == 0) {
-            DWORD oldP = 0;
-            if (VirtualProtect(gate, 16, PAGE_EXECUTE_READWRITE, &oldP)) {
-                const uint8_t patch[6] = {0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3}; // mov eax, 1; ret
-                memcpy(gate, patch, 6);
-                VirtualProtect(gate, 16, oldP, &oldP);
-                FlushInstructionCache(GetCurrentProcess(), gate, 16);
-                logMsg("[RDNA3-MLFG] Patched MLFG 4.0.2 RDNA4 gate at RVA 0x1060B0 -> OK\n");
+        if (g_isFsr402Core) {
+            // Verify signature and unlock 4.0.2 hardware gate (RVA 0x1060B0)
+            uint8_t* gate = (uint8_t*)g_origDll + 0x1060B0;
+            const uint8_t expected[6] = {0x48, 0x89, 0x5C, 0x24, 0x10, 0x55};
+            if (memcmp(gate, expected, 6) == 0) {
+                DWORD oldP = 0;
+                if (VirtualProtect(gate, 16, PAGE_EXECUTE_READWRITE, &oldP)) {
+                    const uint8_t patch[6] = {0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3}; // mov eax, 1; ret
+                    memcpy(gate, patch, 6);
+                    VirtualProtect(gate, 16, oldP, &oldP);
+                    FlushInstructionCache(GetCurrentProcess(), gate, 16);
+                    logMsg("[RDNA3-MLFG] Patched MLFG 4.0.2 RDNA4 gate at RVA 0x1060B0 -> OK\n");
+                }
+            } else {
+                logMsg("[RDNA3-MLFG] WARNING: Unexpected bytes at RVA 0x1060B0: %02X %02X %02X %02X %02X %02X\n",
+                    gate[0], gate[1], gate[2], gate[3], gate[4], gate[5]);
             }
-        } else {
-            logMsg("[RDNA3-MLFG] WARNING: Unexpected bytes at RVA 0x1060B0: %02X %02X %02X %02X %02X %02X\n",
-                gate[0], gate[1], gate[2], gate[3], gate[4], gate[5]);
-        }
 
-        // Also unlock Windows 10 build check in FSR 4.0.2 IsSupported (RVA 0xF3051: cmp build, 22000; jb +4)
-        uint8_t* win11Gate = (uint8_t*)g_origDll + 0xF3051;
-        const uint8_t expWin11[10] = {0x81, 0x7C, 0x24, 0x3C, 0xEC, 0x55, 0x00, 0x00, 0x72, 0x04};
-        if (memcmp(win11Gate, expWin11, 10) == 0) {
-            DWORD oldP = 0;
-            if (VirtualProtect(win11Gate + 8, 4, PAGE_EXECUTE_READWRITE, &oldP)) {
-                win11Gate[8] = 0x90; // nop
-                win11Gate[9] = 0x90; // nop
-                VirtualProtect(win11Gate + 8, 4, oldP, &oldP);
-                FlushInstructionCache(GetCurrentProcess(), win11Gate + 8, 4);
-                logMsg("[RDNA3-MLFG] Patched MLFG 4.0.2 Win11-only gate at RVA 0xF3059 -> OK (Win10 unlocked)\n");
+            // Also unlock Windows 10 build check in FSR 4.0.2 IsSupported (RVA 0xF3051: cmp build, 22000; jb +4)
+            uint8_t* win11Gate = (uint8_t*)g_origDll + 0xF3051;
+            const uint8_t expWin11[10] = {0x81, 0x7C, 0x24, 0x3C, 0xEC, 0x55, 0x00, 0x00, 0x72, 0x04};
+            if (memcmp(win11Gate, expWin11, 10) == 0) {
+                DWORD oldP = 0;
+                if (VirtualProtect(win11Gate + 8, 4, PAGE_EXECUTE_READWRITE, &oldP)) {
+                    win11Gate[8] = 0x90; // nop
+                    win11Gate[9] = 0x90; // nop
+                    VirtualProtect(win11Gate + 8, 4, oldP, &oldP);
+                    FlushInstructionCache(GetCurrentProcess(), win11Gate + 8, 4);
+                    logMsg("[RDNA3-MLFG] Patched MLFG 4.0.2 Win11-only gate at RVA 0xF3059 -> OK (Win10 unlocked)\n");
+                }
             }
-        }
 
-        // Install uniform 1/N pacer & zero-stall instant reset hook in AMD ML Interpolation Thread (RVA 0xFF3F6)
-        mfg::installAmdPacerHook(g_origDll);
+            // Install uniform 1/N pacer & zero-stall instant reset hook in AMD ML Interpolation Thread (5/5 copies)
+            mfg::installAmdPacerHook(g_origDll);
+        }
 
         g_origCreateContext  = (PFN_ffxCreateContext) GetProcAddress(g_origDll, "ffxCreateContext");
         g_origDestroyContext = (PFN_ffxDestroyContext)GetProcAddress(g_origDll, "ffxDestroyContext");
@@ -968,6 +1002,7 @@ extern "C" {
 ffxReturnCode_t ffxCreateContext(ffxContext* context, ffxApiHeader* desc, const void* memCb) {
     ensureLoaded();
     if (!g_origCreateContext) return 1;
+    if (!g_isFsr402Core) return g_origCreateContext(context, desc, memCb);
 
     logDescChain("ffxCreateContext", desc);
 
@@ -1125,6 +1160,7 @@ ffxReturnCode_t ffxCreateContext(ffxContext* context, ffxApiHeader* desc, const 
 ffxReturnCode_t ffxDestroyContext(ffxContext* context, const void* memCb) {
     ensureLoaded();
     if (!g_origDestroyContext) return 1;
+    if (!g_isFsr402Core) return g_origDestroyContext(context, memCb);
     if (g_cfgEnablePacingStats) {
         flushPacingReport("destroy", true);
         std::lock_guard<std::mutex> plk(g_pacingMtx);
@@ -1160,6 +1196,7 @@ static int g_cfgLogCount = 0;
 ffxReturnCode_t ffxConfigure(ffxContext* context, const ffxApiHeader* desc) {
     ensureLoaded();
     if (!g_origConfigure) return 1;
+    if (!g_isFsr402Core) return g_origConfigure(context, desc);
     const int forceSync = g_cfgForceSync ? 1 : 0;
     if (desc && desc->type == 0x00020002ULL) {
         const uint8_t* raw = (const uint8_t*)desc;
@@ -1222,6 +1259,7 @@ ffxReturnCode_t ffxQuery(ffxContext* context, ffxApiHeader* desc) {
 }
 
 ffxReturnCode_t ffxDispatch(ffxContext* context, const ffxApiHeader* desc) {
+    if (g_origDispatch && !g_isFsr402Core) return g_origDispatch(context, desc);
     // Lock-free hot path once InitializerBuffer FP16 tail is uploaded (zero mutex at 2x!)
     if (g_origDispatch && g_pendingTailUploads.load(std::memory_order_acquire) == 0) {
         if (desc && desc->type == 0x00020003ULL) {
@@ -1233,6 +1271,7 @@ ffxReturnCode_t ffxDispatch(ffxContext* context, const ffxApiHeader* desc) {
     }
     ensureLoaded();
     if (!g_origDispatch) return 1;
+    if (!g_isFsr402Core) return g_origDispatch(context, desc);
 
     // Slow path (first frame only): check if this context still needs InitializerBuffer CopyBufferRegion expanded
     ID3D12GraphicsCommandList* cl = nullptr;
