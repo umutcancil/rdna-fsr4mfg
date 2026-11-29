@@ -468,7 +468,7 @@ static void ensureLoaded() {
 
         char exePath[MAX_PATH] = {};
         GetModuleFileNameA(nullptr, exePath, MAX_PATH);
-        const char* kBanner = "v1.4.0-RDNA-MLFG-MFG";
+        const char* kBanner = "v1.4.1-RDNA-MLFG-MFG";
         logMsg("[RDNA3-MLFG] %s Initializing (pid=%lu exe=%s dir=%s scratchTarget=%llu B)\n",
             kBanner, (unsigned long)GetCurrentProcessId(), exePath, dir.c_str(), (unsigned long long)NEW_SCRATCH_SIZE);
         logMsg("[RDNA3-MLFG] Config: FrameGenMultiplier=%dx AutoVrrCap=%d ForceSyncPacing=%d TargetBaseFps=%d EnablePacingStats=%d DebugPacingLines=%d ForceRDNA2=%d AllowAbove4K=%d DisableLog=%d (ini=%s)\n",

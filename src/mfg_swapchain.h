@@ -149,9 +149,25 @@ struct EngineState {
     int64_t           vrrNextProxyQpc = 0;
     double            lastOrigProxyMs = 0.0;
     double            emaUncappedRenderMs = 10.0;
+    double            emaVrrWaitMs = 0.0;
     uint64_t          dfgUpSinceTick = 0;
     uint64_t          dfgDownSinceTick = 0;
     uint64_t          dfgLastSwitchTick = 0;
+    uint64_t          dfgLastDownTick = 0;
+    uint64_t          dfgDownBackoffMs = 1800ULL;
+
+    // D3DKMT real-time GPU 3D/Compute utilization probe (zero external deps, prevents DFG CPU/GPU overlap ping-pong!)
+    bool              gpuProbeInitDone = false;
+    bool              gpuProbeReady = false;
+    LUID              gpuAdapterLuid{};
+    uint32_t          gpuNodeCount = 0;
+    int               gpuNodeIdOffset = 0x320;
+    int64_t           gpuPrevPollQpc = 0;
+    int64_t           gpuPrevNode0Rt = 0;
+    int64_t           gpuPrevProcNodeRt[16] = {};
+    double            emaGpuUtil = 0.85;
+    int               gpuProbeSamples = 0;
+    std::atomic<float> liveGpuUtilPct{0.0f};
     bool              pacerHookActive = false;
     std::atomic<int>  requestPacerReset{0}; // 1 = reset if slow (>11.5ms halfDelta), 2 = force reset (hitch)
     std::atomic<int64_t> amdStepTicks{0};
@@ -243,6 +259,149 @@ static void refreshMonitorHz(HWND hwnd, bool forceLog = false) {
         g_mfg.log("[RDNA3-MLFG] MFG: Active display refresh=%d Hz (mode=%s, effHz=%d Hz -> VRR ceiling=%.1f FPS, 3x maxBase=%.1f, 4x maxBase=%.1f)\n",
             hz, snap.vrrAuto ? "AUTO" : "MANUAL", effHz, vrrCeil, vrrCeil / 3.0, vrrCeil / 4.0);
     }
+}
+
+// Zero-dependency real-time GPU 3D/Compute utilization probe via gdi32!D3DKMTQueryStatistics.
+// Measures exact hardware busy ratio (0.0..1.0) so Dynamic MFG (DFG) knows TRUE uncapped GPU
+// performance even when the CPU is sleeping inside VRR cap while the GPU renders in parallel!
+static void pollGpuUtil(int64_t nowQpc) {
+    if (g_mfg.qpcFreq.QuadPart <= 0) return;
+    using PfnD3dkmtQueryStats = LONG (WINAPI *)(void*);
+    static PfnD3dkmtQueryStats sQueryStats = nullptr;
+    static bool sLoadedFn = false;
+    if (!sLoadedFn) {
+        sLoadedFn = true;
+        HMODULE gdi = GetModuleHandleA("gdi32.dll");
+        if (!gdi) gdi = LoadLibraryA("gdi32.dll");
+        if (gdi) sQueryStats = (PfnD3dkmtQueryStats)GetProcAddress(gdi, "D3DKMTQueryStatistics");
+    }
+    if (!sQueryStats) return;
+
+    if (!g_mfg.gpuProbeInitDone) {
+        ID3D12Device* dev = g_mfg.presentDev;
+        ID3D12Device* tmpDev = nullptr;
+        if (!dev && g_mfg.presentQueue) {
+            if (SUCCEEDED(g_mfg.presentQueue->GetDevice(IID_PPV_ARGS(&tmpDev)))) dev = tmpDev;
+        }
+        if (!dev) return; // Wait until presentQueue/presentDev is ready
+
+        g_mfg.gpuAdapterLuid = dev->GetAdapterLuid();
+        if (tmpDev) tmpDev->Release();
+        g_mfg.gpuProbeInitDone = true;
+
+        alignas(16) uint8_t buf[2048] = {};
+        *(uint32_t*)(buf + 0x00) = 0u; // D3DKMT_QUERYSTATISTICS_ADAPTER
+        memcpy(buf + 0x04, &g_mfg.gpuAdapterLuid, sizeof(LUID));
+        if (sQueryStats(buf) != 0) return;
+        uint32_t nodeCnt = *(uint32_t*)(buf + 0x1C);
+        if (nodeCnt == 0) return;
+        if (nodeCnt > 16) nodeCnt = 16;
+
+        // Self-verify exact QueryNode.NodeId offset (0x320 on Win10/Win11 x64; auto-probes if ever shifted)
+        int foundOff = -1;
+        auto testNodeOff = [&](int off) -> bool {
+            memset(buf, 0, sizeof(buf));
+            *(uint32_t*)(buf + 0x00) = 5u; // D3DKMT_QUERYSTATISTICS_NODE
+            memcpy(buf + 0x04, &g_mfg.gpuAdapterLuid, sizeof(LUID));
+            *(uint32_t*)(buf + off) = 999u; // Invalid node must fail
+            if (sQueryStats(buf) == 0) return false;
+            memset(buf, 0, sizeof(buf));
+            *(uint32_t*)(buf + 0x00) = 5u;
+            memcpy(buf + 0x04, &g_mfg.gpuAdapterLuid, sizeof(LUID));
+            *(uint32_t*)(buf + off) = 0u; // Node 0 must succeed
+            return (sQueryStats(buf) == 0);
+        };
+        if (testNodeOff(0x320)) {
+            foundOff = 0x320;
+        } else {
+            for (int off = 0x2F0; off <= 0x360; off += 4) {
+                if (testNodeOff(off)) { foundOff = off; break; }
+            }
+        }
+        if (foundOff < 0) return;
+
+        g_mfg.gpuNodeCount = nodeCnt;
+        g_mfg.gpuNodeIdOffset = foundOff;
+        g_mfg.gpuPrevPollQpc = nowQpc;
+
+        // Baseline sample: global Node 0 (Primary 3D Engine) + per-process nodes (3D + Async Compute)
+        memset(buf, 0, sizeof(buf));
+        *(uint32_t*)(buf + 0x00) = 5u;
+        memcpy(buf + 0x04, &g_mfg.gpuAdapterLuid, sizeof(LUID));
+        *(uint32_t*)(buf + foundOff) = 0u;
+        if (sQueryStats(buf) == 0) g_mfg.gpuPrevNode0Rt = *(int64_t*)(buf + 0x18);
+
+        HANDLE hCurProc = GetCurrentProcess();
+        for (uint32_t n = 0; n < nodeCnt; ++n) {
+            memset(buf, 0, sizeof(buf));
+            *(uint32_t*)(buf + 0x00) = 6u; // D3DKMT_QUERYSTATISTICS_PROCESS_NODE
+            memcpy(buf + 0x04, &g_mfg.gpuAdapterLuid, sizeof(LUID));
+            memcpy(buf + 0x10, &hCurProc, sizeof(HANDLE));
+            *(uint32_t*)(buf + foundOff) = n;
+            g_mfg.gpuPrevProcNodeRt[n] = (sQueryStats(buf) == 0) ? *(int64_t*)(buf + 0x18) : 0;
+        }
+
+        g_mfg.gpuProbeReady = true;
+        g_mfg.gpuProbeSamples = 0;
+        if (g_mfg.log) {
+            g_mfg.log("[RDNA3-MLFG] DFG: GPU utilization probe ACTIVE (D3DKMT nodes=%u, nodeOff=0x%X)\n",
+                nodeCnt, foundOff);
+        }
+        return;
+    }
+
+    if (!g_mfg.gpuProbeReady) return;
+    const double dtSec = double(nowQpc - g_mfg.gpuPrevPollQpc) / double(g_mfg.qpcFreq.QuadPart);
+    if (dtSec < 0.20) return; // Sample every 200 ms (~5 Hz, negligible overhead)
+    g_mfg.gpuPrevPollQpc = nowQpc;
+    if (dtSec > 5.0) return; // Ignore stale delta after long pause/alt-tab
+
+    const double dt100ns = dtSec * 1e7; // RunningTime is in 100-ns units
+    alignas(16) uint8_t buf[2048] = {};
+    double maxUtil = 0.0;
+
+    // 1. Global Node 0 (Primary 3D Graphics Engine) — captures GPU 3D load including any background compositor/capture load
+    *(uint32_t*)(buf + 0x00) = 5u;
+    memcpy(buf + 0x04, &g_mfg.gpuAdapterLuid, sizeof(LUID));
+    *(uint32_t*)(buf + g_mfg.gpuNodeIdOffset) = 0u;
+    if (sQueryStats(buf) == 0) {
+        int64_t rt = *(int64_t*)(buf + 0x18);
+        int64_t dRt = rt - g_mfg.gpuPrevNode0Rt;
+        g_mfg.gpuPrevNode0Rt = rt;
+        if (dRt > 0) {
+            double u = (double)dRt / dt100ns;
+            if (u > maxUtil) maxUtil = u;
+        }
+    }
+
+    // 2. Current process across all GPU nodes (captures Async Compute / MLFG compute engines without Chrome Video Decode pollution!)
+    HANDLE hCurProc = GetCurrentProcess();
+    for (uint32_t n = 0; n < g_mfg.gpuNodeCount; ++n) {
+        memset(buf, 0, sizeof(buf));
+        *(uint32_t*)(buf + 0x00) = 6u;
+        memcpy(buf + 0x04, &g_mfg.gpuAdapterLuid, sizeof(LUID));
+        memcpy(buf + 0x10, &hCurProc, sizeof(HANDLE));
+        *(uint32_t*)(buf + g_mfg.gpuNodeIdOffset) = n;
+        if (sQueryStats(buf) == 0) {
+            int64_t rt = *(int64_t*)(buf + 0x18);
+            int64_t dRt = rt - g_mfg.gpuPrevProcNodeRt[n];
+            g_mfg.gpuPrevProcNodeRt[n] = rt;
+            if (dRt > 0) {
+                double u = (double)dRt / dt100ns;
+                if (u > maxUtil) maxUtil = u;
+            }
+        }
+    }
+
+    const double clampedUtil = std::clamp(maxUtil, 0.02, 1.0);
+    if (g_mfg.gpuProbeSamples == 0) {
+        g_mfg.emaGpuUtil = clampedUtil;
+    } else {
+        const double alpha = (clampedUtil > g_mfg.emaGpuUtil) ? 0.35 : 0.20;
+        g_mfg.emaGpuUtil = g_mfg.emaGpuUtil * (1.0 - alpha) + clampedUtil * alpha;
+    }
+    g_mfg.gpuProbeSamples++;
+    g_mfg.liveGpuUtilPct.store((float)(g_mfg.emaGpuUtil * 100.0), std::memory_order_relaxed);
 }
 
 // Called directly from ANY of the 5 AMD Interpolation Thread pacer copies once per base frame!
@@ -471,6 +630,8 @@ static void onConfigureFg(bool enabled, bool hasPresentCb) {
         g_mfg.lastGamePresentQpc = 0;
         g_mfg.dfgUpSinceTick = 0;
         g_mfg.dfgDownSinceTick = 0;
+        g_mfg.dfgLastDownTick = 0;
+        g_mfg.dfgDownBackoffMs = 1800ULL;
     }
 }
 
@@ -596,6 +757,9 @@ static void releaseAllPresentObjects() {
     g_mfg.realSC = nullptr;
     g_mfg.proxySC = nullptr;
     g_mfg.scContext = nullptr;
+    g_mfg.gpuProbeInitDone = false;
+    g_mfg.gpuProbeReady = false;
+    g_mfg.gpuProbeSamples = 0;
 }
 
 static void releaseContextPsos(EngineState::ContextPsos& cp) {
@@ -1008,6 +1172,8 @@ static HRESULT handleProxyPresent(
         { std::lock_guard<std::mutex> lk(g_mfg.cfgMtx); g_mfg.uiCfg = cfg; }
         g_mfg.dfgUpSinceTick = 0;
         g_mfg.dfgDownSinceTick = 0;
+        g_mfg.dfgLastDownTick = 0;
+        g_mfg.dfgDownBackoffMs = 1800ULL;
         saveSettingsToIni(cfg, curMult, multChanged);
     }
 
@@ -1022,7 +1188,12 @@ static HRESULT handleProxyPresent(
         : vrrMaxOutFps;
     g_mfg.activeTargetOutFps.store(targetOutFps, std::memory_order_relaxed);
 
-    // 4. Track uncapped engine+GPU render time (excluding our VRR sleep!) for Dynamic MFG (DFG)
+    // 4. Track BOTH CPU render time AND real hardware GPU 3D/Compute busy ratio (D3DKMT) for Dynamic MFG!
+    //    Why both? When VRR cap sleeps the CPU (vrrWaitMs > 0), the GPU finishes rendering asynchronously in
+    //    parallel, making CPU-only render time appear falsely fast (~3 ms -> 300 FPS). Taking
+    //    trueUncappedBaseFps = min(cpuUncappedFps, currentBaseFps / gpuUtil) captures BOTH GPU-bound and
+    //    CPU-bound bottlenecks accurately with ZERO 2x<->3x ping-pong oscillation!
+    pollGpuUtil(enterProxyQpc.QuadPart);
     const double rawRenderMs = gameEngineMs + g_mfg.lastOrigProxyMs;
     if (rawRenderMs > 1.0 && rawRenderMs < 80.0) {
         double alpha = (rawRenderMs > g_mfg.emaUncappedRenderMs) ? 0.25 : 0.10;
@@ -1031,21 +1202,46 @@ static HRESULT handleProxyPresent(
 
     // 5. Zero-Jitter Dynamic MFG (DFG) Scale Controller: dynamically adjusts 2x <-> 3x <-> 4x to fill targetOutFps!
     if (cfg.selectedMode == MODE_DFG && fgOn && targetOutFps >= 40.0) {
-        const double rawBaseFps = 1000.0 / std::max(1.5, g_mfg.emaUncappedRenderMs);
-        const double maxOutCur  = rawBaseFps * (double)curMult;
+        const double curBaseFps     = 1000.0 / std::max(2.0, g_mfg.emaGameBaseDtMs.load(std::memory_order_relaxed));
+        const double cpuUncappedFps = 1000.0 / std::max(1.5, g_mfg.emaUncappedRenderMs);
+        double rawBaseFps           = cpuUncappedFps;
+        const bool haveGpu          = g_mfg.gpuProbeReady && (g_mfg.gpuProbeSamples >= 2);
+        const double gpuUtilNow     = g_mfg.emaGpuUtil;
+        if (haveGpu) {
+            const double gpuUncappedFps = curBaseFps / std::clamp(gpuUtilNow, 0.12, 1.0);
+            rawBaseFps = std::min(cpuUncappedFps, gpuUncappedFps);
+        }
+        // If VRR cap is not sleeping (< 0.5 ms), actual delivered curBaseFps IS the true uncapped ceiling!
+        if (g_mfg.emaVrrWaitMs < 0.5) {
+            rawBaseFps = std::min(rawBaseFps, curBaseFps * 1.03);
+        }
+        const double maxOutCur = rawBaseFps * (double)curMult;
+
+        // Reset anti-ping-pong backoff if GPU load clearly eased or stayed stable well above step-down margin
+        if (g_mfg.dfgDownBackoffMs > 1800ULL) {
+            if ((haveGpu && gpuUtilNow < 0.55) ||
+                ((nowTick - g_mfg.dfgLastSwitchTick >= 15000ULL) &&
+                 curMult > 2 && rawBaseFps * (double)(curMult - 1) >= targetOutFps * 1.25)) {
+                g_mfg.dfgDownBackoffMs = 1800ULL;
+            }
+        }
 
         if (curMult < 4 && maxOutCur < targetOutFps * 0.96) {
             if (g_mfg.dfgUpSinceTick == 0) g_mfg.dfgUpSinceTick = nowTick;
             g_mfg.dfgDownSinceTick = 0;
-            if ((nowTick - g_mfg.dfgUpSinceTick >= 350ULL) && (nowTick - g_mfg.dfgLastSwitchTick >= 800ULL)) {
+            if ((nowTick - g_mfg.dfgUpSinceTick >= 400ULL) && (nowTick - g_mfg.dfgLastSwitchTick >= 800ULL)) {
+                // If we just stepped DOWN within the last 6s and immediately had to step back UP, apply exponential backoff!
+                if (g_mfg.dfgLastDownTick > 0 && (nowTick - g_mfg.dfgLastDownTick) < 6000ULL) {
+                    g_mfg.dfgDownBackoffMs = std::min<uint64_t>(30000ULL, (g_mfg.dfgDownBackoffMs * 5ULL) / 2ULL);
+                }
                 int newMult = (curMult == 2 && rawBaseFps * 3.0 < targetOutFps * 0.92) ? 4 : (curMult + 1);
                 if (g_mfg.log) {
-                    g_mfg.log("[RDNA3-MLFG] DFG: Step UP %dx -> %dx (rawBase=%.1f FPS, targetOut=%.1f FPS)\n",
-                        curMult, newMult, rawBaseFps, targetOutFps);
+                    g_mfg.log("[RDNA3-MLFG] DFG: Step UP %dx -> %dx (estBase=%.1f FPS, curBase=%.1f, gpu=%.0f%%, cpu=%.1f, targetOut=%.1f FPS, backoff=%llums)\n",
+                        curMult, newMult, rawBaseFps, curBaseFps, haveGpu ? (gpuUtilNow * 100.0) : -1.0,
+                        cpuUncappedFps, targetOutFps, (unsigned long long)g_mfg.dfgDownBackoffMs);
                 }
                 curMult = newMult;
                 g_mfg.multiplier.store(curMult, std::memory_order_release);
-                g_mfg.vrrNextProxyQpc = 0;
                 g_mfg.haveRealTarget = false;
                 g_mfg.requestPacerReset.store(1, std::memory_order_release);
                 g_mfg.dfgLastSwitchTick = nowTick;
@@ -1054,18 +1250,20 @@ static HRESULT handleProxyPresent(
         } else if (curMult > 2 && rawBaseFps * (double)(curMult - 1) >= targetOutFps * 1.10) {
             if (g_mfg.dfgDownSinceTick == 0) g_mfg.dfgDownSinceTick = nowTick;
             g_mfg.dfgUpSinceTick = 0;
-            if ((nowTick - g_mfg.dfgDownSinceTick >= 1500ULL) && (nowTick - g_mfg.dfgLastSwitchTick >= 1500ULL)) {
+            if ((nowTick - g_mfg.dfgDownSinceTick >= g_mfg.dfgDownBackoffMs) &&
+                (nowTick - g_mfg.dfgLastSwitchTick >= g_mfg.dfgDownBackoffMs)) {
                 int newMult = curMult - 1;
                 if (g_mfg.log) {
-                    g_mfg.log("[RDNA3-MLFG] DFG: Step DOWN %dx -> %dx (rawBase=%.1f FPS, targetOut=%.1f FPS)\n",
-                        curMult, newMult, rawBaseFps, targetOutFps);
+                    g_mfg.log("[RDNA3-MLFG] DFG: Step DOWN %dx -> %dx (estBase=%.1f FPS, curBase=%.1f, gpu=%.0f%%, cpu=%.1f, targetOut=%.1f FPS)\n",
+                        curMult, newMult, rawBaseFps, curBaseFps, haveGpu ? (gpuUtilNow * 100.0) : -1.0,
+                        cpuUncappedFps, targetOutFps);
                 }
                 curMult = newMult;
                 g_mfg.multiplier.store(curMult, std::memory_order_release);
-                g_mfg.vrrNextProxyQpc = 0;
                 g_mfg.haveRealTarget = false;
                 g_mfg.requestPacerReset.store(1, std::memory_order_release);
                 g_mfg.dfgLastSwitchTick = nowTick;
+                g_mfg.dfgLastDownTick = nowTick;
                 g_mfg.dfgDownSinceTick = 0;
             }
         } else {
@@ -1106,6 +1304,7 @@ static HRESULT handleProxyPresent(
     } else {
         g_mfg.vrrNextProxyQpc = 0;
     }
+    g_mfg.emaVrrWaitMs = g_mfg.emaVrrWaitMs * 0.80 + vrrWaitMs * 0.20;
 
     // 3. Measure TRUE game base frame time on Game Thread (zero feedback loop from Present Thread sleeps!)
     LARGE_INTEGER now{};
@@ -1347,9 +1546,9 @@ static HRESULT handleRealPresent(
             uint64_t burst = g_mfg.totalMfgBursts.fetch_add(1, std::memory_order_relaxed) + 1;
             if (burst == 1 || burst == 10 || (burst % 300) == 0) {
                 if (g_mfg.log) {
-                    g_mfg.log("[RDNA3-MLFG] MFG LIVE %dx: burst#%llu | realPresents=%llu | Base=%.1f FPS -> Out=%.1f FPS (subDt=%.2f ms)\n",
+                    g_mfg.log("[RDNA3-MLFG] MFG LIVE %dx: burst#%llu | realPresents=%llu | Base=%.1f FPS -> Out=%.1f FPS (subDt=%.2f ms, gpu=%.0f%%)\n",
                         mult, (unsigned long long)burst, (unsigned long long)g_mfg.totalRealPresents.load(),
-                        g_mfg.liveBaseFps.load(), g_mfg.liveOutFps.load(), subDtMs);
+                        g_mfg.liveBaseFps.load(), g_mfg.liveOutFps.load(), subDtMs, g_mfg.liveGpuUtilPct.load());
                 }
             }
 
