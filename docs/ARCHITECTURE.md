@@ -39,7 +39,7 @@ RDNA 2 (RX 6000) lacks hardware WMMA instructions altogether.
 ### Parametric `pass190(t)` Optical-Flow Synthesis
 FSR 4.0.2 computes dense bidirectional optical flow (`rw_output_flow_0to05`, `rw_output_flow_1to05`), game motion-vector splats, and 5-channel occlusion/blending masks once per base frame (`pass0..189`), then synthesizes the midpoint frame in `pass190`.
 
-- `tools/gen_mfg_pass190.cpp` compiles 5 clean-room HLSL variants of `pass190` parameterized by `TARGET_T ∈ {0.25, 0.333, 0.50, 0.667, 0.75}`:
+- `tools/gen_mfg_pass190.cpp` compiles 5 parametric HLSL variants of `pass190` parameterized by `TARGET_T ∈ {0.25, 0.333, 0.50, 0.667, 0.75}`:
   - **`2×`**: Native AMD `pass190` (`t = 0.50`) — zero extra dispatches.
   - **`3×`**: Dispatches `t = 0.333` (`G0`) and `t = 0.667` (`G1`).
   - **`4×`**: Dispatches `t = 0.25` (`G0`), `t = 0.50` (`G1`), and `t = 0.75` (`G2`).

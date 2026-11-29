@@ -1,6 +1,9 @@
 # Kurulum ve Derleme Rehberi (Türkçe)
 
-Bu depo **tamamen açık kaynak (MIT) ve telif açısından temiz** bir mimariyle tasarlanmıştır. Hiçbir tescilli AMD ikili dosyası (`.dll`) veya türetilmiş shader blob'u içermez.
+Bu depo **sıfır tescilli binary (Zero Proprietary Binaries / User-Supplied Core DLL)** prensibiyle tasarlanmıştır. Hiçbir tescilli AMD `.dll` dosyası, model ağırlığı veya türetilmiş shader blob'u barındırmaz; tüm shader paketleri `scripts/build.ps1` ile yalnızca kendi bilgisayarınızda yerelde üretilir.
+
+> [!CAUTION]
+> **Sadece Tek Oyunculu (Single-Player) Oyunlar İçindir — Anti-Cheat Uyarısı**: Bu proje DLL değişimi, DirectX 12 PSO/SwapChain hook'ları ve çalışma zamanı bellek yaması (runtime patch) kullanır. **EAC, BattlEye, Ricochet, Vanguard, VAC gibi Anti-Cheat koruyuculu çevrimiçi / çok oyunculu oyunlarda kesinlikle kullanmayın!** Hesabınız yasaklanabilir (ban).
 
 ---
 

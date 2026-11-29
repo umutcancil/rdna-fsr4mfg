@@ -1,9 +1,12 @@
 # RDNA MLFG + Multi-Frame Generation (FSR 4.0.2 on RDNA 3 & RDNA 2)
 
-A clean-room DirectX 12 runtime wrapper, shader transpilation pipeline, and **Multi-Frame Generation (`2× / 3× / 4×`)** engine that enables **AMD FidelityFX™ FSR 4.0.2 Machine-Learning Frame Generation (MLFG)** on **AMD RDNA 3** (Hardware FP16 WMMA) and **AMD RDNA 2** (Pure SM 6.6 Software-WMMA) — with an in-game DX12 compute overlay (`Home`), uniform `1/N` frame pacing, and **AMD Anti-Lag 2** compatibility, **without requiring OptiScaler**.
+An open-source DirectX 12 runtime wrapper, local shader transpilation pipeline, and **Multi-Frame Generation (`2× / 3× / 4×`)** engine that enables **AMD FidelityFX™ FSR 4.0.2 Machine-Learning Frame Generation (MLFG)** on **AMD RDNA 3** (Hardware FP16 WMMA) and **AMD RDNA 2** (Pure SM 6.6 Software-WMMA) — with an in-game DX12 compute overlay (`Home`), uniform `1/N` frame pacing, and **AMD Anti-Lag 2** compatibility, **without requiring OptiScaler**.
+
+> [!CAUTION]
+> **Single-Player Only — Anti-Cheat Warning**: This project uses DLL proxying, DirectX 12 PSO/SwapChain hooking, and runtime in-memory patching. **Do NOT use it in online or multiplayer games protected by Anti-Cheat** (Easy Anti-Cheat, BattlEye, Ricochet, Vanguard, VAC, etc.). Doing so may trigger anti-cheat detection and result in a permanent account ban.
 
 > [!IMPORTANT]
-> **100% Clean-Room & Copyright-Safe Repository**: This repository contains **zero proprietary AMD binaries, weights, models, or derived DXIL blobs**. Every shader transpiler, HLSL generator, and runtime hook is open-source C++17 / HLSL. Users supply their own official AMD FSR 4.0.2 `amd_fidelityfx_framegeneration_dx12.dll` at build time and runtime.
+> **Zero Proprietary Binaries / User-Supplied Core DLL**: This repository contains **zero proprietary AMD binaries, weights, models, or pre-transpiled DXIL blobs**. All shader artifacts (`island_shaders_4k.h`, `rdna3_opt_shaders.h`, `rdna2_shaders.bin`, etc.) are generated **locally on your machine** by `scripts/build.ps1` using your own official AMD FSR 4.0.2 `amd_fidelityfx_framegeneration_dx12.dll`. No prebuilt DLL containing derived shaders is distributed in Releases.
 
 ---
 
@@ -101,8 +104,8 @@ The build outputs:
 │   ├── mfg_swapchain.h       # 2x/3x/4x burst engine, 5/5 pacer hook, Anti-Lag 2 0x0C tagger
 │   ├── mfg_overlay.h         # DX12 CS 6.6 overlay renderer & hotkey controller
 │   ├── exports.def           # Official FFX API exports
-│   └── version.rc            # Resource metadata & RDNA 2 compressed shader pack mount
-├── tools/                    # Clean-room shader transpilers, HLSL generators & packers
+│   └── version.rc            # Resource metadata & local build-time RDNA 2 shader pack mount (not committed)
+├── tools/                    # Source shader transpilers, HLSL generators & packers
 ├── tests/                    # Lightweight 720p DX12 SwapChain 2x/3x/4x verification harness
 ├── third_party/ffx_sdk/      # Official MIT-licensed AMD FidelityFX SDK API headers
 ├── config/                   # Documented sample rdna3_mlfg.ini

@@ -1,11 +1,11 @@
 <#
 .SYNOPSIS
-    Reproducible clean-room build script for RDNA 3 / RDNA 2 FSR 4.0.2 MLFG + Multi-Frame Generation (2x/3x/4x).
+    Reproducible local build script for RDNA 3 / RDNA 2 FSR 4.0.2 MLFG + Multi-Frame Generation (2x/3x/4x).
 
 .DESCRIPTION
     Builds all shader transpilation/generation tools from source, extracts and transpiles the required
-    shaders from the user's own official AMD FSR 4.0.2 DLL (zero proprietary binaries stored in Git),
-    compiles the copyright-clean thin wrapper DLL (amd_fidelityfx_framegeneration_dx12.dll), and
+    shaders locally from the user's own official AMD FSR 4.0.2 DLL (zero proprietary binaries stored in Git),
+    compiles the local thin wrapper DLL (amd_fidelityfx_framegeneration_dx12.dll), and
     optionally builds & runs the lightweight 720p DX12 SwapChain verification suite.
 
 .PARAMETER OrigDll

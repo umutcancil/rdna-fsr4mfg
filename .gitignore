@@ -1,6 +1,7 @@
-# Build outputs & generated shader artifacts (reproducibly built via scripts/build.ps1)
+# Build outputs & generated shader artifacts (built locally via scripts/build.ps1)
 build/
 dist/
+*_orig.dll
 *.o
 *.res
 *.exe
@@ -10,6 +11,7 @@ dist/
 *.exp
 *.dxbc
 *.dxil
+*.cso
 *.ll
 *.hlsl
 *.bin

@@ -5,7 +5,7 @@
 #include <string>
 #include <vector>
 
-// Clean-room DX12 compute overlay shader generator (Home menu & compact badge)
+// DX12 compute overlay shader generator (Home menu & compact badge)
 
 struct GlyphArt {
     char ch;

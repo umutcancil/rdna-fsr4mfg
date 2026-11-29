@@ -2,12 +2,12 @@
 
 Thank you for your interest in contributing to **rdna3-rdna2-fsr4mfg**!
 
-## Clean-Room & Copyright Policy (Strict)
+## Binary & Copyright Policy (Strict)
 
-To keep this project legally safe and open-source:
+To keep this project legally safe and source-only:
 - **Never commit proprietary binaries** (such as AMD's `amd_fidelityfx_framegeneration_dx12.dll` or any extracted model weights).
-- **Never commit derived DXIL shader blobs** (`island_shaders_4k.h`, `rdna2_shaders.bin`, `.dxbc`, `.dxil`, `.ll`). All shader artifacts must be generated reproducibly from source via `scripts/build.ps1`.
-- Only submit clean-room C++, HLSL, PowerShell, documentation, and MIT/permissively-licensed code.
+- **Never commit derived DXIL shader blobs or prebuilt DLLs** (`island_shaders_4k.h`, `rdna2_shaders.bin`, `.dxbc`, `.dxil`, `.cso`, `.ll`, `.dll`). All shader artifacts must be generated locally on the user's machine via `scripts/build.ps1`.
+- Only submit original C++, HLSL, PowerShell, documentation, and MIT/permissively-licensed code.
 
 ## Development Workflow
 
