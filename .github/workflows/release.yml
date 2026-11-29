@@ -1,0 +1,117 @@
+name: Build & Publish Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Locate MinGW-w64 (g++ / windres) & download Microsoft DXC
+        shell: pwsh
+        run: |
+          $mingwCandidates = @(
+            "C:\mingw64\bin",
+            "C:\msys64\mingw64\bin",
+            "C:\ProgramData\mingw64\mingw64\bin",
+            "C:\Strawberry\c\bin"
+          )
+          $mingwBin = ""
+          foreach ($dir in $mingwCandidates) {
+            if ((Test-Path "$dir\g++.exe") -and (Test-Path "$dir\windres.exe")) {
+              $mingwBin = $dir
+              break
+            }
+          }
+          if (!$mingwBin) {
+            $g = Get-Command g++.exe -ErrorAction SilentlyContinue
+            if ($g) { $mingwBin = Split-Path $g.Source -Parent }
+          }
+          if (!$mingwBin) { throw "MinGW-w64 g++/windres not found on runner." }
+          Write-Host "Using MinGW-w64: $mingwBin"
+          "MINGW_BIN=$mingwBin" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+          $dxcDir = "$env:RUNNER_TEMP\dxc"
+          $dxcZip = "$env:RUNNER_TEMP\dxc.zip"
+          Invoke-WebRequest -Uri "https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.8.2502/dxc_2025_02_20.zip" -OutFile $dxcZip -UseBasicParsing
+          Expand-Archive -Path $dxcZip -DestinationPath $dxcDir -Force
+          $dxcExe = "$dxcDir\bin\x64\dxc.exe"
+          if (!(Test-Path $dxcExe)) { throw "dxc.exe not found in downloaded archive." }
+          Write-Host "Using DXC: $dxcExe"
+          "DXC_PATH=$dxcExe" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Build zero-derived-shader wrapper DLL & local setup tools
+        shell: pwsh
+        run: |
+          .\scripts\build.ps1 -DxcPath "$env:DXC_PATH" -MingwBin "$env:MINGW_BIN"
+
+      - name: Package release archive & SHA-256 checksums
+        shell: pwsh
+        run: |
+          $tag = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { "dev-build" }
+          "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+          $stage = "dist\release_pkg"
+          if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
+          New-Item -ItemType Directory -Path "$stage\tools_bin" -Force | Out-Null
+
+          Copy-Item "dist\amd_fidelityfx_framegeneration_dx12.dll","dist\rdna3_mlfg.ini","dist\setup_shaders.bat","dist\setup_shaders.ps1","README.md","docs\INSTALL_TR.md","LICENSE" "$stage\" -Force
+          Copy-Item "dist\tools_bin\*.exe" "$stage\tools_bin\" -Force
+
+          $zipName = "rdna3-rdna2-fsr4mfg-$tag-release.zip"
+          $zipPath = "dist\$zipName"
+          Compress-Archive -Path "$stage\*" -DestinationPath $zipPath -CompressionLevel Optimal
+
+          $zipHash = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLower()
+          $dllHash = (Get-FileHash "dist\amd_fidelityfx_framegeneration_dx12.dll" -Algorithm SHA256).Hash.ToLower()
+          Set-Content "dist\SHA256SUMS.txt" "$zipHash  $zipName`r`n$dllHash  amd_fidelityfx_framegeneration_dx12.dll"
+
+          $notes = @"
+          # $tag — RDNA 3 / RDNA 2 FSR 4.0.2 MLFG + Multi-Frame Generation (``2× / 3× / 4×``)
+
+          > [!CAUTION]
+          > **Single-Player Only — Anti-Cheat Warning**: Do NOT use this project in online or multiplayer games protected by Anti-Cheat (EAC, BattlEye, Ricochet, Vanguard, VAC, etc.).
+
+          > [!IMPORTANT]
+          > **Zero Proprietary Binaries / Zero Derived Shaders**: Built directly from source on GitHub Actions with **zero AMD dependencies**. Neither the prebuilt ``amd_fidelityfx_framegeneration_dx12.dll`` nor ``tools_bin\`` contains any AMD binaries, weights, or derived DXIL shaders. Local shader packs (``rdna3_island.bin`` / ``rdna2_shaders.bin``) are generated locally on your PC via ``setup_shaders.bat`` from your own official AMD FSR 4.0.2 (``4.0.2.4555``) DLL.
+
+          ## Highlights
+          - **Zero-Derived-Shader Thin DLL**: Loads local ``rdna3_island.bin`` / ``rdna2_shaders.bin`` from the game directory or ``%LOCALAPPDATA%\RDNA3-MLFG\``.
+          - **Safe Passthrough & Strict Version Check**: Automatically passes through safely on non-4.0.2 DLLs (e.g., FSR 3.1.x / 4.0.1) without crashing; ``setup_shaders.bat`` verifies ``4.0.2.*`` before transpiling.
+          - **``.dll.old`` Support + 1-Click Setup**: Rename your official AMD FSR 4.0.2 DLL to ``amd_fidelityfx_framegeneration_dx12.dll.old``, extract the ZIP, and double-click ``setup_shaders.bat`` once (no ``g++`` required).
+          - **Full ``2× / 3× / 4×`` MFG + Anti-Lag 2 Interop**: Parametric ``pass190(t)``, 5/5 SwapChain pacer hook, Auto-VRR cap, ``Home`` DX12 compute overlay, and ``INTERPOLATED (0x0C)`` tagging for ``G1/G2``.
+
+          ## Quick Installation
+          1. In your game's DX12 Frame Generation DLL folder (e.g. ``bin64\``), place your official **AMD FSR 4.0.2 (``4.0.2.4555``)** DLL renamed to ``amd_fidelityfx_framegeneration_dx12.dll.old``.
+          2. Extract ``$zipName`` into the same folder.
+          3. Double-click **``setup_shaders.bat``** once (~15 seconds).
+          4. Launch the game, enable FSR Frame Generation, and press **``Home``** for ``2× / 3× / 4×``.
+
+          ## Checksums (SHA-256)
+          ``````text
+          $zipHash  $zipName
+          $dllHash  amd_fidelityfx_framegeneration_dx12.dll
+          ``````
+          "@
+          Set-Content "dist\RELEASE_NOTES.md" $notes
+          "ZIP_PATH=$zipPath" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Publish GitHub Release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Continue"
+          gh release delete "$env:RELEASE_TAG" --yes 2>$null
+          $ErrorActionPreference = "Stop"
+          gh release create "$env:RELEASE_TAG" "$env:ZIP_PATH" "dist\SHA256SUMS.txt" --title "$env:RELEASE_TAG — RDNA 3/2 FSR 4.0.2 MLFG + Multi-Frame Generation (2x/3x/4x)" --notes-file "dist\RELEASE_NOTES.md" --latest
