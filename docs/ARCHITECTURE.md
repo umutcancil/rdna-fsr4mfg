@@ -1,17 +1,28 @@
 # Technical Architecture
 
-This document explains the core engineering mechanisms behind **RDNA MLFG + Multi-Frame Generation**.
+This document explains the core engineering mechanisms behind **RDNA MLFG + Multi-Frame Generation** across **RDNA 4**, **RDNA 3 / 3.5**, and **RDNA 2**.
 
 ---
 
-## 1. Enabling FSR 4.0.2 MLFG on RDNA 3 (HW FP16 WMMA)
+## 0. RDNA 4 Native FP8 Path (Zero Emulation, MFG-Only)
 
-AMD FSR 4.0.2 MLFG targets RDNA 4's native FP8 Wave Matrix Multiply-Accumulate (WMMA) hardware and uses a 31-pass FP8 neural island (`mlfi_4k_pass156` through `mlfi_4k_pass186`). RDNA 3 (RX 7000) supports hardware `16×16×16` **FP16** WMMA (`v_wmma_f32_16x16x16_f16`), not native FP8 WMMA.
+AMD RDNA 4 (`RX 9060 / 9070 / 9070 XT`) natively supports `16×16×16` OCP FP8 E4M3FN Wave Matrix Multiply-Accumulate (WMMA) instructions.
+- On `ffxCreateContext`, `detectGpuPath(dev)` queries `IAmdExtD3DDevice8::GetWaveMatrixProperties` for AMD's exact official FSR 4.0.2 FP8 gate (`M=16, N=16, K=16, A=11 (FP8 E4M3FN), B=11, C=1 (FP32), D=1 (FP32), sat=0`), with a DXGI PCI Device ID fallback (`0x7550..0x759F`).
+- When **`GpuPath::RDNA4_NATIVE`** is detected:
+  - **Zero Emulation & Zero Shader Packs**: Skips `rdna3_island.bin` / `rdna2_shaders.bin` loading, skips `ScratchBuffer` / `InitializerBuffer` expansion, skips FP8→FP16 weight conversion and `CopyBufferRegion` hooking, and runs **100% unmodified native AMD FP8 shaders** (`replacedPSOs = 0`), including native `>4K` (`mlfi_8k`)!
+  - **Intrinsics Preservation**: Explicitly invokes `IAmdExtD3DShaderIntrinsics::Enable()` so AMD's native FP8 WMMA PSOs compile identically to stock FSR 4.0.2.
+  - **MFG-Only Hook**: Hooks only `ID3D12Device::CreateComputePipelineState` (`vt[11]`) to clone `mlfi_4k_pass190` into the 4 parametric `t ∈ {0.25, 0.333, 0.667, 0.75}` blend PSOs (which read only the native 5-channel FP16 blend mask inside the first `6.2 MB` of `ScratchBuffer`), enabling full `DFG / 2× / 3× / 4×`, uniform `1/N` pacing, Anti-Lag 2 interop, and the `[Home]` overlay on RDNA 4 with zero MLFG overhead.
+
+---
+
+## 1. Enabling FSR 4.0.2 MLFG on RDNA 3 / 3.5 (HW FP16 WMMA)
+
+AMD FSR 4.0.2 MLFG targets RDNA 4's native FP8 Wave Matrix Multiply-Accumulate (WMMA) hardware and uses a 31-pass FP8 neural island (`mlfi_4k_pass156` through `mlfi_4k_pass186`). RDNA 3 (`RX 7000`, `780M`) and RDNA 3.5 (`880M / 890M / 8060S`) support hardware `16×16×16` **FP16** WMMA (`v_wmma_f32_16x16x16_f16`), not native FP8 WMMA.
 
 ### Runtime Hooks (`src/wrapper.cpp`)
 1. **Hardware & OS Gate Unlock**:
    - Patches the RDNA 4 capability gate (`RVA 0x1060B0`) and the Windows 11-only build check (`RVA 0xF3051`) in-memory after loading the user's official `amd_fidelityfx_framegeneration_dx12_orig.dll`.
-   - Hooks `IAmdExtD3DDevice8` wave-matrix capability queries so the FFX backend proceeds on RDNA 3 and RDNA 2 adapters.
+   - Calls `IAmdExtD3DShaderIntrinsics::Enable()` and detects RDNA 4 vs RDNA 3/3.5 vs RDNA 2 dynamically via `IAmdExtD3DDevice8`.
 2. **Lossless OCP FP8 E4M3FN → IEEE 754 FP16 Shadow Buffers**:
    - Intercepts `ID3D12Device::CreateCommittedResource` to expand:
      - `InitializerBuffer` (`10.65 MB → 11.18 MB`, appending `+512 KB` for FP16 weights).
@@ -19,8 +30,8 @@ AMD FSR 4.0.2 MLFG targets RDNA 4's native FP8 Wave Matrix Multiply-Accumulate (
    - Converts the `262,016 B` FP8 weight tail (`[10,385,664 .. 10,647,680)`) bit-exactly into IEEE 754 FP16 (including subnormal normalization) and uploads it on first dispatch.
 3. **Shader Pipeline (`tools/`)**:
    - `transpile_fp8_island.cpp`: Reconstructs structured control flow from DXIL disassembly and rewrites all 31 FP8 island passes to FP16 WMMA operating on the shadow region.
-   - `gen_rdna3_wmma.cpp`: Replaces 27 hottest convolution, ResBlock, upsample, and 5-channel softmax passes with hand-written zero-`alloca`, multi-wave/split-K RDNA 3 HW-WMMA HLSL kernels.
-   - `gen_rdna3_fasternet.cpp`: Emits hybrid occupancy-tuned fused FasterNet kernels (`mode48=1` 1-way for 48ch, `mode64=4` 2-way for 64ch) eliminating intermediate scratch round-trips.
+   - `gen_rdna3_wmma.cpp`: Replaces **45** hottest convolution, ResBlock, upsample, and 5-channel softmax passes with hand-written zero-`alloca`, multi-wave/split-K RDNA 3 HW-WMMA HLSL kernels.
+   - `gen_rdna3_fasternet.cpp`: Emits Multi-Wave LDS-pipelined, Zero-Duplicate-Residual fused FasterNet kernels (`13` passes) eliminating intermediate scratch round-trips.
 
 ---
 

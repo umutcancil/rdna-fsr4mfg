@@ -1,6 +1,8 @@
-# Kurulum ve Derleme Rehberi (Türkçe)
+# RDNA 4 / RDNA 3 (3.5) / RDNA 2 FSR 4.0.2 MLFG + MFG — Kurulum ve Derleme Rehberi (Türkçe)
 
-Bu proje **sıfır tescilli binary ve sıfır türetilmiş shader dağıtımı** prensibiyle tasarlanmıştır. Hazır yayınlanan `amd_fidelityfx_framegeneration_dx12.dll` (`~1.5 MB`) içinde **hiçbir AMD DLL'i, model ağırlığı veya türetilmiş shader yoktur**. Gerekli yerel shader paketleri (`rdna3_island.bin` ve `rdna2_shaders.bin`), tek tıkla çalışan `setup_shaders.bat` ile kullanıcının kendi bilgisayarında kendi yasal AMD FSR 4.0.2 DLL'inden üretilir.
+Bu proje **AMD RDNA 4** (`RX 9060 / 9070 / 9070 XT` — %100 doğal FP8 WMMA, sıfır emülasyon, sadece MFG katmanı), **AMD RDNA 3 / 3.5** (`RX 7000`, ROG Ally `780M / 890M / 8060S` — donanımsal FP16 WMMA) ve **AMD RDNA 2** (`RX 6000` — saf SM 6.6 Software-WMMA) kartlarında **FSR 4.0.2 MLFG + Multi-Frame Generation (`DFG / 2× / 3× / 4×`)** çalıştırır.
+
+**Sıfır tescilli binary ve sıfır türetilmiş shader dağıtımı** prensibiyle tasarlanmıştır: hazır yayınlanan `amd_fidelityfx_framegeneration_dx12.dll` (`~1.5 MB`) içinde **hiçbir AMD DLL'i, model ağırlığı veya türetilmiş shader yoktur**. RDNA 4'te hiçbir yerel shader paketine bile gerek yoktur; RDNA 3/3.5 ve RDNA 2 için gereken yerel shader paketleri (`rdna3_island.bin` ve `rdna2_shaders.bin`) tek tıkla çalışan `setup_shaders.bat` ile kullanıcının kendi bilgisayarında kendi yasal AMD FSR 4.0.2 DLL'inden üretilir.
 
 > [!CAUTION]
 > **Sadece Tek Oyunculu (Single-Player) Oyunlar İçindir — Anti-Cheat Uyarısı**: Bu proje DLL değişimi, DirectX 12 PSO/SwapChain hook'ları ve çalışma zamanı bellek yaması (runtime patch) kullanır. **EAC, BattlEye, Ricochet, Vanguard, VAC gibi Anti-Cheat koruyuculu çevrimiçi / çok oyunculu oyunlarda kesinlikle kullanmayın!** Hesabınız yasaklanabilir (ban).
@@ -9,14 +11,16 @@ Bu proje **sıfır tescilli binary ve sıfır türetilmiş shader dağıtımı**
 
 ## 1. Oyuncular İçin Hızlı Kurulum (Derleyici / `g++` Gerekmez!)
 
-1. **`rdna3-rdna2-fsr4mfg-v1.4.4-release.zip`** dosyasını bilgisayarınızda bir klasöre çıkarın (ör. `C:\RDNA3-MLFG\`).
-2. **İlk seferde sadece 1 kez — `setup_shaders.bat` dosyasını çalıştırın:**
-   - Sisteminizdeki veya elinizdeki resmi AMD FSR **4.0.2** `amd_fidelityfx_framegeneration_dx12.dll` dosyasını otomatik bulur (veya yolunu sorar).
-   - Microsoft'un açık kaynak `dxc.exe` aracını bulup (yoksa otomatik indirip) ~15 saniyede `rdna3_island.bin` + `rdna2_shaders.bin` shader paketlerini üretir.
-   - Hem shader paketlerini hem de resmi FSR 4.0.2 çekirdeğini (`fsr402_core.dll`) `%LOCALAPPDATA%\RDNA3-MLFG\` önbelleğine kopyalar — bu sayede bu adımı bilgisayarınızda **yalnızca 1 kez** yapmanız tüm oyunlar için yeterlidir!
+1. **`rdna-fsr4-mfg-v1.4.8-release.zip`** dosyasını bilgisayarınızda bir klasöre çıkarın (ör. `C:\RDNA-MLFG\`).
+2. **GPU Neslinize Göre Otomatik Kurulum:**
+   - **RDNA 4 (`RX 9060 / 9070 / 9070 XT`) Kullanıcıları:** **`setup_shaders.bat` çalıştırmanıza GEREK YOKTUR!** Kartınız donanımsal FP8 WMMA'yı doğal desteklediği için hiçbir FP8→FP16 emülasyonu veya yerel `.bin` shader paketi kullanılmaz; doğrudan 3. adıma geçip oyun klasörünü `install_game.bat` üzerine bırakabilirsiniz. (Sadece oyun eski FSR `3.1.x / 4.0.1` ile geliyorsa tek seferlik resmi FSR 4.0.2 DLL yolu sorulur.)
+   - **RDNA 3 / 3.5 (`RX 7000`, ROG Ally `780M / 890M / 8060S`) ve RDNA 2 (`RX 6000`) Kullanıcıları — İlk seferde sadece 1 kez `setup_shaders.bat` çalıştırın:**
+     - Sisteminizdeki veya elinizdeki resmi AMD FSR **4.0.2** `amd_fidelityfx_framegeneration_dx12.dll` dosyasını otomatik bulur (veya yolunu sorar).
+     - Microsoft'un açık kaynak `dxc.exe` aracını bulup (yoksa otomatik indirip) ~15 saniyede `rdna3_island.bin` + `rdna2_shaders.bin` shader paketlerini üretir.
+     - Hem shader paketlerini hem de resmi FSR 4.0.2 çekirdeğini (`fsr402_core.dll`) `%LOCALAPPDATA%\RDNA3-MLFG\` önbelleğine kopyalar — bu sayede bu adımı bilgisayarınızda **yalnızca 1 kez** yapmanız tüm oyunlar için yeterlidir!
 3. **Herhangi bir oyuna tek tıkla kurulum — `install_game.bat`:**
    - Oyun klasörünü doğrudan **`install_game.bat`** üzerine sürükleyip bırakın (veya çift tıklayıp oyun klasörünü seçin).
-   - Kurucu oyun klasöründe (3 alt klasör derinliğine kadar) aşağıdaki tüm yapıları otomatik algılar, orijinal DLL'i `.dll.old` olarak yedekler ve doğru isimle proxy DLL'imizi kurar:
+   - Kurucu GPU neslinizi ve oyun klasöründeki (3 alt klasör derinliğine kadar) aşağıdaki tüm yapıları otomatik algılar, orijinal DLL'i `.dll.old` olarak yedekler ve doğru isimle proxy DLL'imizi kurar:
      - **Modüler FSR FG (`amd_fidelityfx_framegeneration_dx12.dll`)** — Sürümü `4.0.2`, `4.0.1` veya `3.1.x` olsa bile otomatik olarak önbellekteki FSR `4.0.2` MLFG'ye yükseltir.
      - **Tek DLL'li (Monolithic) FSR (`amd_fidelityfx_dx12.dll`)** — Upscaler isteklerini oyunun orijinal `amd_fidelityfx_dx12.dll.old` dosyasına yönlendirirken Frame Generation + SwapChain isteklerini FSR `4.0.2` MLFG + MFG motorumuza geçirir.
      - **FFX Loader (`amd_fidelityfx_loader_dx12.dll`)** — Yanına doğru FG proxy DLL'ini kurar.
@@ -36,7 +40,7 @@ Bu proje **sıfır tescilli binary ve sıfır türetilmiş shader dağıtımı**
 | **`Home`** | Dynamic MFG menüsünü aç / kapat (`DFG / 2X / 3X / 4X`, VRR Cap & DFG Target) |
 | **`↑` / `↓`** | Menü satırı seç (`MODE` / `VRR CAP` / `DFG TARGET`) |
 | **`←` / `→`** | Mod değiştir (`DFG / 2X / 3X / 4X`) veya manuel Hz / hedef FPS ayarla (`Shift` ile hızlı/ince adım) |
-| **`Space` / `Enter`** | **`[X] AUTO`** / **`[ ] MANUEL`** tikini aç/kapat (VRR Hz veya DFG Hedef FPS) |
+| **`Space` / `Enter`** | **`VRR CAP`** 3 durum arasında geçir (**`AUTO → OFF (UNCAPPED MAX) → MANUEL`**) veya **`DFG TARGET`** için `AUTO ↔ MANUEL` değiştir |
 | **`0–9` / `Backspace`** | Manuel monitör Hz (`30–500`) veya manuel DFG hedef FPS (`40–500`) değerini doğrudan yaz |
 | **`F12` / `F9` / `F10` / `F11`** | Doğrudan **`DFG`** / **`2×`** / **`3×`** / **`4×`** seçimi (`rdna3_mlfg.ini`'ye otomatik kaydedilir) |
 | **`F8`** | Küçük durum rozetini aç / kapat |

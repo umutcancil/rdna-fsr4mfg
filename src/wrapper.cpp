@@ -537,7 +537,7 @@ static void ensureLoaded() {
 
         char exePath[MAX_PATH] = {};
         GetModuleFileNameA(nullptr, exePath, MAX_PATH);
-        const char* kBanner = "v1.4.7-RDNA-MLFG-MFG-Universal";
+        const char* kBanner = "v1.4.8-RDNA-MLFG-MFG-Universal";
         logMsg("[RDNA3-MLFG] %s Initializing (mode=%s self=%s pid=%lu exe=%s dir=%s scratchTarget=%llu B)\n",
             kBanner, g_monolithicMode ? "MONOLITHIC(amd_fidelityfx_dx12)" : "MODULAR(framegeneration)",
             selfFileName.c_str(), (unsigned long)GetCurrentProcessId(), exePath, dir.c_str(), (unsigned long long)NEW_SCRATCH_SIZE);
@@ -690,7 +690,12 @@ static ID3D12Resource* g_lastScratchRes = nullptr;
 static ID3D12Resource* g_lastInitDefRes = nullptr;
 static ID3D12Resource* g_lastInitUpRes  = nullptr;
 static int g_replacedPsoCount = 0;
-static bool g_useRdna2Swm = false;
+enum class GpuPath : int {
+    RDNA2_SWM    = 0, // Pure SM 6.6 Software-WMMA (RDNA 2 RX 6000 / generic SM 6.6)
+    RDNA3_FP16   = 1, // RDNA 3 / 3.5 Hardware FP16 WMMA + FP8->FP16 shadow island (RX 7000, 780M/890M/8060S)
+    RDNA4_NATIVE = 2, // RDNA 4 Native Hardware FP8 WMMA — ZERO emulation, MFG-only (RX 9000)
+};
+static GpuPath g_gpuPath = GpuPath::RDNA3_FP16;
 
 static bool loadExternalShaderPack(
     const char* fileName, uint32_t expectedMagic, const char* label,
@@ -803,6 +808,14 @@ static HRESULT STDMETHODCALLTYPE hook_CreateComputePSO(ID3D12Device* dev, const 
     if (g_inCreateContext && desc && desc->CS.pShaderBytecode) {
         bool is8k = false;
         int pn = findMlfi4kPass(desc->CS.pShaderBytecode, desc->CS.BytecodeLength, &is8k);
+        if (g_gpuPath == GpuPath::RDNA4_NATIVE) {
+            // RDNA 4 Native FP8 path: run 100% unmodified AMD shaders; ONLY clone mlfi_4k_pass190 for 3x/4x/DFG MFG!
+            HRESULT hr = g_origCreateComputePSO(dev, desc, riid, pp);
+            if (SUCCEEDED(hr) && !is8k && pn == 190 && pp && *pp) {
+                mfg::onPass190Created(dev, desc, (ID3D12PipelineState*)(*pp), g_origCreateComputePSO);
+            }
+            return hr;
+        }
         if (is8k) {
             static int s_8kWarn = 0;
             if (s_8kWarn < 3) {
@@ -811,7 +824,7 @@ static HRESULT STDMETHODCALLTYPE hook_CreateComputePSO(ID3D12Device* dev, const 
             }
             return g_origCreateComputePSO(dev, desc, riid, pp);
         }
-        if (g_useRdna2Swm) {
+        if (g_gpuPath == GpuPath::RDNA2_SWM) {
             auto it = g_r2Shaders.find(pn);
             if (it != g_r2Shaders.end()) {
                 D3D12_COMPUTE_PIPELINE_STATE_DESC mod = *desc;
@@ -958,25 +971,31 @@ static void STDMETHODCALLTYPE hook_CopyBufferRegion(
     g_origCopyBufferRegion(cl, dst, dstOff, src, srcOff, numBytes);
 }
 
-static bool isRdna3Or4PciDevice(uint32_t vendorId, uint32_t deviceId) {
+static bool isRdna4PciDevice(uint32_t vendorId, uint32_t deviceId) {
     if (vendorId != 0x1002u) return false;
-    // Navi 31/32/33 (RDNA 3 discrete RX 7000) & Navi 4x (RDNA 4 RX 9000)
+    // Navi 44 / Navi 48 (RDNA 4 RX 9000 series: RX 9060 / 9070 / 9070 XT)
+    return (deviceId >= 0x7550u && deviceId <= 0x759Fu);
+}
+
+static bool isRdna3PciDevice(uint32_t vendorId, uint32_t deviceId) {
+    if (vendorId != 0x1002u) return false;
+    // Navi 31/32/33 (RDNA 3 discrete RX 7000)
     if (deviceId >= 0x7440u && deviceId <= 0x749Fu) return true;
-    if (deviceId >= 0x7550u && deviceId <= 0x759Fu) return true;
     // RDNA 3 / 3.5 APUs (Phoenix, Hawk Point, Strix Point, Strix Halo, Krackan)
     if (deviceId == 0x15BFu || deviceId == 0x15C8u || deviceId == 0x150Eu ||
         deviceId == 0x1586u || deviceId == 0x1681u || deviceId == 0x1114u) return true;
     return false;
 }
 
-static bool detectHardwareWmmaFp16(ID3D12Device* dev) {
+static GpuPath detectGpuPath(ID3D12Device* dev) {
     if (g_cfgForceRdna2) {
         logMsg("[RDNA3-MLFG] ForceRDNA2 enabled -> forcing RDNA 2 Pure-SM6.6 Software-WMMA path (ZERO AmdExt)\n");
-        return false;
+        return GpuPath::RDNA2_SWM;
     }
-    if (!dev) return false;
+    if (!dev) return GpuPath::RDNA2_SWM;
 
     bool probeRan = false;
+    bool hasFp8Wmma = false;
     bool hasFp16Wmma = false;
     HMODULE hAmd = LoadLibraryA("amdxc64.dll");
     if (hAmd) {
@@ -997,9 +1016,15 @@ static bool detectHardwareWmmaFp16(ID3D12Device* dev) {
                     if (SUCCEEDED(hrWM)) {
                         probeRan = true;
                         for (uint64_t i = 0; i < cnt && i < 32; ++i) {
-                            if (props[i].M == 16 && props[i].N == 16 && props[i].K == 16 && props[i].A == 0 && props[i].B == 0) {
+                            // Native RDNA 4 FP8 E4M3FN WMMA (exact official AMD FSR 4.0.2 gate: 16x16x16 A=11 B=11 C=1 D=1 sat=0)
+                            if (props[i].M == 16 && props[i].N == 16 && props[i].K == 16 &&
+                                props[i].A == 11 && props[i].B == 11 && props[i].C == 1 && props[i].D == 1 && props[i].sat == 0) {
+                                hasFp8Wmma = true;
+                            }
+                            // RDNA 3 / 3.5 Hardware FP16 WMMA (16x16x16 A=0 B=0)
+                            if (props[i].M == 16 && props[i].N == 16 && props[i].K == 16 &&
+                                props[i].A == 0 && props[i].B == 0) {
                                 hasFp16Wmma = true;
-                                break;
                             }
                         }
                     }
@@ -1014,7 +1039,12 @@ static bool detectHardwareWmmaFp16(ID3D12Device* dev) {
         }
     }
 
-    if (!probeRan) {
+    GpuPath path = GpuPath::RDNA2_SWM;
+    if (probeRan) {
+        if (hasFp8Wmma)       path = GpuPath::RDNA4_NATIVE;
+        else if (hasFp16Wmma) path = GpuPath::RDNA3_FP16;
+        else                  path = GpuPath::RDNA2_SWM;
+    } else {
         // Fallback for wrapped ID3D12Device* (e.g. AGS/OptiScaler/Overlay): query DXGI adapter LUID
         LUID luid = dev->GetAdapterLuid();
         IDXGIFactory4* dxgiFac = nullptr;
@@ -1023,9 +1053,13 @@ static bool detectHardwareWmmaFp16(ID3D12Device* dev) {
             if (SUCCEEDED(dxgiFac->EnumAdapterByLuid(luid, __uuidof(IDXGIAdapter1), (void**)&adp)) && adp) {
                 DXGI_ADAPTER_DESC1 ad{};
                 if (SUCCEEDED(adp->GetDesc1(&ad))) {
-                    hasFp16Wmma = isRdna3Or4PciDevice(ad.VendorId, ad.DeviceId);
+                    if (isRdna4PciDevice(ad.VendorId, ad.DeviceId))      path = GpuPath::RDNA4_NATIVE;
+                    else if (isRdna3PciDevice(ad.VendorId, ad.DeviceId)) path = GpuPath::RDNA3_FP16;
+                    else                                                 path = GpuPath::RDNA2_SWM;
                     logMsg("[RDNA3-MLFG] DXGI LUID fallback: Vendor=0x%04X Device=0x%04X -> %s\n",
-                        ad.VendorId, ad.DeviceId, hasFp16Wmma ? "RDNA3/4 HW-WMMA" : "RDNA2/Generic Pure-SM6.6");
+                        ad.VendorId, ad.DeviceId,
+                        path == GpuPath::RDNA4_NATIVE ? "RDNA4 NATIVE FP8 (MFG-only)" :
+                        (path == GpuPath::RDNA3_FP16 ? "RDNA3/3.5 HW-WMMA" : "RDNA2/Generic Pure-SM6.6"));
                 }
                 adp->Release();
             }
@@ -1033,8 +1067,14 @@ static bool detectHardwareWmmaFp16(ID3D12Device* dev) {
         }
     }
 
-    logMsg("[RDNA3-MLFG] Hardware FP16 WMMA probe: %s\n", hasFp16Wmma ? "SUPPORTED (RDNA 3 HW-WMMA path)" : "NOT SUPPORTED (RDNA 2 Pure-SM6.6 Software-WMMA path)");
-    return hasFp16Wmma;
+    if (path == GpuPath::RDNA4_NATIVE) {
+        logMsg("[RDNA3-MLFG] Hardware FP8 WMMA probe: SUPPORTED (RDNA 4 NATIVE FP8 path — ZERO emulation, MFG-only!)\n");
+    } else if (path == GpuPath::RDNA3_FP16) {
+        logMsg("[RDNA3-MLFG] Hardware FP16 WMMA probe: SUPPORTED (RDNA 3 / 3.5 HW-WMMA FP16 island path)\n");
+    } else {
+        logMsg("[RDNA3-MLFG] Hardware WMMA probe: NOT SUPPORTED (RDNA 2 Pure-SM6.6 Software-WMMA path)\n");
+    }
+    return path;
 }
 
 static ID3D12Device* g_lastAmdExtEnabledDev = nullptr;
@@ -1197,38 +1237,12 @@ ffxReturnCode_t ffxCreateContext(ffxContext* context, ffxApiHeader* desc, const 
         return rc;
     }
 
-    // 4K+ (>3840x2160) Safe Fallback Guard: mlfi_8k FP8 shaders are not transpiled for RDNA 3.
     // ffxCreateContextDescFrameGeneration layout: header(16) + flags(4) + displaySize{w(4),h(4)} + maxRenderSize{w(4),h(4)}
     const uint32_t dispW = *(const uint32_t*)((const uint8_t*)fgDesc + 20);
     const uint32_t dispH = *(const uint32_t*)((const uint8_t*)fgDesc + 24);
     const FfxOverrideVersionDesc* ovDesc = findOverrideVersion(desc);
     const uint64_t reqVer = ovDesc ? ovDesc->versionId : 0ULL;
     const bool isExplicit316 = (reqVer == 0xF600000000C01006ULL);
-
-    if ((dispW > 3840u || dispH > 2160u) && !g_cfgAllowAbove4K) {
-        if (isExplicit316) {
-            logMsg("[RDNA3-MLFG] Resolution %ux%u (>4K) with explicit FSR 3.1.6 -> passthrough OK\n", dispW, dispH);
-            ffxReturnCode_t rc = g_origCreateContext(context, desc, memCb);
-            if (rc == 0 && g_monolithicMode && context && *context) registerFgContext(*context);
-            return rc;
-        }
-        if (reqVer == 0ULL) {
-            // Game did not pin a version: seamlessly fall back to built-in FSR 3.1.6 instead of crashing on mlfi_8k!
-            logMsg("[RDNA3-MLFG] Resolution %ux%u exceeds 4K (3840x2160); auto-falling back to FSR 3.1.6 for stability\n", dispW, dispH);
-            ffxApiHeader* tail = desc;
-            while (tail->pNext) tail = tail->pNext;
-            FfxOverrideVersionDesc fbOv = { { 5ULL, nullptr }, 0xF600000000C01006ULL };
-            tail->pNext = &fbOv.header;
-            ffxReturnCode_t rc = g_origCreateContext(context, desc, memCb);
-            tail->pNext = nullptr;
-            if (rc == 0 && g_monolithicMode && context && *context) registerFgContext(*context);
-            logMsg("[RDNA3-MLFG] >4K FSR 3.1.6 auto-fallback rc=%u ctx=%p\n", rc, context ? *context : nullptr);
-            return rc;
-        }
-        // Game explicitly requested FSR 4.0.2 at >4K: decline cleanly so host selects FSR 3.1.6
-        logMsg("[RDNA3-MLFG] Resolution %ux%u exceeds 4K (3840x2160); declining explicit MLFG 4.0.2 (rc=4 NO_PROVIDER -> fallback to FSR 3.1.6)\n", dispW, dispH);
-        return 4; // FFX_API_RETURN_NO_PROVIDER
-    }
 
     if (isExplicit316) {
         // Explicit FSR 3.1.6 request needs zero MLFG shader hooks
@@ -1252,19 +1266,40 @@ ffxReturnCode_t ffxCreateContext(ffxContext* context, ffxApiHeader* desc, const 
         logMsg("[RDNA3-MLFG] Device ShaderModel probe: hr=0x%08lX HighestSM=0x%X display=%ux%u\n",
             hrSm, (unsigned)smData.HighestShaderModel, dispW, dispH);
     }
-    bool hasHwWmma = detectHardwareWmmaFp16(dev);
-    g_useRdna2Swm = !hasHwWmma;
-    if (g_useRdna2Swm) {
+    g_gpuPath = detectGpuPath(dev);
+
+    // 4K+ (>3840x2160) Safe Fallback Guard: only needed on RDNA 3/2 (mlfi_8k FP8 runs natively on RDNA 4!).
+    if (g_gpuPath != GpuPath::RDNA4_NATIVE && (dispW > 3840u || dispH > 2160u) && !g_cfgAllowAbove4K) {
+        if (reqVer == 0ULL) {
+            logMsg("[RDNA3-MLFG] Resolution %ux%u exceeds 4K (3840x2160); auto-falling back to FSR 3.1.6 for stability\n", dispW, dispH);
+            ffxApiHeader* tail = desc;
+            while (tail->pNext) tail = tail->pNext;
+            FfxOverrideVersionDesc fbOv = { { 5ULL, nullptr }, 0xF600000000C01006ULL };
+            tail->pNext = &fbOv.header;
+            ffxReturnCode_t rc = g_origCreateContext(context, desc, memCb);
+            tail->pNext = nullptr;
+            if (rc == 0 && g_monolithicMode && context && *context) registerFgContext(*context);
+            logMsg("[RDNA3-MLFG] >4K FSR 3.1.6 auto-fallback rc=%u ctx=%p\n", rc, context ? *context : nullptr);
+            return rc;
+        }
+        logMsg("[RDNA3-MLFG] Resolution %ux%u exceeds 4K (3840x2160); declining explicit MLFG 4.0.2 (rc=4 NO_PROVIDER -> fallback to FSR 3.1.6)\n", dispW, dispH);
+        return 4; // FFX_API_RETURN_NO_PROVIDER
+    }
+
+    if (g_gpuPath == GpuPath::RDNA2_SWM) {
         if (!loadR2ShaderPack()) {
             logMsg("[RDNA3-MLFG] ERROR: RDNA 2 GPU detected but local 'rdna2_shaders.bin' not found; declining MLFG 4.0.2 (fallback to FSR 3.1.6)\n");
             return 4; // FFX_API_RETURN_NO_PROVIDER -> graceful fallback to FSR 3.1.6!
         }
-    } else {
+    } else if (g_gpuPath == GpuPath::RDNA3_FP16) {
         if (!loadR3IslandPack()) {
             logMsg("[RDNA3-MLFG] ERROR: RDNA 3 GPU detected but local 'rdna3_island.bin' not found; declining MLFG 4.0.2 (fallback to FSR 3.1.6)\n");
             return 4; // FFX_API_RETURN_NO_PROVIDER -> graceful fallback to FSR 3.1.6!
         }
         enableAmdExtIntrinsics(dev);
+    } else {
+        enableAmdExtIntrinsics(dev);
+        logMsg("[RDNA3-MLFG] RDNA 4 NATIVE mode: zero shader emulation, zero buffer expansion -> pure MFG (DFG/2x/3x/4x) layer active!\n");
     }
 
     g_lastScratchRes = nullptr;
@@ -1272,8 +1307,10 @@ ffxReturnCode_t ffxCreateContext(ffxContext* context, ffxApiHeader* desc, const 
     g_lastInitUpRes  = nullptr;
     g_replacedPsoCount = 0;
 
-    // Temporarily hook ID3D12Device vtable slots 11 (PSO), 18 (SRV), 19 (UAV), 27 (CommittedResource)
-    // Always capture fresh originals from THIS device's vtable (never reuse stale vtable pointers!)
+    const bool needEmulationHooks = (g_gpuPath != GpuPath::RDNA4_NATIVE);
+
+    // Temporarily hook ID3D12Device vtable slot 11 (PSO) always (for pass190 cloning on RDNA4 & replacements on RDNA3/2),
+    // and slots 18 (SRV), 19 (UAV), 27 (CommittedResource) ONLY when FP8->FP16 buffer expansion is needed (RDNA3/2)!
     void** vt = *(void***)dev;
     DWORD oldP = 0;
     VirtualProtect(vt, 32 * sizeof(void*), PAGE_READWRITE, &oldP);
@@ -1286,9 +1323,11 @@ ffxReturnCode_t ffxCreateContext(ffxContext* context, ffxApiHeader* desc, const 
     g_origCreateUAV               = savedUAV;
     g_origCreateCommittedResource = savedRes;
     InterlockedExchangePointer(&vt[11], (void*)hook_CreateComputePSO);
-    InterlockedExchangePointer(&vt[18], (void*)hook_CreateSRV);
-    InterlockedExchangePointer(&vt[19], (void*)hook_CreateUAV);
-    InterlockedExchangePointer(&vt[27], (void*)hook_CreateCommittedResource);
+    if (needEmulationHooks) {
+        InterlockedExchangePointer(&vt[18], (void*)hook_CreateSRV);
+        InterlockedExchangePointer(&vt[19], (void*)hook_CreateUAV);
+        InterlockedExchangePointer(&vt[27], (void*)hook_CreateCommittedResource);
+    }
 
     mfg::beginCreateContextPsos();
     g_inCreateContext = true;
@@ -1299,13 +1338,17 @@ ffxReturnCode_t ffxCreateContext(ffxContext* context, ffxApiHeader* desc, const 
 
     // Restore THIS device's exact original vtable entries immediately!
     InterlockedExchangePointer(&vt[11], (void*)savedPSO);
-    InterlockedExchangePointer(&vt[18], (void*)savedSRV);
-    InterlockedExchangePointer(&vt[19], (void*)savedUAV);
-    InterlockedExchangePointer(&vt[27], (void*)savedRes);
+    if (needEmulationHooks) {
+        InterlockedExchangePointer(&vt[18], (void*)savedSRV);
+        InterlockedExchangePointer(&vt[19], (void*)savedUAV);
+        InterlockedExchangePointer(&vt[27], (void*)savedRes);
+    }
     VirtualProtect(vt, 32 * sizeof(void*), oldP, &oldP);
 
-    logMsg("[RDNA3-MLFG] ffxCreateContext rc=%u ctx=%p replacedPSOs=%d initDef=%p initUp=%p\n",
-        rc, context ? *context : nullptr, g_replacedPsoCount, g_lastInitDefRes, g_lastInitUpRes);
+    logMsg("[RDNA3-MLFG] ffxCreateContext rc=%u ctx=%p path=%s replacedPSOs=%d initDef=%p initUp=%p\n",
+        rc, context ? *context : nullptr,
+        g_gpuPath == GpuPath::RDNA4_NATIVE ? "RDNA4_NATIVE" : (g_gpuPath == GpuPath::RDNA3_FP16 ? "RDNA3_FP16" : "RDNA2_SWM"),
+        g_replacedPsoCount, g_lastInitDefRes, g_lastInitUpRes);
 
     // Pre-unpack 262,016 B of FP8 E4M3FN weights -> 524,032 B of IEEE FP16 at offset 10,657,152 in upload buffer!
     if (rc == 0 && context && *context && g_lastInitUpRes && g_lastInitDefRes) {

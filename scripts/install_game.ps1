@@ -1,14 +1,14 @@
 ﻿<#
 .SYNOPSIS
-    Universal 1-Click Game Installer for RDNA 3/2 FSR 4.0.2 MLFG + 2x/3x/4x/DFG MFG.
+    Universal 1-Click Game Installer for RDNA 4 / 3 (3.5) / 2 FSR 4.0.2 MLFG + 2x/3x/4x/DFG MFG.
 
 .DESCRIPTION
-    Automatically detects the game's FSR DLL layout and installs the universal proxy cleanly:
+    Automatically detects your GPU architecture (RDNA 4 Native FP8 vs RDNA 3/3.5/2) and the game's FSR DLL layout:
+      - On RDNA 4 (RX 9000): skips local shader transpilation completely — runs 100% Native AMD FP8 MLFG + our MFG layer!
+      - On RDNA 3/3.5 & RDNA 2: uses the globally cached %LOCALAPPDATA%\RDNA3-MLFG\fsr402_core.dll + shader packs.
       1) Modular FG DLL (amd_fidelityfx_framegeneration_dx12.dll — any version: 4.0.2, 4.0.1, 3.1.x)
       2) Single Monolithic DLL (amd_fidelityfx_dx12.dll — no separate FG DLL! Routes Upscaler to .dll.old and FG/SwapChain to FSR 4.0.2 MLFG + MFG)
       3) FFX Loader only (amd_fidelityfx_loader_dx12.dll — places modular FG DLL alongside it)
-    Uses the globally cached %LOCALAPPDATA%\RDNA3-MLFG\fsr402_core.dll + shader packs so games with
-    FSR 4.0.1 / 3.1.x or single-DLL setups work immediately without needing FSR 4.0.2 in every game folder!
 #>
 param(
     [string]$GameDir = "",
@@ -20,9 +20,9 @@ $ErrorActionPreference = "Stop"
 $ScriptDir  = $PSScriptRoot
 $LocalCache = Join-Path $env:LOCALAPPDATA "RDNA3-MLFG"
 
-Write-Host "=================================================================" -ForegroundColor Cyan
-Write-Host "  RDNA 3/2 FSR 4.0.2 MLFG + 2x/3x/4x/DFG Universal Game Installer" -ForegroundColor Cyan
-Write-Host "=================================================================" -ForegroundColor Cyan
+Write-Host "=====================================================================" -ForegroundColor Cyan
+Write-Host "  RDNA 4 / 3 / 2 FSR 4.0.2 MLFG + 2x/3x/4x/DFG Universal Installer" -ForegroundColor Cyan
+Write-Host "=====================================================================" -ForegroundColor Cyan
 
 # Locate our built Universal Proxy DLL
 $ProxyDll = ""
@@ -100,7 +100,12 @@ if ($Uninstall) {
     exit 0
 }
 
-# 1. Verify global cache (%LOCALAPPDATA%\RDNA3-MLFG\) has fsr402_core.dll + up-to-date v1.4.6 shader packs
+# 1. Detect RDNA 4 (RX 9000) GPU — RDNA 4 runs native FP8 MLFG (MFG-only, zero shader packs needed!)
+$isRdna4 = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Where-Object {
+    ($_.Name -match "RX 90\d\d") -or ($_.PNPDeviceID -match "VEN_1002&DEV_75[5-9][0-9A-Fa-f]")
+}).Count -gt 0
+
+# Verify global cache (%LOCALAPPDATA%\RDNA3-MLFG\) has fsr402_core.dll + (for RDNA 3/2) up-to-date v1.4.6 shader packs
 $ShaderPackVer = "v1.4.6"
 $coreCache = Join-Path $LocalCache "fsr402_core.dll"
 $r3Cache   = Join-Path $LocalCache "rdna3_island.bin"
@@ -108,8 +113,11 @@ $r2Cache   = Join-Path $LocalCache "rdna2_shaders.bin"
 $verCache  = Join-Path $LocalCache "shader_pack_ver.txt"
 
 $hasCore   = Test-Path $coreCache
-$packFresh = (Test-Path $verCache) -and ((Get-Content $verCache -Raw -ErrorAction SilentlyContinue).Trim() -eq $ShaderPackVer)
-$hasPacks  = (Test-Path $r3Cache) -and (Test-Path $r2Cache) -and $packFresh
+$packFresh = $isRdna4 -or ((Test-Path $verCache) -and ((Get-Content $verCache -Raw -ErrorAction SilentlyContinue).Trim() -eq $ShaderPackVer))
+$hasPacks  = $isRdna4 -or ((Test-Path $r3Cache) -and (Test-Path $r2Cache) -and $packFresh)
+if ($isRdna4) {
+    Write-Host "[ALGILANDI] RDNA 4 (RX 9000) GPU -> Native FP8 MLFG + MFG-Only modu (shader transpilation gerekmiyor!)" -ForegroundColor Green
+}
 
 # Auto-locate official AMD FSR 4.0.2 core DLL (skipping our own small proxy wrapper!)
 if (!$hasCore -or !$hasPacks) {

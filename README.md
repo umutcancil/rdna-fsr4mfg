@@ -1,6 +1,6 @@
-# RDNA MLFG + Multi-Frame Generation (FSR 4.0.2 on RDNA 3 & RDNA 2)
+# RDNA MLFG + Multi-Frame Generation (FSR 4.0.2 on RDNA 4, RDNA 3/3.5 & RDNA 2)
 
-An open-source DirectX 12 runtime wrapper, local shader transpilation pipeline, and **Multi-Frame Generation (`2× / 3× / 4×`)** engine that enables **AMD FidelityFX™ FSR 4.0.2 Machine-Learning Frame Generation (MLFG)** on **AMD RDNA 3** (Hardware FP16 WMMA) and **AMD RDNA 2** (Pure SM 6.6 Software-WMMA) — with an in-game DX12 compute overlay (`Home`), uniform `1/N` frame pacing, and **AMD Anti-Lag 2** compatibility, **without requiring OptiScaler**.
+An open-source DirectX 12 runtime wrapper, local shader transpilation pipeline, and **Multi-Frame Generation (`DFG / 2× / 3× / 4×`)** engine for **AMD FidelityFX™ FSR 4.0.2 Machine-Learning Frame Generation (MLFG)** across **AMD RDNA 4** (100% Native FP8 WMMA — zero emulation, MFG-only!), **AMD RDNA 3 / 3.5** (Hardware FP16 WMMA — RX 7000, ROG Ally 780M, 890M, 8060S), and **AMD RDNA 2** (Pure SM 6.6 Software-WMMA — RX 6000) — with an in-game DX12 compute overlay (`Home`), uniform `1/N` frame pacing, and **AMD Anti-Lag 2** compatibility, **without requiring OptiScaler**.
 
 > [!CAUTION]
 > **Single-Player Only — Anti-Cheat Warning**: This project uses DLL proxying, DirectX 12 PSO/SwapChain hooking, and runtime in-memory patching. **Do NOT use it in online or multiplayer games protected by Anti-Cheat** (Easy Anti-Cheat, BattlEye, Ricochet, Vanguard, VAC, etc.). Doing so may trigger anti-cheat detection and result in a permanent account ban.
@@ -14,7 +14,8 @@ An open-source DirectX 12 runtime wrapper, local shader transpilation pipeline, 
 
 | Capability | Details |
 | :--- | :--- |
-| **RDNA 3 Hardware FP16 WMMA** | Lossless OCP FP8 E4M3FN → IEEE 754 FP16 shadow island (`pass156..186`), **45** hand-optimized zero-`alloca` Multi-Wave/Split-K HW-WMMA kernels, and Multi-Wave LDS Zero-Duplicate-Residual FasterNet (`~1.38–1.40 ms` @ 1440p on RX 7800 XT, `100% bit-exact`). |
+| **RDNA 4 Native FP8 (MFG-Only)** | Auto-detects hardware `16×16×16 FP8 E4M3FN WMMA` (`RX 9060 / 9070 / 9070 XT`): skips **all** FP8→FP16 emulation, buffer expansion, and local shader packs — runs 100% native AMD FP8 MLFG (including `>4K` `mlfi_8k`) with our **`DFG / 2× / 3× / 4×`** MFG layer! |
+| **RDNA 3 / 3.5 Hardware FP16 WMMA** | Lossless OCP FP8 E4M3FN → IEEE 754 FP16 shadow island (`pass156..186`), **45** hand-optimized zero-`alloca` Multi-Wave/Split-K HW-WMMA kernels, and Multi-Wave LDS Zero-Duplicate-Residual FasterNet (`~1.38–1.40 ms` @ 1440p on RX 7800 XT, `100% bit-exact`; works on RX 7000 & ROG Ally / 780M / 890M / 8060S APUs). |
 | **RDNA 2 Pure SM 6.6 Backend** | Automated DXIL→HLSL Software-WMMA transpiler + 32-wide Scalar-SMEM `dot2add` kernels (`93` compressed shaders via native Windows XPRESS-HUFF, `1.43×` faster in `v1.4.5+`) for RX 6000 GPUs. |
 | **Dynamic MFG (`DFG`) & Fixed `2×/3×/4×`** | Parametric optical-flow `pass190(t)` synthesis (`t = 0.25, 0.33, 0.50, 0.67, 0.75`) with **Dynamic MFG (`DFG`)** that automatically scales `2× ↔ 3× ↔ 4×` to fill your VRR ceiling (or custom target FPS) at `~0.00 ms` jitter. |
 | **Auto / Off / Manual VRR Cap** | Live `[Home]` menu 3-state cycle: **`AUTO`** (syncs to active monitor Hz every second), **`OFF (UNCAPPED MAX)`** (disables VRR limiter for maximum uncapped FPS / benchmarking), and **`MAN <Hz>`** (`30–500 Hz`). |
@@ -32,7 +33,8 @@ An open-source DirectX 12 runtime wrapper, local shader transpilation pipeline, 
 flowchart LR
     Game["Game Engine (DX12 + FFX API)"] --> Wrapper["src/wrapper.cpp\n(FFX Proxy & D3D12 Hooks)"]
     Wrapper --> Orig["Official AMD FSR 4.0.2\n(..._orig.dll, user-supplied)"]
-    Wrapper --> R3["RDNA 3 Backend\nFP8->FP16 Island + 45 HW-WMMA"]
+    Wrapper --> R4["RDNA 4 Backend\n100% Native FP8 (Zero Emulation)"]
+    Wrapper --> R3["RDNA 3/3.5 Backend\nFP8->FP16 Island + 45 HW-WMMA"]
     Wrapper --> R2["RDNA 2 Backend\n93 Pure SM 6.6 SWM Shaders"]
     Wrapper --> MFG["src/mfg_swapchain.h\n2x/3x/4x Burst + 5/5 Pacer Hook + Anti-Lag 2"]
     MFG --> Pass190["Parametric pass190(t)\nt = 0.25, 0.33, 0.50, 0.67, 0.75"]
@@ -61,14 +63,16 @@ For RX 7800 XT 1440p benchmarks comparing FSR 4.0.2 MLFG vs FSR 3.1.6, see [docs
 
 ## Quick Installation (Players — No Compiler Required!)
 
-1. Download **`rdna3-rdna2-fsr4mfg-v1.4.7-release.zip`** and extract it to any folder (e.g. `C:\RDNA3-MLFG\`).
-2. **One-time global setup — double-click `setup_shaders.bat` once:**
-   - Automatically finds (or prompts for) your official AMD FSR **4.0.2** `amd_fidelityfx_framegeneration_dx12.dll`, locates/downloads Microsoft's open-source `dxc.exe`, and builds `rdna3_island.bin` + `rdna2_shaders.bin` locally in ~15 seconds.
-   - Caches both the shader packs and `fsr402_core.dll` in `%LOCALAPPDATA%\RDNA3-MLFG\`, so you only need to run this **once** for all games on your PC.
+1. Download **`rdna-fsr4-mfg-v1.4.8-release.zip`** and extract it to any folder (e.g. `C:\RDNA-MLFG\`).
+2. **GPU-Automatic Setup:**
+   - **RDNA 4 (`RX 9060 / 9070 / 9070 XT`):** **No shader packs or `setup_shaders.bat` needed!** Because RDNA 4 runs 100% Native AMD FP8 MLFG with zero emulation, simply drag & drop your game folder directly onto **`install_game.bat`** (only requires an official FSR 4.0.2 DLL if the game shipped with an older FSR `3.1.x / 4.0.1` DLL).
+   - **RDNA 3 / 3.5 (`RX 7000`, ROG Ally `780M / 890M / 8060S`) & RDNA 2 (`RX 6000`) — One-time global setup:** Double-click **`setup_shaders.bat`** once:
+     - Automatically finds (or prompts for) your official AMD FSR **4.0.2** `amd_fidelityfx_framegeneration_dx12.dll`, locates/downloads Microsoft's open-source `dxc.exe`, and builds `rdna3_island.bin` + `rdna2_shaders.bin` locally in ~15 seconds.
+     - Caches both the shader packs and `fsr402_core.dll` in `%LOCALAPPDATA%\RDNA3-MLFG\`, so you only need to run this **once** for all games on your PC.
 3. **Install into any game — drag & drop the game folder onto `install_game.bat`** (or double-click and enter the game path):
-   - Auto-detects modular FG DLLs (`4.0.2`, `4.0.1`, `3.1.x`), single monolithic `amd_fidelityfx_dx12.dll` games, and `amd_fidelityfx_loader_dx12.dll` layouts (searching up to 3 levels deep).
+   - Auto-detects your GPU generation, plus modular FG DLLs (`4.0.2`, `4.0.1`, `3.1.x`), single monolithic `amd_fidelityfx_dx12.dll` games, and `amd_fidelityfx_loader_dx12.dll` layouts (searching up to 3 levels deep).
    - Backs up the original DLL to `.dll.old` and installs the Universal proxy DLL + `rdna3_mlfg.ini`. (Supports `-Uninstall` to restore cleanly.)
-4. Launch the game, enable **FSR Frame Generation** in-game, and press **`Home`** to switch between `DFG`, `2×`, `3×`, and `4×`.
+4. Launch the game, enable **FSR Frame Generation** in-game, and press **`Home`** to switch between `DFG`, `2×`, `3×`, and `4×` (and toggle `VRR CAP`: `AUTO / OFF / MAN`).
 
 > Türkçe kurulum rehberi için: [docs/INSTALL_TR.md](docs/INSTALL_TR.md)
 
@@ -123,8 +127,11 @@ Optional flags:
 
 ## Verification Status
 
-- **720p DX12 SwapChain Harness (`tests/test_mfg_swapchain.cpp`)**: Passes `2×` (`48` presents), `3×` (`71` presents), `4×` (`94` presents), `ResizeBuffers`, and `devRem=0x00000000` with `5/5` SwapChain pacer copies patched.
-- **RX 7800 XT 1440p Synthetic & Real-Game Testing**: Verified bit-exact `32.40 dB` PSNR (`0 NaN / 0 Inf`), `~1.89–2.01 ms` steady-state 1440p GPU cost, and `0.03 ms` jitter in `4×` (`57.9 Base → 231.6 Out FPS` @ 240 Hz).
+- **720p DX12 SwapChain Harness (`tests/test_mfg_swapchain.cpp`)**: Passes `2×` (`48` presents), `3×` (`71` presents), `4×` (`94` presents), `ResizeBuffers`, and `devRem=0x00000000` on both RDNA 3 (`replacedPSOs=73`) and RDNA 2 (`replacedPSOs=93`), with `5/5` SwapChain pacer copies patched and zero forbidden runtime DLL imports (`objdump -p` static audit).
+- **RX 7800 XT 1440p Synthetic & Real-Game Testing (Cyberpunk 2077)**:
+  - **Accuracy**: `100%` bit-exact (`PSNR = 999.00 dB`, `0 diffPx`, `0 NaN / 0 Inf`) across both RDNA 3 (`v1.4.6` `-11.7%` / `1.276 ms` dispatch sum) and RDNA 2 (`v1.4.5` `-29.9%` / `2.227 ms` dispatch sum) kernel pipelines.
+  - **VRR-Capped Pacing**: `0.03 ms` sub-frame jitter in `4×` (`57.9 Base → 231.6 Out FPS` @ 240 Hz).
+  - **Uncapped (`VRR: OFF`) Throughput**: `Avg 92.14 Base FPS` (`Min 81.23 / Max 109.50`) delivering **`277–325 FPS` in `3×`** and **`335–412.6 FPS` in `4×`** (menus up to `722.5 FPS`) with zero stalls or device removals.
 
 ---
 
