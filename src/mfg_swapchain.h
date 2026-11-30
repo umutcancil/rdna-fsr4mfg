@@ -195,6 +195,8 @@ struct EngineState {
     std::atomic<int>  requestPacerReset{0}; // 1 = reset if slow (>11.5ms halfDelta), 2 = force reset (hitch)
     std::atomic<int64_t> amdStepTicks{0};
     std::atomic<int64_t> amdDelay1Ticks{0};
+    std::atomic<int64_t> amdDelay0Ticks{0};
+    std::atomic<int64_t> emaR2G0OverrunTicks{0};
     std::atomic<uint64_t> pacerHookHits{0};
     std::atomic<uint64_t> pacerResetCount{0};
     std::atomic<uint64_t> antiLag2TagCount{0};
@@ -471,6 +473,8 @@ static uint32_t handleAmdPacerHookImpl(
         *outDelay1 = 0;
         g_mfg.amdStepTicks.store(0, std::memory_order_release);
         g_mfg.amdDelay1Ticks.store(0, std::memory_order_release);
+        g_mfg.amdDelay0Ticks.store(0, std::memory_order_release);
+        g_mfg.emaR2G0OverrunTicks.store(0, std::memory_order_release);
         g_mfg.pacerResetCount.fetch_add(1, std::memory_order_relaxed);
         return 1; // Trampoline zeroes cached esi (ringIdx) & edi (halfDelta)!
     }
@@ -491,15 +495,22 @@ static uint32_t handleAmdPacerHookImpl(
     int64_t d1 = halfDelta;
     int64_t step = halfDelta;
     if (halfDelta > 0 && mult >= 3 && mult <= 6) {
-        // Exact uniform 1/N frame spacing for 3x / 4x / 5x / 6x:
-        //   R -> G0 = (2 * halfDelta) / N = 1/N * base
-        //   G0 -> R = (2 * halfDelta) - d0 = (N-1)/N * base (subdivided into N-1 equal 1/N steps!)
-        d0   = (halfDelta * 2LL) / (int64_t)mult;
-        d1   = (halfDelta * 2LL) - d0;
-        step = d0;
+        // Exact uniform 1/N spacing + MLFG GPU-latency overrun compensation:
+        // If GPU MLFG compute time (actual R->G0) exceeds d0 = base/N (e.g. RDNA 2 5x/6x uncapped),
+        // subtract the measured overrun from d1 and divide remaining (G0->R) evenly into (N-1) sub-steps
+        // so total Presenter cycle == base (ZERO feedback spiral capping GPU at 60% / 240 FPS!).
+        const int64_t totalBase = halfDelta * 2LL;
+        d0 = totalBase / (int64_t)mult;
+        int64_t ov = g_mfg.emaR2G0OverrunTicks.load(std::memory_order_acquire);
+        const int64_t maxOv = (totalBase - d0) / 2LL;
+        if (ov > maxOv) ov = maxOv;
+        if (ov < 0) ov = 0;
+        d1   = totalBase - d0 - ov;
+        step = d1 / (int64_t)(mult - 1);
     }
     *outDelay0 = d0;
     *outDelay1 = d1;
+    g_mfg.amdDelay0Ticks.store(d0, std::memory_order_release);
     g_mfg.amdStepTicks.store(step, std::memory_order_release);
     g_mfg.amdDelay1Ticks.store(d1, std::memory_order_release);
     return 0;
@@ -1514,8 +1525,10 @@ static HRESULT handleRealPresent(
 
     LARGE_INTEGER enterQpc{};
     QueryPerformanceCounter(&enterQpc);
-    double dtSincePrevRealMs = (g_mfg.lastRealPresentQpc > 0 && g_mfg.qpcFreq.QuadPart > 0)
-        ? (1000.0 * double(enterQpc.QuadPart - g_mfg.lastRealPresentQpc) / double(g_mfg.qpcFreq.QuadPart)) : 0.0;
+    const int64_t prevRealQpc = g_mfg.lastRealPresentQpc;
+    const int64_t dtSincePrevTicks = (prevRealQpc > 0) ? (enterQpc.QuadPart - prevRealQpc) : 0;
+    double dtSincePrevRealMs = (dtSincePrevTicks > 0 && g_mfg.qpcFreq.QuadPart > 0)
+        ? (1000.0 * double(dtSincePrevTicks) / double(g_mfg.qpcFreq.QuadPart)) : 0.0;
     g_mfg.lastRealPresentQpc = enterQpc.QuadPart;
 
     const bool doDiag = (g_mfg.diagPresentLogsLeft.load(std::memory_order_relaxed) > 0) &&
@@ -1535,8 +1548,18 @@ static HRESULT handleRealPresent(
         LARGE_INTEGER t0 = enterQpc;
         const int mult = ent.mult; // 3, 4, 5, or 6
         const double qpcMs = (double)g_mfg.qpcFreq.QuadPart / 1000.0;
+        const int64_t amdD0   = g_mfg.amdDelay0Ticks.load(std::memory_order_acquire);
         const int64_t amdStep = g_mfg.amdStepTicks.load(std::memory_order_acquire);
         const int64_t amdD1   = g_mfg.amdDelay1Ticks.load(std::memory_order_acquire);
+        // Track GPU MLFG R->G0 latency overrun vs requested d0 (breaks positive feedback spiral in uncapped 5x/6x!)
+        if (g_mfg.pacerHookActive && amdD0 > 0 && dtSincePrevTicks > 0 && dtSincePrevRealMs < 25.0) {
+            const int64_t overrun = (dtSincePrevTicks > amdD0) ? (dtSincePrevTicks - amdD0) : 0;
+            const int64_t prevOv  = g_mfg.emaR2G0OverrunTicks.load(std::memory_order_relaxed);
+            const int64_t newOv   = (overrun > prevOv)
+                ? (prevOv + (overrun - prevOv) / 2)
+                : (prevOv - (prevOv - overrun) / 4);
+            g_mfg.emaR2G0OverrunTicks.store(newOv, std::memory_order_release);
+        }
         int64_t subTicks = 0;
         if (g_mfg.pacerHookActive && amdStep > 0 && amdD1 > 0) {
             // TRUE UNIFORM 1/N PACING synced 1:1 with AMD's delay[0] (1/N) and delay[1] ((N-1)/N):
