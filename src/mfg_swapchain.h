@@ -147,7 +147,7 @@ struct EngineState {
     // VRR Refresh-Rate Auto/Manual Cap + Dynamic MFG (DFG) + Uniform 1/N AMD Pacer Hook
     OverlaySettings   uiCfg{};
     std::mutex        cfgMtx;
-    bool              autoVrrCap = true;
+    int               vrrMode = VRR_AUTO;
     std::atomic<int>  cachedMonitorHz{0};
     std::atomic<double> activeTargetOutFps{0.0};
     uint64_t          lastMonitorPollTick = 0;
@@ -270,10 +270,14 @@ static void refreshMonitorHz(HWND hwnd, bool forceLog = false) {
     if ((forceLog || hz != prev) && g_mfg.log) {
         OverlaySettings snap{};
         { std::lock_guard<std::mutex> lk(g_mfg.cfgMtx); snap = g_mfg.uiCfg; }
-        int effHz = snap.vrrAuto ? hz : snap.vrrManualHz;
-        double vrrCeil = (double)effHz * 0.965;
-        g_mfg.log("[RDNA3-MLFG] MFG: Active display refresh=%d Hz (mode=%s, effHz=%d Hz -> VRR ceiling=%.1f FPS, 3x maxBase=%.1f, 4x maxBase=%.1f)\n",
-            hz, snap.vrrAuto ? "AUTO" : "MANUAL", effHz, vrrCeil, vrrCeil / 3.0, vrrCeil / 4.0);
+        if (snap.vrrMode == VRR_OFF) {
+            g_mfg.log("[RDNA3-MLFG] MFG: Active display refresh=%d Hz (mode=OFF / UNCAPPED MAX FPS)\n", hz);
+        } else {
+            int effHz = (snap.vrrMode == VRR_AUTO) ? hz : snap.vrrManualHz;
+            double vrrCeil = (double)effHz * 0.965;
+            g_mfg.log("[RDNA3-MLFG] MFG: Active display refresh=%d Hz (mode=%s, effHz=%d Hz -> VRR ceiling=%.1f FPS, 3x maxBase=%.1f, 4x maxBase=%.1f)\n",
+                hz, (snap.vrrMode == VRR_AUTO) ? "AUTO" : "MANUAL", effHz, vrrCeil, vrrCeil / 3.0, vrrCeil / 4.0);
+        }
     }
 }
 
@@ -621,13 +625,14 @@ static void initEngine(LogFn logFn, const std::string& iniPath, const OverlaySet
     g_mfg.iniPath = iniPath;
     OverlaySettings cfg = initialCfg;
     if (cfg.selectedMode != MODE_DFG && (cfg.selectedMode < 2 || cfg.selectedMode > 4)) cfg.selectedMode = 2;
+    if (cfg.vrrMode < VRR_MANUAL || cfg.vrrMode > VRR_OFF) cfg.vrrMode = VRR_AUTO;
     cfg.vrrManualHz  = std::clamp(cfg.vrrManualHz, 30, 500);
     cfg.dfgTargetFps = std::clamp(cfg.dfgTargetFps, 40, 500);
     {
         std::lock_guard<std::mutex> lk(g_mfg.cfgMtx);
         g_mfg.uiCfg = cfg;
     }
-    g_mfg.autoVrrCap = cfg.vrrAuto;
+    g_mfg.vrrMode = cfg.vrrMode;
     int startMult = (cfg.selectedMode == MODE_DFG) ? 2 : cfg.selectedMode;
     g_mfg.multiplier.store(startMult, std::memory_order_release);
     QueryPerformanceFrequency(&g_mfg.qpcFreq);
@@ -663,7 +668,7 @@ static void onSlowPathFgDispatched() {
 static void saveSettingsToIni(const OverlaySettings& cfg, int activeMult, bool multChanged) {
     g_mfg.vrrNextProxyQpc = 0;
     g_mfg.haveRealTarget = false;
-    g_mfg.autoVrrCap = cfg.vrrAuto;
+    g_mfg.vrrMode = cfg.vrrMode;
     if (multChanged) {
         g_mfg.requestPacerReset.store(1, std::memory_order_release);
         g_mfg.diagPresentLogsLeft.store(16, std::memory_order_release);
@@ -678,7 +683,8 @@ static void saveSettingsToIni(const OverlaySettings& cfg, int activeMult, bool m
     }
     snprintf(buf, sizeof(buf), "%d", activeMult);
     WritePrivateProfileStringA("Settings", "FrameGenMultiplier", buf, g_mfg.iniPath.c_str());
-    WritePrivateProfileStringA("Settings", "AutoVrrCap", cfg.vrrAuto ? "1" : "0", g_mfg.iniPath.c_str());
+    snprintf(buf, sizeof(buf), "%d", cfg.vrrMode);
+    WritePrivateProfileStringA("Settings", "AutoVrrCap", buf, g_mfg.iniPath.c_str());
     snprintf(buf, sizeof(buf), "%d", cfg.vrrManualHz);
     WritePrivateProfileStringA("Settings", "ManualVrrHz", buf, g_mfg.iniPath.c_str());
     WritePrivateProfileStringA("Settings", "DfgAuto", cfg.dfgAuto ? "1" : "0", g_mfg.iniPath.c_str());
@@ -686,9 +692,10 @@ static void saveSettingsToIni(const OverlaySettings& cfg, int activeMult, bool m
     WritePrivateProfileStringA("Settings", "DfgTargetFps", buf, g_mfg.iniPath.c_str());
 
     if (g_mfg.log) {
-        g_mfg.log("[RDNA3-MLFG] MFG: Settings saved -> Mode=%s (active=%dx) VrrAuto=%d ManualHz=%d DfgAuto=%d DfgTarget=%d\n",
+        const char* vrrStr = (cfg.vrrMode == VRR_AUTO) ? "AUTO" : (cfg.vrrMode == VRR_OFF ? "OFF" : "MANUAL");
+        g_mfg.log("[RDNA3-MLFG] MFG: Settings saved -> Mode=%s (active=%dx) VrrMode=%s(%d) ManualHz=%d DfgAuto=%d DfgTarget=%d\n",
             (cfg.selectedMode == MODE_DFG) ? "DFG" : (cfg.selectedMode == 2 ? "2X" : (cfg.selectedMode == 3 ? "3X" : "4X")),
-            activeMult, cfg.vrrAuto ? 1 : 0, cfg.vrrManualHz, cfg.dfgAuto ? 1 : 0, cfg.dfgTargetFps);
+            activeMult, vrrStr, cfg.vrrMode, cfg.vrrManualHz, cfg.dfgAuto ? 1 : 0, cfg.dfgTargetFps);
     }
 }
 
@@ -1224,9 +1231,9 @@ static HRESULT handleProxyPresent(
     const bool fgOn = g_mfg.fgConfiguredEnabled.load(std::memory_order_acquire) &&
                       (nowTick - g_mfg.lastFgDispatchTick.load(std::memory_order_acquire) < 500ULL);
 
-    // 3. Compute effective VRR ceiling & target output FPS
-    const int effHz = cfg.vrrAuto ? (monHz >= 30 ? monHz : 144) : cfg.vrrManualHz;
-    const double vrrMaxOutFps = (double)effHz * 0.965; // e.g. 231.6 FPS @ 240Hz, 139.0 FPS @ 144Hz
+    // 3. Compute effective VRR ceiling & target output FPS (0.0 = UNCAPPED when VRR_OFF!)
+    const int effHz = (cfg.vrrMode == VRR_AUTO) ? (monHz >= 30 ? monHz : 144) : cfg.vrrManualHz;
+    const double vrrMaxOutFps = (cfg.vrrMode == VRR_OFF) ? 0.0 : ((double)effHz * 0.965); // e.g. 231.6 FPS @ 240Hz, 139.0 FPS @ 144Hz
     const double targetOutFps = (cfg.selectedMode == MODE_DFG)
         ? (cfg.dfgAuto ? vrrMaxOutFps : (double)cfg.dfgTargetFps)
         : vrrMaxOutFps;

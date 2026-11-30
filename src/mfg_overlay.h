@@ -25,12 +25,17 @@ static constexpr UINT OVERLAY_POS_Y = 24;
 // Mode constants: 0 = Dynamic MFG (DFG), 2 = Fixed 2X, 3 = Fixed 3X, 4 = Fixed 4X
 static constexpr int MODE_DFG = 0;
 
+// VRR cap modes: 0 = Manual Hz, 1 = Auto (sync to monitor Hz), 2 = Off (uncapped max FPS)
+static constexpr int VRR_MANUAL = 0;
+static constexpr int VRR_AUTO   = 1;
+static constexpr int VRR_OFF    = 2;
+
 struct OverlaySettings {
-    int  selectedMode = 2;    // 0=DFG, 2=2X, 3=3X, 4=4X
-    bool vrrAuto      = true; // true = sync to active monitor Hz, false = manual Hz
-    int  vrrManualHz  = 144;  // manual monitor Hz (30..500)
-    bool dfgAuto      = true; // true = fill VRR cap with 0.00ms jitter, false = manual target FPS
-    int  dfgTargetFps = 180;  // manual DFG target output FPS (40..500)
+    int  selectedMode = 2;        // 0=DFG, 2=2X, 3=3X, 4=4X
+    int  vrrMode      = VRR_AUTO; // 0=MANUAL, 1=AUTO, 2=OFF (uncapped)
+    int  vrrManualHz  = 144;      // manual monitor Hz (30..500)
+    bool dfgAuto      = true;     // true = fill VRR cap with 0.00ms jitter, false = manual target FPS
+    int  dfgTargetFps = 180;      // manual DFG target output FPS (40..500)
 };
 
 struct OverlayCB {
@@ -94,7 +99,7 @@ public:
         auto commitTyping = [&](bool& changed) {
             if (!m_isTyping) return;
             if (m_typingDigits > 0) {
-                if (m_selectedRow == 1 && !cfg.vrrAuto) {
+                if (m_selectedRow == 1 && cfg.vrrMode == VRR_MANUAL) {
                     int clamped = std::clamp(m_typingVal, 30, 500);
                     if (cfg.vrrManualHz != clamped) { cfg.vrrManualHz = clamped; changed = true; }
                 } else if (m_selectedRow == 2 && !cfg.dfgAuto) {
@@ -173,17 +178,19 @@ public:
                 else if (pressedDigit == 3) { cfg.selectedMode = 3; changed = true; }
                 else if (pressedDigit == 4) { cfg.selectedMode = 4; changed = true; }
             } else if (m_selectedRow == 1) {
-                // Row 1: VRR CAP ([X] AUTO vs [ ] MAN <Hz>)
+                // Row 1: VRR CAP ([X] AUTO -> [ ] OFF (UNCAPPED) -> [ ] MAN <Hz>)
                 if (trigSpace || (trigEnter && !m_isTyping)) {
-                    cfg.vrrAuto = !cfg.vrrAuto;
-                    if (!cfg.vrrAuto && cfg.vrrManualHz < 30 && detectedMonHz >= 30) {
+                    if (cfg.vrrMode == VRR_AUTO)        cfg.vrrMode = VRR_OFF;
+                    else if (cfg.vrrMode == VRR_OFF)    cfg.vrrMode = VRR_MANUAL;
+                    else                                cfg.vrrMode = VRR_AUTO;
+                    if (cfg.vrrMode == VRR_MANUAL && cfg.vrrManualHz < 30 && detectedMonHz >= 30) {
                         cfg.vrrManualHz = detectedMonHz;
                     }
                     m_isTyping = false; m_typingVal = 0; m_typingDigits = 0;
                     changed = true;
                 } else if (trigEnter && m_isTyping) {
                     commitTyping(changed);
-                } else if (!cfg.vrrAuto) {
+                } else if (cfg.vrrMode == VRR_MANUAL) {
                     int step = shiftHeld ? 10 : 1;
                     if (trigLeft) {
                         m_isTyping = false; m_typingDigits = 0;
@@ -309,8 +316,8 @@ public:
         const UINT pw = compact ? 368u : OVERLAY_MAX_W;
         const UINT ph = compact ? 32u  : OVERLAY_MAX_H;
 
-        const int effHz = cfg.vrrAuto ? (detectedMonHz > 0 ? detectedMonHz : 144) : cfg.vrrManualHz;
-        const int vrrOutInt = (int)std::lround((double)effHz * 0.965);
+        const int effHz = (cfg.vrrMode == VRR_AUTO) ? (detectedMonHz > 0 ? detectedMonHz : 144) : cfg.vrrManualHz;
+        const int vrrOutInt = (cfg.vrrMode == VRR_OFF) ? 0 : (int)std::lround((double)effHz * 0.965);
 
         OverlayCB cb = {};
         cb.panelW = pw;
@@ -340,8 +347,10 @@ public:
             writeRow(cb, 0, "RDNA MLFG 4.0.2   DYNAMIC MFG");
             writeRow(cb, 1, "MODE: [DFG] [2X] [3X] [4X]");
 
-            if (cfg.vrrAuto) {
+            if (cfg.vrrMode == VRR_AUTO) {
                 snprintf(line, sizeof(line), "VRR : [X] AUTO %3dHZ (%3d FPS)", effHz, vrrOutInt);
+            } else if (cfg.vrrMode == VRR_OFF) {
+                snprintf(line, sizeof(line), "VRR : [ ] OFF  (UNCAPPED MAX)");
             } else if (m_isTyping && m_selectedRow == 1) {
                 snprintf(line, sizeof(line), "VRR : [ ] MAN  [%d_] HZ", m_typingVal);
             } else {
@@ -350,7 +359,11 @@ public:
             writeRow(cb, 2, line);
 
             if (cfg.dfgAuto) {
-                snprintf(line, sizeof(line), "DFG : [X] AUTO FILL %3d FPS", vrrOutInt);
+                if (cfg.vrrMode == VRR_OFF) {
+                    snprintf(line, sizeof(line), "DFG : [X] AUTO (SET VRR/TGT)");
+                } else {
+                    snprintf(line, sizeof(line), "DFG : [X] AUTO FILL %3d FPS", vrrOutInt);
+                }
             } else if (m_isTyping && m_selectedRow == 2) {
                 snprintf(line, sizeof(line), "DFG : [ ] TGT  [%d_] FPS", m_typingVal);
             } else {

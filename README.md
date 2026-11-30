@@ -17,7 +17,7 @@ An open-source DirectX 12 runtime wrapper, local shader transpilation pipeline, 
 | **RDNA 3 Hardware FP16 WMMA** | Lossless OCP FP8 E4M3FN → IEEE 754 FP16 shadow island (`pass156..186`), **45** hand-optimized zero-`alloca` Multi-Wave/Split-K HW-WMMA kernels, and Multi-Wave LDS Zero-Duplicate-Residual FasterNet (`~1.38–1.40 ms` @ 1440p on RX 7800 XT, `100% bit-exact`). |
 | **RDNA 2 Pure SM 6.6 Backend** | Automated DXIL→HLSL Software-WMMA transpiler + 32-wide Scalar-SMEM `dot2add` kernels (`93` compressed shaders via native Windows XPRESS-HUFF, `1.43×` faster in `v1.4.5+`) for RX 6000 GPUs. |
 | **Dynamic MFG (`DFG`) & Fixed `2×/3×/4×`** | Parametric optical-flow `pass190(t)` synthesis (`t = 0.25, 0.33, 0.50, 0.67, 0.75`) with **Dynamic MFG (`DFG`)** that automatically scales `2× ↔ 3× ↔ 4×` to fill your VRR ceiling (or custom target FPS) at `~0.00 ms` jitter. |
-| **Auto / Manual Monitor-Hz VRR Cap** | Automatically syncs to the active desktop/game monitor's live refresh rate (Hz) every second, with live `[Home]` menu toggle to uncheck Auto and type/adjust a manual Hz cap (`30–500 Hz`). |
+| **Auto / Off / Manual VRR Cap** | Live `[Home]` menu 3-state cycle: **`AUTO`** (syncs to active monitor Hz every second), **`OFF (UNCAPPED MAX)`** (disables VRR limiter for maximum uncapped FPS / benchmarking), and **`MAN <Hz>`** (`30–500 Hz`). |
 | **Uniform `1/N` Frame Pacing** | Runtime patch across all **5/5** compiled SwapChain pacer copies in FSR 4.0.2 (`2×: 1/2+1/2`, `3×: 1/3+2/3`, `4×: 1/4+3/4`) plus zero-stall instant 10-frame ring reset on mode changes. |
 | **AMD Anti-Lag 2 Interop** | Tags extra `G1`/`G2` interpolated presents using AMD's SwapChain PrivateData interface (`INTERPOLATED 0x0C`) so Anti-Lag 2 maintains exact `1:1` real-frame accounting in `3×/4×` modes. |
 | **Zero-Dependency DX12 Overlay** | Built-in CS 6.6 compute overlay (`Home` key) with live FPS, base/output frametime, jitter telemetry, SDR/HDR10/scRGB transfer encoding, and instant INI auto-save. |
@@ -52,7 +52,7 @@ For RX 7800 XT 1440p benchmarks comparing FSR 4.0.2 MLFG vs FSR 3.1.6, see [docs
 | **`Home`** | Show / hide the interactive Dynamic MFG overlay menu |
 | **`↑` / `↓`** | Select menu row (`MODE` / `VRR CAP` / `DFG TARGET`) |
 | **`←` / `→`** | Switch mode (`DFG / 2× / 3× / 4×`) or adjust manual Hz / target FPS (`Shift` for fast/fine step) |
-| **`Space` / `Enter`** | Toggle **`[X] AUTO`** vs **`[ ] MANUAL`** checkboxes (VRR Cap Hz or DFG Target FPS) |
+| **`Space` / `Enter`** | Cycle **`VRR CAP`** (`AUTO → OFF (UNCAPPED) → MANUAL`) or toggle **`DFG TARGET`** (`AUTO ↔ MANUAL`) |
 | **`0–9` / `Backspace`** | Type exact manual monitor Hz (`30–500`) or manual DFG target FPS (`40–500`) directly |
 | **`F12` / `F9` / `F10` / `F11`** | Direct global hotkeys for **`DFG`** / **`2×`** / **`3×`** / **`4×`** (auto-saved to `rdna3_mlfg.ini`) |
 | **`F8`** | Toggle compact status badge |
@@ -61,7 +61,7 @@ For RX 7800 XT 1440p benchmarks comparing FSR 4.0.2 MLFG vs FSR 3.1.6, see [docs
 
 ## Quick Installation (Players — No Compiler Required!)
 
-1. Download **`rdna3-rdna2-fsr4mfg-v1.4.6-release.zip`** and extract it to any folder (e.g. `C:\RDNA3-MLFG\`).
+1. Download **`rdna3-rdna2-fsr4mfg-v1.4.7-release.zip`** and extract it to any folder (e.g. `C:\RDNA3-MLFG\`).
 2. **One-time global setup — double-click `setup_shaders.bat` once:**
    - Automatically finds (or prompts for) your official AMD FSR **4.0.2** `amd_fidelityfx_framegeneration_dx12.dll`, locates/downloads Microsoft's open-source `dxc.exe`, and builds `rdna3_island.bin` + `rdna2_shaders.bin` locally in ~15 seconds.
    - Caches both the shader packs and `fsr402_core.dll` in `%LOCALAPPDATA%\RDNA3-MLFG\`, so you only need to run this **once** for all games on your PC.

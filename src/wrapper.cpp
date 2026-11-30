@@ -219,7 +219,7 @@ static bool g_cfgForceSync        = false;
 static bool g_cfgAllowAbove4K     = false;
 static bool g_cfgEnablePacingStats = false;
 static bool g_cfgDebugPacingLines  = false;
-static bool g_cfgAutoVrrCap        = true;
+static int  g_cfgAutoVrrCap        = mfg::VRR_AUTO; // 0=MANUAL, 1=AUTO, 2=OFF (uncapped)
 static int  g_cfgTargetBaseFps     = 0;
 static int  g_cfgFrameGenMultiplier = 2;
 
@@ -472,7 +472,21 @@ static void ensureLoaded() {
         g_cfgAllowAbove4K      = readBoolEnvOrIni("MLFG_ALLOW_ABOVE_4K", iniPath.c_str(), "AllowAbove4K",     false);
         g_cfgEnablePacingStats = readBoolEnvOrIni("MLFG_PACING_STATS",  iniPath.c_str(), "EnablePacingStats", false);
         g_cfgDebugPacingLines  = readBoolEnvOrIni("MLFG_DEBUG_PACING",  iniPath.c_str(), "DebugPacingLines",  false);
-        g_cfgAutoVrrCap        = readBoolEnvOrIni("MLFG_AUTO_VRR_CAP",  iniPath.c_str(), "AutoVrrCap",        true);
+        {
+            char vbuf[32] = {};
+            int vmode = mfg::VRR_AUTO;
+            if (GetEnvironmentVariableA("MLFG_AUTO_VRR_CAP", vbuf, sizeof(vbuf)) > 0 ||
+                GetPrivateProfileStringA("Settings", "AutoVrrCap", "", vbuf, sizeof(vbuf), iniPath.c_str()) > 0) {
+                if (_stricmp(vbuf, "2") == 0 || _stricmp(vbuf, "off") == 0 || _stricmp(vbuf, "uncapped") == 0 || _stricmp(vbuf, "none") == 0) {
+                    vmode = mfg::VRR_OFF;
+                } else if (_stricmp(vbuf, "0") == 0 || _stricmp(vbuf, "false") == 0 || _stricmp(vbuf, "manual") == 0) {
+                    vmode = mfg::VRR_MANUAL;
+                } else {
+                    vmode = mfg::VRR_AUTO;
+                }
+            }
+            g_cfgAutoVrrCap = vmode;
+        }
         g_cfgTargetBaseFps     = readIntEnvOrIni ("MLFG_TARGET_BASE_FPS", iniPath.c_str(), "TargetBaseFps",   0);
         g_cfgFrameGenMultiplier = readIntEnvOrIni("MLFG_MULTIPLIER",      iniPath.c_str(), "FrameGenMultiplier", 2);
         if (g_cfgFrameGenMultiplier < 2) g_cfgFrameGenMultiplier = 2;
@@ -493,7 +507,7 @@ static void ensureLoaded() {
                 }
             }
         }
-        initOverlayCfg.vrrAuto      = g_cfgAutoVrrCap;
+        initOverlayCfg.vrrMode      = g_cfgAutoVrrCap;
         initOverlayCfg.vrrManualHz  = std::clamp(readIntEnvOrIni("MLFG_MANUAL_VRR_HZ", iniPath.c_str(), "ManualVrrHz", 144), 30, 500);
         initOverlayCfg.dfgAuto      = readBoolEnvOrIni("MLFG_DFG_AUTO", iniPath.c_str(), "DfgAuto", true);
         initOverlayCfg.dfgTargetFps = std::clamp(readIntEnvOrIni("MLFG_DFG_TARGET_FPS", iniPath.c_str(), "DfgTargetFps", 180), 40, 500);
@@ -523,7 +537,7 @@ static void ensureLoaded() {
 
         char exePath[MAX_PATH] = {};
         GetModuleFileNameA(nullptr, exePath, MAX_PATH);
-        const char* kBanner = "v1.4.5-RDNA-MLFG-MFG-Universal";
+        const char* kBanner = "v1.4.7-RDNA-MLFG-MFG-Universal";
         logMsg("[RDNA3-MLFG] %s Initializing (mode=%s self=%s pid=%lu exe=%s dir=%s scratchTarget=%llu B)\n",
             kBanner, g_monolithicMode ? "MONOLITHIC(amd_fidelityfx_dx12)" : "MODULAR(framegeneration)",
             selfFileName.c_str(), (unsigned long)GetCurrentProcessId(), exePath, dir.c_str(), (unsigned long long)NEW_SCRATCH_SIZE);

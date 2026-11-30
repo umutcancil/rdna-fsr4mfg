@@ -196,7 +196,7 @@ int main() {
         ov.m_selectedRow = 0;
         mfg::OverlaySettings ovCfg{};
         ovCfg.selectedMode = mfg::MODE_DFG;
-        ovCfg.vrrAuto = true;
+        ovCfg.vrrMode = mfg::VRR_AUTO;
         ovCfg.vrrManualHz = 144;
         ovCfg.dfgAuto = true;
         ovCfg.dfgTargetFps = 180;

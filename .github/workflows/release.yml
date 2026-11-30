@@ -100,14 +100,13 @@ jobs:
           > **Zero Proprietary Binaries / Zero Derived Shaders**: Built directly from source on GitHub Actions with **zero AMD dependencies**. Neither the prebuilt ``amd_fidelityfx_framegeneration_dx12.dll`` nor ``tools_bin\`` contains any AMD binaries, weights, or derived DXIL shaders. Local shader packs (``rdna3_island.bin`` / ``rdna2_shaders.bin``) and ``fsr402_core.dll`` cache are generated locally on your PC via ``setup_shaders.bat`` from your own official AMD FSR 4.0.2 (``4.0.2.4555``) DLL.
 
           ## What's New in $tag
-          - **RDNA 3 MLFG Performance Upgrade (``-11.7%`` GPU Time, ``1.13×`` Faster, ``100% Bit-Exact``!)**:
-            - Rewrote all 13 RDNA 3 FasterNet passes (``158–184`` + ``176``) to **Multi-Wave LDS-Pipelined Zero-Duplicate-Residual HW-WMMA** (3-wave 48ch / 4-wave 64ch, exploiting B-matrix half-wave symmetry for ``4.5–6 KB`` LDS, **``-15.2%``** faster; ``pass168–174`` **``-33%``**, ``pass176`` **``-29%``**).
-            - Added **18 new zero-``alloca`` Multi-Wave / Split-K RDNA 3 HW-WMMA shaders** (``27 → 45`` optimized passes: ``pass4, 6, 12, 14, 22, 24, 79, 108, 115, 117, 121–142``), replacing AMD's stock single-wave ``alloca``-spilling kernels (**``-24.0%``** across the 38-pass block; ``pass22`` **``2.08×``**, ``pass4–14/117`` **``1.76×``**).
-            - Clock-normalized 1440p RDNA 3 MLFG (RX 7800 XT, 191 passes): **``1.445 ms → 1.276 ms`` dispatch sum (``~1.38–1.40 ms`` total, ``PSNR = 999.00 dB / 0 diffPx``!)**.
-          - **Zero-Dependency Static Linking Fix + CI Import Audit**:
-            - Linked all ``tools_bin\*.exe`` and ``amd_fidelityfx_framegeneration_dx12.dll`` with ``-static`` (eliminating the ``libwinpthread-1.dll`` / ``0xC0000135`` startup crash on clean Windows PCs without MinGW) and added a mandatory ``objdump`` CI verification gate.
-          - **RDNA 2 MLFG Breakthrough (``-29.9%`` / ``1.43×`` Faster, ``v1.4.5``) & Zero-Copy ``3×/4×`` MFG**:
-            - Includes all ``v1.4.5`` RDNA 2 ``[WaveSize(32)]`` + Scalar-SMEM ``dot2add`` optimizations (``3.176 → 2.227 ms``, ``PSNR = 999.00 dB``), reversed ``3×/4×`` dispatch order eliminating ``savedLastTex`` (2 fewer full-frame copies + 4 fewer barriers/frame), vectorized ``pass190(t)``, automatic ``shader_pack_ver.txt`` upgrade refresh, and ``v1.4.4`` multithreaded DX12 CL fix.
+          - **Live Uncapped FPS Toggle — ``VRR : OFF (UNCAPPED MAX)``**:
+            - Upgraded the ``VRR CAP`` row in the interactive ``Home`` overlay menu to a 3-state live cycle (``Space`` / ``Enter``): **``AUTO`` (monitor Hz) → ``OFF (UNCAPPED MAX)`` → ``MAN <Hz>``** (also configurable via ``AutoVrrCap=2`` in ``rdna3_mlfg.ini``, 100% backwards-compatible with existing ``0`` / ``1`` configs).
+            - Lets you disable the VRR base-FPS limiter anytime in ``2× / 3× / 4×`` to unlock full uncapped throughput and benchmark true peak FPS (verified on RX 7800 XT @ 1440p Cyberpunk 2077: **``247–278 FPS`` in ``3×``**, **``312–325 FPS`` in ``4×``**, up to **``682 FPS``** in menus with zero stalls).
+          - **RDNA 3 MLFG Performance Upgrade (``-11.7%`` / ``1.13×`` Faster, ``100% Bit-Exact`` — ``v1.4.6``)**:
+            - Multi-Wave LDS-Pipelined Zero-Duplicate-Residual FasterNet (13 passes, **``-15.2%``**) + **45** zero-``alloca`` Multi-Wave / Split-K HW-WMMA kernels (``18`` newly hand-optimized passes, **``-24.0%``** across the 38-pass block; ``1.445 → 1.276 ms`` dispatch sum, ``PSNR = 999.00 dB / 0 diffPx``).
+          - **RDNA 2 MLFG Breakthrough (``-29.9%`` / ``1.43×`` Faster, ``v1.4.5``), Zero-Copy ``3×/4×``, & Static CI Audit**:
+            - Includes all ``v1.4.5`` RDNA 2 ``[WaveSize(32)]`` + Scalar-SMEM ``dot2add`` optimizations (``3.176 → 2.227 ms``, ``PSNR = 999.00 dB``), reversed ``3×/4×`` dispatch order eliminating ``savedLastTex`` (2 fewer full-frame copies + 4 fewer barriers/frame), vectorized ``pass190(t)``, ``-static`` linking with mandatory ``objdump`` CI verification (zero ``libwinpthread-1.dll`` dependencies), and ``v1.4.4`` multithreaded DX12 CL fix.
 
           ## Quick Installation
           1. Extract ``$zipName`` to any folder (e.g. ``C:\RDNA3-MLFG\``).
