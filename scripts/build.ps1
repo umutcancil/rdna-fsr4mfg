@@ -139,7 +139,7 @@ $runtimeSetupTools = @(
 foreach ($name in ($buildTimeTools + $runtimeSetupTools)) {
     $src = Join-Path $RepoRoot "tools\$name.cpp"
     $exe = Join-Path $ToolsDir "$name.exe"
-    Invoke-Checked $Gxx @("-O2", "-std=c++17", $src, "-static-libgcc", "-static-libstdc++", "-o", $exe)
+    Invoke-Checked $Gxx @("-O2", "-std=c++17", $src, "-static", "-static-libgcc", "-static-libstdc++", "-o", $exe)
 }
 foreach ($name in $runtimeSetupTools) {
     Copy-Item (Join-Path $ToolsDir "$name.exe") (Join-Path $DistTools "$name.exe") -Force
@@ -180,9 +180,29 @@ Invoke-Checked $Gxx @(
     (Join-Path $RepoRoot "src\exports.def"),
     $ResObj,
     "-ld3d12", "-ldxgi", "-luser32", "-lgdi32",
-    "-static-libgcc", "-static-libstdc++",
+    "-static", "-static-libgcc", "-static-libstdc++",
     "-o", $OutDll
 )
+
+# Verify zero non-Windows runtime DLL dependencies (e.g. libwinpthread-1.dll / libstdc++-6.dll / libgcc_s_seh-1.dll)
+$Objdump = Get-Command "objdump.exe" -ErrorAction SilentlyContinue
+if ($Objdump) {
+    $allowedDlls = @(
+        "kernel32.dll", "user32.dll", "gdi32.dll", "advapi32.dll",
+        "d3d12.dll", "dxgi.dll", "msvcrt.dll", "ucrtbase.dll", "ntdll.dll"
+    )
+    $allBins = @((Get-Item $OutDll)) + @(Get-ChildItem $DistTools -Filter "*.exe")
+    foreach ($bin in $allBins) {
+        $deps = (& $Objdump.Source -p $bin.FullName | Select-String "DLL Name:") -replace '^\s*DLL Name:\s*', '' | ForEach-Object { $_.Trim() }
+        foreach ($d in $deps) {
+            $dl = $d.ToLowerInvariant()
+            if (($allowedDlls -notcontains $dl) -and ($dl -notlike "api-ms-win-crt-*")) {
+                throw "Non-system runtime DLL dependency detected in $($bin.Name): $d (must be statically linked!)"
+            }
+        }
+    }
+    Write-Host "  [AUDIT PASS] All $($allBins.Count) binaries depend ONLY on standard Windows system DLLs." -ForegroundColor Green
+}
 
 Copy-Item (Join-Path $RepoRoot "config\rdna3_mlfg.ini")      (Join-Path $DistDir "rdna3_mlfg.ini")      -Force
 Copy-Item (Join-Path $RepoRoot "scripts\setup_shaders.bat")  (Join-Path $DistDir "setup_shaders.bat")   -Force
@@ -209,7 +229,7 @@ if ($RunTests) {
         "-I", (Join-Path $RepoRoot "third_party\ffx_sdk"),
         (Join-Path $RepoRoot "tests\test_mfg_swapchain.cpp"),
         "-ld3d12", "-ldxgi", "-luser32", "-lgdi32",
-        "-static-libgcc", "-static-libstdc++",
+        "-static", "-static-libgcc", "-static-libstdc++",
         "-o", $TestExe
     )
 
