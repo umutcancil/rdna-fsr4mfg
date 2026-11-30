@@ -523,7 +523,7 @@ static void ensureLoaded() {
 
         char exePath[MAX_PATH] = {};
         GetModuleFileNameA(nullptr, exePath, MAX_PATH);
-        const char* kBanner = "v1.4.3-RDNA-MLFG-MFG-Universal";
+        const char* kBanner = "v1.4.4-RDNA-MLFG-MFG-Universal";
         logMsg("[RDNA3-MLFG] %s Initializing (mode=%s self=%s pid=%lu exe=%s dir=%s scratchTarget=%llu B)\n",
             kBanner, g_monolithicMode ? "MONOLITHIC(amd_fidelityfx_dx12)" : "MODULAR(framegeneration)",
             selfFileName.c_str(), (unsigned long)GetCurrentProcessId(), exePath, dir.c_str(), (unsigned long long)NEW_SCRATCH_SIZE);
@@ -926,6 +926,7 @@ static void STDMETHODCALLTYPE hook_CreateUAV(
 
 // CommandList CopyBufferRegion hook for first-frame InitializerBuffer FP16 tail copy
 static void (STDMETHODCALLTYPE *g_origCopyBufferRegion)(ID3D12GraphicsCommandList*, ID3D12Resource*, UINT64, ID3D12Resource*, UINT64, UINT64) = nullptr;
+static std::atomic<ID3D12GraphicsCommandList*> g_activeCopyCl{nullptr};
 static ID3D12Resource* g_activeCopyDst = nullptr;
 static ID3D12Resource* g_activeCopySrc = nullptr;
 static bool g_didExpandCopy = false;
@@ -933,7 +934,8 @@ static bool g_didExpandCopy = false;
 static void STDMETHODCALLTYPE hook_CopyBufferRegion(
     ID3D12GraphicsCommandList* cl, ID3D12Resource* dst, UINT64 dstOff, ID3D12Resource* src, UINT64 srcOff, UINT64 numBytes)
 {
-    if (dst == g_activeCopyDst && src == g_activeCopySrc && dstOff == 0 && srcOff == 0 && numBytes == ORIG_INIT_SIZE) {
+    if (cl == g_activeCopyCl.load(std::memory_order_acquire) &&
+        dst == g_activeCopyDst && src == g_activeCopySrc && dstOff == 0 && srcOff == 0 && numBytes == ORIG_INIT_SIZE) {
         logMsg("[RDNA3-MLFG] Expanded CopyBufferRegion InitializerBuffer: %llu -> %llu B\n",
             (unsigned long long)numBytes, (unsigned long long)NEW_INIT_SIZE);
         numBytes = NEW_INIT_SIZE;
@@ -1508,6 +1510,7 @@ ffxReturnCode_t ffxDispatch(ffxContext* context, const ffxApiHeader* desc) {
             g_activeCopyDst = initDef;
             g_activeCopySrc = initUp;
             g_didExpandCopy = false;
+            g_activeCopyCl.store(cl, std::memory_order_release);
             InterlockedExchangePointer(&clvt[15], (void*)hook_CopyBufferRegion);
 
             ffxReturnCode_t rc = g_origDispatch(context, desc);
@@ -1515,6 +1518,7 @@ ffxReturnCode_t ffxDispatch(ffxContext* context, const ffxApiHeader* desc) {
                 mfg::onSlowPathFgDispatched();
             }
 
+            g_activeCopyCl.store(nullptr, std::memory_order_release);
             InterlockedExchangePointer(&clvt[15], (void*)savedCopy);
             VirtualProtect(clvt, 32 * sizeof(void*), oldP, &oldP);
 

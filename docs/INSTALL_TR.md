@@ -9,7 +9,7 @@ Bu proje **sıfır tescilli binary ve sıfır türetilmiş shader dağıtımı**
 
 ## 1. Oyuncular İçin Hızlı Kurulum (Derleyici / `g++` Gerekmez!)
 
-1. **`rdna3-rdna2-fsr4mfg-v1.4.3-release.zip`** dosyasını bilgisayarınızda bir klasöre çıkarın (ör. `C:\RDNA3-MLFG\`).
+1. **`rdna3-rdna2-fsr4mfg-v1.4.4-release.zip`** dosyasını bilgisayarınızda bir klasöre çıkarın (ör. `C:\RDNA3-MLFG\`).
 2. **İlk seferde sadece 1 kez — `setup_shaders.bat` dosyasını çalıştırın:**
    - Sisteminizdeki veya elinizdeki resmi AMD FSR **4.0.2** `amd_fidelityfx_framegeneration_dx12.dll` dosyasını otomatik bulur (veya yolunu sorar).
    - Microsoft'un açık kaynak `dxc.exe` aracını bulup (yoksa otomatik indirip) ~15 saniyede `rdna3_island.bin` + `rdna2_shaders.bin` shader paketlerini üretir.

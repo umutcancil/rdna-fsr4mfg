@@ -32,7 +32,7 @@ static constexpr uint64_t DESC_SC_NEW_DX12         = 0x00030005ULL;
 static constexpr uint64_t DESC_SC_FOR_HWND_DX12    = 0x00030006ULL;
 static constexpr uint64_t DESC_SC_NEW_CREATED_DX12 = 0x0003000AULL;
 
-static constexpr int  RING_SLOTS                 = 4;
+static constexpr int  RING_SLOTS                 = 6;
 static constexpr int  CMD_RING_SLOTS             = 32;
 static constexpr UINT MIN_REAL_SWAPCHAIN_BUFFERS = 8; // 4x = 4 presents/frame x 2 full base frames = 8 buffers (matches 3x's 6/3 = 2 depth!)
 
@@ -220,9 +220,20 @@ struct EngineState {
     // Temporary hook for IDXGIFactory2::CreateSwapChainForHwnd
     HRESULT (STDMETHODCALLTYPE *origCreateScForHwnd)(IDXGIFactory2*, IUnknown*, HWND, const DXGI_SWAP_CHAIN_DESC1*, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC*, IDXGIOutput*, IDXGISwapChain1**) = nullptr;
 
-    // Temporary per-dispatch CL hooks for pass190 multi-t execution
+    // Persistent one-time CL vtable hooks for pass190 multi-t execution (filtered STRICTLY by curDispatchCl!)
+    // CRITICAL: In multi-threaded DX12 games (e.g. Cyberpunk 2077 with 15 render worker threads), all
+    // ID3D12GraphicsCommandList instances share the same D3D12Core vtable. Never per-frame VirtualProtect,
+    // and ALWAYS verify cl == curDispatchCl so game worker threads can NEVER be hijacked into pass190!
+    struct ClVtEntry {
+        void** vt = nullptr;
+        void (STDMETHODCALLTYPE *origSetPSO)(ID3D12GraphicsCommandList*, ID3D12PipelineState*) = nullptr;
+        void (STDMETHODCALLTYPE *origDispatch)(ID3D12GraphicsCommandList*, UINT, UINT, UINT) = nullptr;
+    };
+    ClVtEntry clVts[4]{};
+    std::atomic<int> clVtCount{0};
     void (STDMETHODCALLTYPE *origSetPSO)(ID3D12GraphicsCommandList*, ID3D12PipelineState*) = nullptr;
     void (STDMETHODCALLTYPE *origDispatch)(ID3D12GraphicsCommandList*, UINT, UINT, UINT) = nullptr;
+    std::atomic<ID3D12GraphicsCommandList*> curDispatchCl{nullptr};
     ID3D12PipelineState* curClPso = nullptr;
     ID3D12Resource*      curDispatchOut = nullptr;
     int                  curDispatchMult = 2;
@@ -1091,38 +1102,95 @@ static void copyOutToExtra(ID3D12GraphicsCommandList* cl, ID3D12Resource* dst) {
 }
 
 static void STDMETHODCALLTYPE hook_MfgSetPSO(ID3D12GraphicsCommandList* cl, ID3D12PipelineState* pso) {
-    g_mfg.curClPso = pso;
-    g_mfg.origSetPSO(cl, pso);
+    if (cl == g_mfg.curDispatchCl.load(std::memory_order_acquire)) {
+        g_mfg.curClPso = pso;
+    }
+    auto psoFn = g_mfg.origSetPSO;
+    const int n = g_mfg.clVtCount.load(std::memory_order_acquire);
+    if (n > 1) {
+        void** vt = *(void***)cl;
+        for (int i = 0; i < n; ++i) {
+            if (g_mfg.clVts[i].vt == vt) { psoFn = g_mfg.clVts[i].origSetPSO; break; }
+        }
+    }
+    psoFn(cl, pso);
 }
 
 static void STDMETHODCALLTYPE hook_MfgDispatch(ID3D12GraphicsCommandList* cl, UINT gx, UINT gy, UINT gz) {
-    const auto& cp = g_mfg.activeDispatchPsos;
-    const int s = g_mfg.curDispatchSlot;
-    if (cp.psoStock190 && g_mfg.curClPso == cp.psoStock190 && g_mfg.curDispatchOut) {
-        if (g_mfg.curDispatchMult == 3 && cp.psoT33 && cp.psoT67 && g_mfg.extraRing[s][0]) {
-            g_mfg.origSetPSO(cl, cp.psoT33);
-            g_mfg.origDispatch(cl, gx, gy, gz);
-            copyOutToExtra(cl, g_mfg.extraRing[s][0]);
-            g_mfg.origSetPSO(cl, cp.psoT67);
-            g_mfg.origDispatch(cl, gx, gy, gz);
-            g_mfg.origSetPSO(cl, cp.psoStock190);
-            g_mfg.dispatchedExtra = true;
-            return;
-        } else if (g_mfg.curDispatchMult == 4 && cp.psoT25 && cp.psoT75 && g_mfg.extraRing[s][0] && g_mfg.extraRing[s][1]) {
-            g_mfg.origSetPSO(cl, cp.psoT25);
-            g_mfg.origDispatch(cl, gx, gy, gz);
-            copyOutToExtra(cl, g_mfg.extraRing[s][0]);
-            g_mfg.origSetPSO(cl, cp.psoStock190);
-            g_mfg.origDispatch(cl, gx, gy, gz);
-            copyOutToExtra(cl, g_mfg.extraRing[s][1]);
-            g_mfg.origSetPSO(cl, cp.psoT75);
-            g_mfg.origDispatch(cl, gx, gy, gz);
-            g_mfg.origSetPSO(cl, cp.psoStock190);
-            g_mfg.dispatchedExtra = true;
-            return;
+    auto dispFn = g_mfg.origDispatch;
+    auto psoFn  = g_mfg.origSetPSO;
+    const int n = g_mfg.clVtCount.load(std::memory_order_acquire);
+    if (n > 1) {
+        void** vt = *(void***)cl;
+        for (int i = 0; i < n; ++i) {
+            if (g_mfg.clVts[i].vt == vt) {
+                dispFn = g_mfg.clVts[i].origDispatch;
+                psoFn  = g_mfg.clVts[i].origSetPSO;
+                break;
+            }
         }
     }
-    g_mfg.origDispatch(cl, gx, gy, gz);
+    if (cl == g_mfg.curDispatchCl.load(std::memory_order_acquire)) {
+        const auto& cp = g_mfg.activeDispatchPsos;
+        const int s = g_mfg.curDispatchSlot;
+        if (cp.psoStock190 && g_mfg.curClPso == cp.psoStock190 && g_mfg.curDispatchOut) {
+            if (g_mfg.curDispatchMult == 3 && cp.psoT33 && cp.psoT67 && g_mfg.extraRing[s][0]) {
+                psoFn(cl, cp.psoT33);
+                dispFn(cl, gx, gy, gz);
+                copyOutToExtra(cl, g_mfg.extraRing[s][0]);
+                psoFn(cl, cp.psoT67);
+                dispFn(cl, gx, gy, gz);
+                psoFn(cl, cp.psoStock190);
+                g_mfg.dispatchedExtra = true;
+                return;
+            } else if (g_mfg.curDispatchMult == 4 && cp.psoT25 && cp.psoT75 && g_mfg.extraRing[s][0] && g_mfg.extraRing[s][1]) {
+                psoFn(cl, cp.psoT25);
+                dispFn(cl, gx, gy, gz);
+                copyOutToExtra(cl, g_mfg.extraRing[s][0]);
+                psoFn(cl, cp.psoStock190);
+                dispFn(cl, gx, gy, gz);
+                copyOutToExtra(cl, g_mfg.extraRing[s][1]);
+                psoFn(cl, cp.psoT75);
+                dispFn(cl, gx, gy, gz);
+                psoFn(cl, cp.psoStock190);
+                g_mfg.dispatchedExtra = true;
+                return;
+            }
+        }
+    }
+    dispFn(cl, gx, gy, gz);
+}
+
+static bool ensureClVtableHookedLocked(ID3D12GraphicsCommandList* cl) {
+    if (!cl) return false;
+    void** clvt = *(void***)cl;
+    if (!clvt) return false;
+    const int n = g_mfg.clVtCount.load(std::memory_order_relaxed);
+    for (int i = 0; i < n; ++i) {
+        if (g_mfg.clVts[i].vt == clvt) return true;
+    }
+    if (n >= 4) return false;
+    if (clvt[14] == (void*)hook_MfgDispatch && clvt[25] == (void*)hook_MfgSetPSO) return true;
+
+    DWORD oldP = 0;
+    if (!VirtualProtect(&clvt[14], 16 * sizeof(void*), PAGE_READWRITE, &oldP)) return false;
+    auto savedDisp = (decltype(g_mfg.origDispatch))clvt[14];
+    auto savedPso  = (decltype(g_mfg.origSetPSO))clvt[25];
+    g_mfg.clVts[n].vt           = clvt;
+    g_mfg.clVts[n].origDispatch = savedDisp;
+    g_mfg.clVts[n].origSetPSO   = savedPso;
+    if (n == 0) {
+        g_mfg.origDispatch = savedDisp;
+        g_mfg.origSetPSO   = savedPso;
+    }
+    g_mfg.clVtCount.store(n + 1, std::memory_order_release);
+    InterlockedExchangePointer(&clvt[14], (void*)hook_MfgDispatch);
+    InterlockedExchangePointer(&clvt[25], (void*)hook_MfgSetPSO);
+    VirtualProtect(&clvt[14], 16 * sizeof(void*), oldP, &oldP);
+    if (g_mfg.log) {
+        g_mfg.log("[RDNA3-MLFG] MFG: Installed thread-safe CL hook #%d (vt=%p, filtered by curDispatchCl)\n", n + 1, clvt);
+    }
+    return true;
 }
 
 // ============================================================================
@@ -1141,7 +1209,7 @@ static HRESULT handleProxyPresent(
         return g_mfg.origProxyPresent(sc, syncInterval, flags);
     };
 
-    if (g_mfg.inProxyPresent || (flags & DXGI_PRESENT_TEST) ||
+    if (sc != (IDXGISwapChain*)g_mfg.proxySC || g_mfg.inProxyPresent || (flags & DXGI_PRESENT_TEST) ||
         g_mfg.scShuttingDown.load(std::memory_order_acquire)) {
         return callOrig();
     }
@@ -1414,7 +1482,7 @@ static HRESULT handleRealPresent(
         return g_mfg.origPresent(sc, si, fl);
     };
 
-    if (g_mfg.inRealPresent || (flags & DXGI_PRESENT_TEST) ||
+    if (sc != (IDXGISwapChain*)g_mfg.realSC || g_mfg.inRealPresent || (flags & DXGI_PRESENT_TEST) ||
         g_mfg.scShuttingDown.load(std::memory_order_acquire) ||
         g_mfg.scResizing.load(std::memory_order_acquire)) {
         return callOrig(syncInterval, flags);
@@ -1938,32 +2006,26 @@ static uint32_t dispatchFrameGenMfg(
 
     const int slot = (int)(g_mfg.writeSlotSeq.fetch_add(1, std::memory_order_relaxed) % RING_SLOTS);
     g_mfg.activeDispatchPsos = it->second;
-    void** clvt = *(void***)cl;
-    DWORD oldP = 0;
-    VirtualProtect(&clvt[14], 16 * sizeof(void*), PAGE_READWRITE, &oldP);
-    auto savedDisp = (decltype(g_mfg.origDispatch))clvt[14];
-    auto savedPso  = (decltype(g_mfg.origSetPSO))clvt[25];
-    g_mfg.origDispatch = savedDisp;
-    g_mfg.origSetPSO   = savedPso;
+    const bool clHooked = ensureClVtableHookedLocked(cl);
     g_mfg.curClPso = nullptr;
     g_mfg.curDispatchOut = out0;
     g_mfg.curDispatchMult = mult;
     g_mfg.curDispatchSlot = slot;
     g_mfg.dispatchedExtra = false;
-    InterlockedExchangePointer(&clvt[14], (void*)hook_MfgDispatch);
-    InterlockedExchangePointer(&clvt[25], (void*)hook_MfgSetPSO);
+    if (clHooked) {
+        g_mfg.curDispatchCl.store(cl, std::memory_order_release);
+    }
 
     LARGE_INTEGER d0{}, d1{};
     QueryPerformanceCounter(&d0);
     uint32_t rc = origDispatch(contextPtr, desc);
     QueryPerformanceCounter(&d1);
+
+    g_mfg.curDispatchCl.store(nullptr, std::memory_order_release);
+
     if (g_mfg.qpcFreq.QuadPart > 0) {
         g_mfg.lastDispatchMs.store(1000.0 * double(d1.QuadPart - d0.QuadPart) / double(g_mfg.qpcFreq.QuadPart), std::memory_order_relaxed);
     }
-
-    InterlockedExchangePointer(&clvt[14], (void*)savedDisp);
-    InterlockedExchangePointer(&clvt[25], (void*)savedPso);
-    VirtualProtect(&clvt[14], 16 * sizeof(void*), oldP, &oldP);
 
     if (rc == 0) {
         if (g_mfg.dispatchedExtra) pushFgPair(mult, slot, mult - 2);
