@@ -1,6 +1,6 @@
 # Contributing
 
-Thank you for your interest in contributing to **rdna3-rdna2-fsr4mfg**!
+Thank you for your interest in contributing to **rdna-fsr4mfg**!
 
 ## Binary & Copyright Policy (Strict)
 
