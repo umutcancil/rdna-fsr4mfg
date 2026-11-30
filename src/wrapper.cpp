@@ -8,6 +8,7 @@
 #include <mutex>
 #include <atomic>
 #include <unordered_map>
+#include <unordered_set>
 #include <string>
 #include <vector>
 #include <algorithm>
@@ -162,6 +163,50 @@ static PFN_ffxDestroyContext g_origDestroyContext = nullptr;
 static PFN_ffxConfigure      g_origConfigure      = nullptr;
 static PFN_ffxQuery          g_origQuery          = nullptr;
 static PFN_ffxDispatch       g_origDispatch       = nullptr;
+
+// Universal Monolithic Mode (when deployed as amd_fidelityfx_dx12.dll):
+// Routes Upscaler (0x0001xxxx) & other effects to game's original amd_fidelityfx_dx12.dll.old,
+// while routing FrameGen (0x0002xxxx) & SwapChain (0x0003xxxx) to our FSR 4.0.2 MLFG + MFG core!
+static bool    g_monolithicMode = false;
+static HMODULE g_hostDll        = nullptr;
+static PFN_ffxCreateContext  g_hostCreateContext  = nullptr;
+static PFN_ffxDestroyContext g_hostDestroyContext = nullptr;
+static PFN_ffxConfigure      g_hostConfigure      = nullptr;
+static PFN_ffxQuery          g_hostQuery          = nullptr;
+static PFN_ffxDispatch       g_hostDispatch       = nullptr;
+static std::mutex g_routeMtx;
+static std::unordered_set<ffxContext> g_fgManagedContexts;
+
+static bool isFgOrSwapChainType(uint64_t type) {
+    uint32_t eff = (uint32_t)(type & 0x00FF0000ULL);
+    return (eff == 0x00020000u || eff == 0x00030000u);
+}
+
+static bool isFgOrSwapChainChain(const ffxApiHeader* head) {
+    for (const auto* p = head; p != nullptr; p = p->pNext) {
+        if (isFgOrSwapChainType(p->type)) return true;
+    }
+    return false;
+}
+
+static void registerFgContext(ffxContext ctx) {
+    if (!ctx) return;
+    std::lock_guard<std::mutex> lk(g_routeMtx);
+    g_fgManagedContexts.insert(ctx);
+}
+
+static bool unregisterFgContext(ffxContext ctx) {
+    if (!ctx) return false;
+    std::lock_guard<std::mutex> lk(g_routeMtx);
+    return g_fgManagedContexts.erase(ctx) > 0;
+}
+
+static bool isFgContext(ffxContext* ctxPtr) {
+    if (!ctxPtr || !*ctxPtr) return false;
+    std::lock_guard<std::mutex> lk(g_routeMtx);
+    return g_fgManagedContexts.find(*ctxPtr) != g_fgManagedContexts.end();
+}
+
 static std::once_flag g_initOnce;
 
 // Official AMD FSR 4.0.2 amd_fidelityfx_framegeneration_dx12.dll SHA-256
@@ -404,10 +449,20 @@ static void ensureLoaded() {
         initFp8Lut();
         char path[MAX_PATH] = {};
         GetModuleFileNameA(g_selfMod, path, MAX_PATH);
-        std::string dir(path);
+        std::string fullSelf(path);
+        std::string dir(fullSelf);
+        std::string selfFileName(fullSelf);
         auto slash = dir.find_last_of("\\/");
-        if (slash != std::string::npos) dir = dir.substr(0, slash + 1);
-        else dir.clear();
+        if (slash != std::string::npos) {
+            selfFileName = fullSelf.substr(slash + 1);
+            dir = fullSelf.substr(0, slash + 1);
+        } else {
+            dir.clear();
+        }
+        // Detect Monolithic FFX mode when deployed as amd_fidelityfx_dx12.dll (single-DLL games!)
+        if (_stricmp(selfFileName.c_str(), "amd_fidelityfx_dx12.dll") == 0) {
+            g_monolithicMode = true;
+        }
 
         std::string iniPath = dir + "rdna3_mlfg.ini";
         g_dllDir = dir;
@@ -468,28 +523,63 @@ static void ensureLoaded() {
 
         char exePath[MAX_PATH] = {};
         GetModuleFileNameA(nullptr, exePath, MAX_PATH);
-        const char* kBanner = "v1.4.1-RDNA-MLFG-MFG";
-        logMsg("[RDNA3-MLFG] %s Initializing (pid=%lu exe=%s dir=%s scratchTarget=%llu B)\n",
-            kBanner, (unsigned long)GetCurrentProcessId(), exePath, dir.c_str(), (unsigned long long)NEW_SCRATCH_SIZE);
+        const char* kBanner = "v1.4.3-RDNA-MLFG-MFG-Universal";
+        logMsg("[RDNA3-MLFG] %s Initializing (mode=%s self=%s pid=%lu exe=%s dir=%s scratchTarget=%llu B)\n",
+            kBanner, g_monolithicMode ? "MONOLITHIC(amd_fidelityfx_dx12)" : "MODULAR(framegeneration)",
+            selfFileName.c_str(), (unsigned long)GetCurrentProcessId(), exePath, dir.c_str(), (unsigned long long)NEW_SCRATCH_SIZE);
         logMsg("[RDNA3-MLFG] Config: FrameGenMultiplier=%dx AutoVrrCap=%d ForceSyncPacing=%d TargetBaseFps=%d EnablePacingStats=%d DebugPacingLines=%d ForceRDNA2=%d AllowAbove4K=%d DisableLog=%d (ini=%s)\n",
             g_cfgFrameGenMultiplier, (int)g_cfgAutoVrrCap, (int)g_cfgForceSync, g_cfgTargetBaseFps, (int)g_cfgEnablePacingStats, (int)g_cfgDebugPacingLines,
             (int)g_cfgForceRdna2, (int)g_cfgAllowAbove4K, (int)g_cfgDisableLog, iniPath.c_str());
 
-        const char* kCoreNames[] = {
-            "amd_fidelityfx_framegeneration_dx12.dll.old",
-            "amd_fidelityfx_framegeneration_dx12_orig.dll"
-        };
+        // In Monolithic mode (amd_fidelityfx_dx12.dll), load the game's original monolithic DLL for Upscaler & non-FG effects
+        if (g_monolithicMode) {
+            const char* kHostNames[] = {
+                "amd_fidelityfx_dx12.dll.old",
+                "amd_fidelityfx_dx12_orig.dll"
+            };
+            for (const char* hname : kHostNames) {
+                std::string hostPath = dir + hname;
+                HMODULE hHost = LoadLibraryA(hostPath.c_str());
+                if (hHost) {
+                    g_hostDll            = hHost;
+                    g_hostCreateContext  = (PFN_ffxCreateContext) GetProcAddress(hHost, "ffxCreateContext");
+                    g_hostDestroyContext = (PFN_ffxDestroyContext)GetProcAddress(hHost, "ffxDestroyContext");
+                    g_hostConfigure      = (PFN_ffxConfigure)     GetProcAddress(hHost, "ffxConfigure");
+                    g_hostQuery          = (PFN_ffxQuery)         GetProcAddress(hHost, "ffxQuery");
+                    g_hostDispatch       = (PFN_ffxDispatch)      GetProcAddress(hHost, "ffxDispatch");
+                    logMsg("[RDNA3-MLFG] Monolithic host DLL loaded '%s' -> %p (exports=%d)\n",
+                        hname, g_hostDll,
+                        (g_hostCreateContext && g_hostDestroyContext && g_hostConfigure && g_hostQuery && g_hostDispatch) ? 1 : 0);
+                    break;
+                }
+            }
+            if (!g_hostDll) {
+                logMsg("[RDNA3-MLFG] WARNING: Monolithic mode active but 'amd_fidelityfx_dx12.dll.old' not found in %s! Upscaler calls will fail unless original DLL is backed up as .dll.old.\n", dir.c_str());
+            }
+        }
+
+        // Locate official AMD FSR 4.0.2 Frame Generation core DLL:
+        // 1) Local game dir (.dll.old / _orig.dll / fsr402_core.dll)
+        // 2) Global shared cache (%LOCALAPPDATA%\RDNA3-MLFG\fsr402_core.dll) -> works even if game shipped with FSR 4.0.1 / 3.1.x or single amd_fidelityfx_dx12.dll!
+        std::vector<std::string> coreCandidates;
+        coreCandidates.push_back(dir + "amd_fidelityfx_framegeneration_dx12.dll.old");
+        coreCandidates.push_back(dir + "amd_fidelityfx_framegeneration_dx12_orig.dll");
+        coreCandidates.push_back(dir + "fsr402_core.dll");
+        if (!g_localDir.empty()) {
+            coreCandidates.push_back(g_localDir + "\\fsr402_core.dll");
+            coreCandidates.push_back(g_localDir + "\\amd_fidelityfx_framegeneration_dx12.dll.old");
+        }
+
         HMODULE fallbackOrig = nullptr;
         std::string fallbackName;
-        for (const char* cname : kCoreNames) {
-            std::string origPath = dir + cname;
+        for (const std::string& origPath : coreCandidates) {
             HMODULE extOrig = LoadLibraryA(origPath.c_str());
             if (!extOrig) continue;
             char shaHex[65] = {};
             if (computeFileSha256Hex(origPath, shaHex)) {
                 bool hashMatch = (_stricmp(shaHex, kExpectedOrigSha256) == 0);
-                logMsg("[RDNA3-MLFG] External %s SHA-256: %s (%s)\n",
-                    cname, shaHex, hashMatch ? "VERIFIED Official AMD FSR 4.0.2" : "UNVERIFIED hash - checking gate bytes");
+                logMsg("[RDNA3-MLFG] Candidate '%s' SHA-256: %s (%s)\n",
+                    origPath.c_str(), shaHex, hashMatch ? "VERIFIED Official AMD FSR 4.0.2" : "UNVERIFIED hash - checking gate bytes");
             }
             size_t imgSz = getModuleImageSize(extOrig);
             bool is402 = false;
@@ -502,13 +592,13 @@ static void ensureLoaded() {
             if (is402) {
                 g_origDll = extOrig;
                 g_isFsr402Core = true;
-                logMsg("[RDNA3-MLFG] Using external FSR 4.0.2 core '%s' -> %p\n", cname, g_origDll);
+                logMsg("[RDNA3-MLFG] Using official FSR 4.0.2 core '%s' -> %p\n", origPath.c_str(), g_origDll);
                 break;
             } else {
-                logMsg("[RDNA3-MLFG] WARNING: '%s' is NOT AMD FSR 4.0.2 (imgSz=0x%zX, gate mismatch)!\n", cname, imgSz);
+                logMsg("[RDNA3-MLFG] NOTE: '%s' is NOT AMD FSR 4.0.2 (imgSz=0x%zX, likely FSR 4.0.1/3.1.x) — continuing search for FSR 4.0.2 core...\n", origPath.c_str(), imgSz);
                 if (!fallbackOrig && GetProcAddress(extOrig, "ffxCreateContext")) {
                     fallbackOrig = extOrig;
-                    fallbackName = cname;
+                    fallbackName = origPath;
                 } else {
                     FreeLibrary(extOrig);
                 }
@@ -517,13 +607,18 @@ static void ensureLoaded() {
         if (!g_origDll && fallbackOrig) {
             g_origDll = fallbackOrig;
             g_isFsr402Core = false;
-            logMsg("[RDNA3-MLFG] SAFE PASSTHROUGH MODE: Forwarding calls to non-4.0.2 '%s' (no crash). Replace it with official AMD FSR 4.0.2 (4.0.2.4555) to enable RDNA 3/2 MLFG + 2x/3x/4x MFG!\n", fallbackName.c_str());
+            logMsg("[RDNA3-MLFG] SAFE PASSTHROUGH MODE: No FSR 4.0.2 core found; forwarding FG to '%s'. Run setup_shaders.bat once with official AMD FSR 4.0.2 (4.0.2.4555) to cache fsr402_core.dll globally!\n", fallbackName.c_str());
         } else if (fallbackOrig) {
             FreeLibrary(fallbackOrig);
         }
+        if (!g_origDll && g_monolithicMode && g_hostDll) {
+            g_origDll = g_hostDll;
+            g_isFsr402Core = false;
+            logMsg("[RDNA3-MLFG] SAFE PASSTHROUGH MODE (Monolithic): No FSR 4.0.2 core found; forwarding ALL calls to '%s'. Run setup_shaders.bat once with FSR 4.0.2 to enable MLFG + MFG!\n", "amd_fidelityfx_dx12.dll.old");
+        }
         if (!g_origDll) {
             logMsg("[RDNA3-MLFG] ERROR: Missing official AMD FSR 4.0.2 core DLL!\n");
-            logMsg("[RDNA3-MLFG] Rename official AMD FSR 4.0.2 'amd_fidelityfx_framegeneration_dx12.dll' to 'amd_fidelityfx_framegeneration_dx12.dll.old' (or '_orig.dll') in: %s\n", dir.c_str());
+            logMsg("[RDNA3-MLFG] Run setup_shaders.bat once with official AMD FSR 4.0.2 (4.0.2.4555) to cache it in %%LOCALAPPDATA%%\\RDNA3-MLFG\\fsr402_core.dll, or place it as 'fsr402_core.dll' / '.dll.old' in: %s\n", dir.c_str());
             return;
         }
 
@@ -1015,12 +1110,56 @@ static void logDescChain(const char* apiName, const ffxApiHeader* head) {
     logMsg("[RDNA3-MLFG] %s desc=[%s]\n", apiName, s.c_str());
 }
 
+static ffxReturnCode_t callOrigCreateContextUpgrade(ffxContext* context, ffxApiHeader* desc, const void* memCb) {
+    ffxReturnCode_t rc = g_origCreateContext(context, desc, memCb);
+    if (rc != 4 || !desc) return rc; // 4 = FFX_API_RETURN_NO_PROVIDER
+
+    // Game may have pinned an older FSR FG versionId (e.g. FSR 4.0.1 / 3.1.4 / 3.1.5) via FFX_API_DESC_TYPE_OVERRIDE_VERSION (5).
+    // Temporarily unlink the override node and retry with FSR 4.0.2 default provider, then restore the caller's linked list intact!
+    ffxApiHeader* prev = nullptr;
+    ffxApiHeader* cur  = desc;
+    while (cur && cur->type != 5ULL) {
+        prev = cur;
+        cur  = cur->pNext;
+    }
+    if (!cur) return rc;
+    uint64_t oldVer = ((const FfxOverrideVersionDesc*)cur)->versionId;
+    if (oldVer == 0xF600000000C01006ULL) return rc; // respect explicit 3.1.6
+
+    ffxApiHeader* retryHead = desc;
+    if (prev) prev->pNext = cur->pNext;
+    else      retryHead   = cur->pNext;
+
+    if (retryHead) {
+        logMsg("[RDNA3-MLFG] Legacy versionId=0x%016llX returned NO_PROVIDER -> auto-upgrading to FSR 4.0.2 MLFG!\n",
+            (unsigned long long)oldVer);
+        rc = g_origCreateContext(context, retryHead, memCb);
+    }
+
+    if (prev) prev->pNext = cur;
+    return rc;
+}
+
 extern "C" {
 
 ffxReturnCode_t ffxCreateContext(ffxContext* context, ffxApiHeader* desc, const void* memCb) {
     ensureLoaded();
+
+    // Monolithic single-DLL mode (amd_fidelityfx_dx12.dll): route non-FG effects (e.g. Upscaler 0x0001xxxx) to game's original DLL!
+    if (g_monolithicMode && !isFgOrSwapChainChain(desc)) {
+        if (!g_hostCreateContext) return 1;
+        ffxReturnCode_t rc = g_hostCreateContext(context, desc, memCb);
+        logMsg("[RDNA3-MLFG] ffxCreateContext (Monolithic Host passthrough) rc=%u ctx=%p\n",
+            rc, context ? *context : nullptr);
+        return rc;
+    }
+
     if (!g_origCreateContext) return 1;
-    if (!g_isFsr402Core) return g_origCreateContext(context, desc, memCb);
+    if (!g_isFsr402Core) {
+        ffxReturnCode_t rc = g_origCreateContext(context, desc, memCb);
+        if (rc == 0 && g_monolithicMode && context && *context) registerFgContext(*context);
+        return rc;
+    }
 
     logDescChain("ffxCreateContext", desc);
 
@@ -1029,12 +1168,14 @@ ffxReturnCode_t ffxCreateContext(ffxContext* context, ffxApiHeader* desc, const 
     if (!dev || !fgDesc) {
         uint32_t scRc = 0;
         if (mfg::tryHandleSwapChainCreate(context, desc, memCb,
-                (uint32_t(*)(void*, void*, const void*))g_origCreateContext, scRc)) {
+                (uint32_t(*)(void*, void*, const void*))callOrigCreateContextUpgrade, scRc)) {
+            if (scRc == 0 && g_monolithicMode && context && *context) registerFgContext(*context);
             logMsg("[RDNA3-MLFG] ffxCreateContext (SwapChain MFG hook) rc=%u ctx=%p\n",
                 scRc, context ? *context : nullptr);
             return scRc;
         }
-        ffxReturnCode_t rc = g_origCreateContext(context, desc, memCb);
+        ffxReturnCode_t rc = callOrigCreateContextUpgrade(context, desc, memCb);
+        if (rc == 0 && g_monolithicMode && context && *context) registerFgContext(*context);
         logMsg("[RDNA3-MLFG] ffxCreateContext (passthrough, dev=%p) rc=%u ctx=%p\n",
             dev, rc, context ? *context : nullptr);
         return rc;
@@ -1051,7 +1192,9 @@ ffxReturnCode_t ffxCreateContext(ffxContext* context, ffxApiHeader* desc, const 
     if ((dispW > 3840u || dispH > 2160u) && !g_cfgAllowAbove4K) {
         if (isExplicit316) {
             logMsg("[RDNA3-MLFG] Resolution %ux%u (>4K) with explicit FSR 3.1.6 -> passthrough OK\n", dispW, dispH);
-            return g_origCreateContext(context, desc, memCb);
+            ffxReturnCode_t rc = g_origCreateContext(context, desc, memCb);
+            if (rc == 0 && g_monolithicMode && context && *context) registerFgContext(*context);
+            return rc;
         }
         if (reqVer == 0ULL) {
             // Game did not pin a version: seamlessly fall back to built-in FSR 3.1.6 instead of crashing on mlfi_8k!
@@ -1062,6 +1205,7 @@ ffxReturnCode_t ffxCreateContext(ffxContext* context, ffxApiHeader* desc, const 
             tail->pNext = &fbOv.header;
             ffxReturnCode_t rc = g_origCreateContext(context, desc, memCb);
             tail->pNext = nullptr;
+            if (rc == 0 && g_monolithicMode && context && *context) registerFgContext(*context);
             logMsg("[RDNA3-MLFG] >4K FSR 3.1.6 auto-fallback rc=%u ctx=%p\n", rc, context ? *context : nullptr);
             return rc;
         }
@@ -1073,6 +1217,7 @@ ffxReturnCode_t ffxCreateContext(ffxContext* context, ffxApiHeader* desc, const 
     if (isExplicit316) {
         // Explicit FSR 3.1.6 request needs zero MLFG shader hooks
         ffxReturnCode_t rc = g_origCreateContext(context, desc, memCb);
+        if (rc == 0 && g_monolithicMode && context && *context) registerFgContext(*context);
         logMsg("[RDNA3-MLFG] ffxCreateContext (explicit FSR 3.1.6 passthrough, %ux%u) rc=%u ctx=%p\n",
             dispW, dispH, rc, context ? *context : nullptr);
         return rc;
@@ -1131,9 +1276,10 @@ ffxReturnCode_t ffxCreateContext(ffxContext* context, ffxApiHeader* desc, const 
 
     mfg::beginCreateContextPsos();
     g_inCreateContext = true;
-    ffxReturnCode_t rc = g_origCreateContext(context, desc, memCb);
+    ffxReturnCode_t rc = callOrigCreateContextUpgrade(context, desc, memCb);
     g_inCreateContext = false;
     mfg::commitCreateContextPsos((rc == 0 && context) ? *context : nullptr);
+    if (rc == 0 && g_monolithicMode && context && *context) registerFgContext(*context);
 
     // Restore THIS device's exact original vtable entries immediately!
     InterlockedExchangePointer(&vt[11], (void*)savedPSO);
@@ -1177,6 +1323,10 @@ ffxReturnCode_t ffxCreateContext(ffxContext* context, ffxApiHeader* desc, const 
 
 ffxReturnCode_t ffxDestroyContext(ffxContext* context, const void* memCb) {
     ensureLoaded();
+    if (g_monolithicMode && (!context || !*context || !unregisterFgContext(*context))) {
+        if (!g_hostDestroyContext) return 1;
+        return g_hostDestroyContext(context, memCb);
+    }
     if (!g_origDestroyContext) return 1;
     if (!g_isFsr402Core) return g_origDestroyContext(context, memCb);
     if (g_cfgEnablePacingStats) {
@@ -1213,6 +1363,21 @@ static int g_cfgLogCount = 0;
 
 ffxReturnCode_t ffxConfigure(ffxContext* context, const ffxApiHeader* desc) {
     ensureLoaded();
+    if (g_monolithicMode) {
+        if (desc && desc->type == 7ULL) { // FFX_API_CONFIGURE_DESC_TYPE_GLOBALDEBUG
+            uint64_t effId = *(const uint64_t*)((const uint8_t*)desc + 16);
+            if (effId == 0ULL) {
+                ffxReturnCode_t r1 = g_hostConfigure ? g_hostConfigure(context, desc) : 0;
+                if (g_origConfigure && g_origDll != g_hostDll) g_origConfigure(context, desc);
+                return r1;
+            }
+            if (!isFgOrSwapChainType(effId)) {
+                return g_hostConfigure ? g_hostConfigure(context, desc) : 1;
+            }
+        } else if (!isFgOrSwapChainChain(desc) && !isFgContext(context)) {
+            return g_hostConfigure ? g_hostConfigure(context, desc) : 1;
+        }
+    }
     if (!g_origConfigure) return 1;
     if (!g_isFsr402Core) return g_origConfigure(context, desc);
     const int forceSync = g_cfgForceSync ? 1 : 0;
@@ -1250,6 +1415,20 @@ ffxReturnCode_t ffxConfigure(ffxContext* context, const ffxApiHeader* desc) {
 
 ffxReturnCode_t ffxQuery(ffxContext* context, ffxApiHeader* desc) {
     ensureLoaded();
+    if (g_monolithicMode) {
+        bool routeToFg = false;
+        if (desc && desc->type == 0x00000004ULL) { // ffxQueryDescGetVersions
+            uint64_t createType = *(const uint64_t*)((const uint8_t*)desc + 16);
+            routeToFg = isFgOrSwapChainType(createType);
+        } else if (desc && desc->type == 0x00000006ULL) { // ffxQueryGetProviderVersion
+            routeToFg = isFgContext(context);
+        } else {
+            routeToFg = isFgOrSwapChainChain(desc) || isFgContext(context);
+        }
+        if (!routeToFg) {
+            return g_hostQuery ? g_hostQuery(context, desc) : 1;
+        }
+    }
     if (!g_origQuery) return 1;
     ffxReturnCode_t rc = g_origQuery(context, desc);
     if (g_queryLogCount < 12) {
@@ -1277,6 +1456,12 @@ ffxReturnCode_t ffxQuery(ffxContext* context, ffxApiHeader* desc) {
 }
 
 ffxReturnCode_t ffxDispatch(ffxContext* context, const ffxApiHeader* desc) {
+    // Fast lock-free routing for Monolithic mode non-FG dispatches (e.g. Upscaler 0x0001xxxx)
+    if (g_monolithicMode && desc && !isFgOrSwapChainType(desc->type)) {
+        if (g_hostDispatch) return g_hostDispatch(context, desc);
+        ensureLoaded();
+        return g_hostDispatch ? g_hostDispatch(context, desc) : 1;
+    }
     if (g_origDispatch && !g_isFsr402Core) return g_origDispatch(context, desc);
     // Lock-free hot path once InitializerBuffer FP16 tail is uploaded (zero mutex at 2x!)
     if (g_origDispatch && g_pendingTailUploads.load(std::memory_order_acquire) == 0) {
@@ -1288,6 +1473,9 @@ ffxReturnCode_t ffxDispatch(ffxContext* context, const ffxApiHeader* desc) {
         return g_origDispatch(context, desc);
     }
     ensureLoaded();
+    if (g_monolithicMode && !isFgOrSwapChainChain(desc) && !isFgContext(context)) {
+        return g_hostDispatch ? g_hostDispatch(context, desc) : 1;
+    }
     if (!g_origDispatch) return 1;
     if (!g_isFsr402Core) return g_origDispatch(context, desc);
 

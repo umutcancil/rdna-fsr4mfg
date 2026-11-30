@@ -9,17 +9,23 @@ Bu proje **sıfır tescilli binary ve sıfır türetilmiş shader dağıtımı**
 
 ## 1. Oyuncular İçin Hızlı Kurulum (Derleyici / `g++` Gerekmez!)
 
-1. **GitHub Releases** sayfasından en son **`rdna3-rdna2-fsr4mfg-v1.3.0-release.zip`** dosyasını indirin.
-2. Oyunun `amd_fidelityfx_framegeneration_dx12.dll` dosyasının bulunduğu klasörü açın (ör. `bin64\`) ve elinizdeki resmi AMD FSR 4.0.2 DLL'inin sonuna `.old` ekleyin:
-   ```text
-   amd_fidelityfx_framegeneration_dx12.dll  -->  amd_fidelityfx_framegeneration_dx12.dll.old
-   ```
-   *(Not: Eski `amd_fidelityfx_framegeneration_dx12_orig.dll` adlandırması da desteklenir.)*
-3. İndirdiğiniz ZIP içindeki tüm dosyaları (`amd_fidelityfx_framegeneration_dx12.dll`, `rdna3_mlfg.ini`, `setup_shaders.bat`, `setup_shaders.ps1` ve `tools_bin\` klasörü) aynı klasöre çıkarın.
-4. **`setup_shaders.bat`** dosyasına bir kez **çift tıklayın**:
-   - Sisteminizde Microsoft'un açık kaynak `dxc.exe` aracı yoksa otomatik indirir ve ~15 saniyede kendi bilgisayarınızda `rdna3_island.bin` + `rdna2_shaders.bin` paketlerini oluşturur.
-   - Paketler ayrıca `%LOCALAPPDATA%\RDNA3-MLFG\` içine önbelleklenir — yani `setup_shaders.bat` aracını bilgisayarınızda **sadece 1 kez** çalıştırmanız tüm oyunlar için yeterlidir!
-5. Oyunu açın, ayarlardan **FSR Frame Generation**'ı aktif edin ve oyun içinde **`Home`** tuşuna basın.
+1. **`rdna3-rdna2-fsr4mfg-v1.4.3-release.zip`** dosyasını bilgisayarınızda bir klasöre çıkarın (ör. `C:\RDNA3-MLFG\`).
+2. **İlk seferde sadece 1 kez — `setup_shaders.bat` dosyasını çalıştırın:**
+   - Sisteminizdeki veya elinizdeki resmi AMD FSR **4.0.2** `amd_fidelityfx_framegeneration_dx12.dll` dosyasını otomatik bulur (veya yolunu sorar).
+   - Microsoft'un açık kaynak `dxc.exe` aracını bulup (yoksa otomatik indirip) ~15 saniyede `rdna3_island.bin` + `rdna2_shaders.bin` shader paketlerini üretir.
+   - Hem shader paketlerini hem de resmi FSR 4.0.2 çekirdeğini (`fsr402_core.dll`) `%LOCALAPPDATA%\RDNA3-MLFG\` önbelleğine kopyalar — bu sayede bu adımı bilgisayarınızda **yalnızca 1 kez** yapmanız tüm oyunlar için yeterlidir!
+3. **Herhangi bir oyuna tek tıkla kurulum — `install_game.bat`:**
+   - Oyun klasörünü doğrudan **`install_game.bat`** üzerine sürükleyip bırakın (veya çift tıklayıp oyun klasörünü seçin).
+   - Kurucu oyun klasöründe (3 alt klasör derinliğine kadar) aşağıdaki tüm yapıları otomatik algılar, orijinal DLL'i `.dll.old` olarak yedekler ve doğru isimle proxy DLL'imizi kurar:
+     - **Modüler FSR FG (`amd_fidelityfx_framegeneration_dx12.dll`)** — Sürümü `4.0.2`, `4.0.1` veya `3.1.x` olsa bile otomatik olarak önbellekteki FSR `4.0.2` MLFG'ye yükseltir.
+     - **Tek DLL'li (Monolithic) FSR (`amd_fidelityfx_dx12.dll`)** — Upscaler isteklerini oyunun orijinal `amd_fidelityfx_dx12.dll.old` dosyasına yönlendirirken Frame Generation + SwapChain isteklerini FSR `4.0.2` MLFG + MFG motorumuza geçirir.
+     - **FFX Loader (`amd_fidelityfx_loader_dx12.dll`)** — Yanına doğru FG proxy DLL'ini kurar.
+   - Kaldırmak için: `powershell -ExecutionPolicy Bypass -File .\install_game.ps1 -GameDir "<oyun_klasörü>" -Uninstall`
+4. Oyunu açın, ayarlardan **FSR Frame Generation**'ı aktif edin ve oyun içinde **`Home`** tuşuna basın.
+
+### Manuel Kurulum (İsteğe Bağlı)
+- **Ayrı FG DLL'li oyunlar:** Orijinal `amd_fidelityfx_framegeneration_dx12.dll` → `.dll.old` yapın; bizim `amd_fidelityfx_framegeneration_dx12.dll` ve `rdna3_mlfg.ini` dosyalarını yanına kopyalayın.
+- **Tek DLL'li oyunlar (`amd_fidelityfx_dx12.dll`):** Orijinal `amd_fidelityfx_dx12.dll` → `amd_fidelityfx_dx12.dll.old` yapın; bizim `amd_fidelityfx_framegeneration_dx12.dll` dosyamızı **`amd_fidelityfx_dx12.dll`** adıyla ve `rdna3_mlfg.ini` ile birlikte oyun `.exe` klasörüne kopyalayın.
 
 ---
 

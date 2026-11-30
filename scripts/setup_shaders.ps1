@@ -20,13 +20,17 @@ param(
 $ErrorActionPreference = "Stop"
 $ScriptDir = $PSScriptRoot
 
-# 1. Locate user's official AMD FSR 4.0.2 DLL (.dll.old or _orig.dll)
+# 1. Locate user's official AMD FSR 4.0.2 DLL (.dll.old, _orig.dll, fsr402_core.dll, or global cache)
+$LocalCache = Join-Path $env:LOCALAPPDATA "RDNA3-MLFG"
 if (!$OrigDll) {
     $candidates = @(
         (Join-Path $ScriptDir "amd_fidelityfx_framegeneration_dx12.dll.old"),
         (Join-Path $ScriptDir "amd_fidelityfx_framegeneration_dx12_orig.dll"),
+        (Join-Path $ScriptDir "fsr402_core.dll"),
         (Join-Path (Get-Location).Path "amd_fidelityfx_framegeneration_dx12.dll.old"),
-        (Join-Path (Get-Location).Path "amd_fidelityfx_framegeneration_dx12_orig.dll")
+        (Join-Path (Get-Location).Path "amd_fidelityfx_framegeneration_dx12_orig.dll"),
+        (Join-Path (Get-Location).Path "fsr402_core.dll"),
+        (Join-Path $LocalCache "fsr402_core.dll")
     )
     foreach ($c in $candidates) {
         if (Test-Path $c) { $OrigDll = $c; break }
@@ -34,9 +38,11 @@ if (!$OrigDll) {
 }
 if (!$OrigDll -or !(Test-Path $OrigDll)) {
     Write-Host "Official AMD FSR 4.0.2 DLL not found automatically." -ForegroundColor Yellow
-    Write-Host "Please rename your official 'amd_fidelityfx_framegeneration_dx12.dll' to" -ForegroundColor Yellow
-    Write-Host "  amd_fidelityfx_framegeneration_dx12.dll.old" -ForegroundColor Cyan
-    Write-Host "in this folder, or drag-and-drop it onto setup_shaders.bat." -ForegroundColor Yellow
+    Write-Host "Please drag-and-drop your official AMD FSR 4.0.2 (4.0.2.4555)" -ForegroundColor Yellow
+    Write-Host "  'amd_fidelityfx_framegeneration_dx12.dll' onto setup_shaders.bat," -ForegroundColor Cyan
+    Write-Host "or rename it to 'amd_fidelityfx_framegeneration_dx12.dll.old' in this folder." -ForegroundColor Yellow
+    Write-Host "Note: You only need to do this ONCE on your PC; it will be cached globally in:" -ForegroundColor Gray
+    Write-Host "  $LocalCache\fsr402_core.dll" -ForegroundColor Gray
     exit 1
 }
 $OrigDllAbs = (Resolve-Path $OrigDll).Path
@@ -217,14 +223,21 @@ try {
     $r2Out = Join-Path $TargetDir "rdna2_shaders.bin"
     Invoke-Checked (Join-Path $ToolsDir "pack_rdna2.exe") @($R2Dir, $IslandDir, $r2Out)
 
-    Write-Host "[4/4] Caching shader packs in $LocalCache (shared across all games)..." -ForegroundColor Cyan
+    Write-Host "[4/4] Caching shader packs & FSR 4.0.2 core DLL in $LocalCache (shared across ALL games)..." -ForegroundColor Cyan
     if (!$NoCacheCopy) {
-        Copy-Item $r3Out (Join-Path $LocalCache "rdna3_island.bin") -Force
-        Copy-Item $r2Out (Join-Path $LocalCache "rdna2_shaders.bin") -Force
+        $r3Cache   = Join-Path $LocalCache "rdna3_island.bin"
+        $r2Cache   = Join-Path $LocalCache "rdna2_shaders.bin"
+        $coreCache = Join-Path $LocalCache "fsr402_core.dll"
+        if ([IO.Path]::GetFullPath($r3Out) -ne [IO.Path]::GetFullPath($r3Cache)) { Copy-Item $r3Out $r3Cache -Force }
+        if ([IO.Path]::GetFullPath($r2Out) -ne [IO.Path]::GetFullPath($r2Cache)) { Copy-Item $r2Out $r2Cache -Force }
+        if ([IO.Path]::GetFullPath($OrigDllAbs) -ne [IO.Path]::GetFullPath($coreCache)) { Copy-Item $OrigDllAbs $coreCache -Force }
     }
-    Write-Host "SUCCESS! Local shader packs ready:" -ForegroundColor Green
+    Write-Host "SUCCESS! Local shader packs & global FSR 4.0.2 core ready:" -ForegroundColor Green
     Write-Host "  - $r3Out" -ForegroundColor Green
     Write-Host "  - $r2Out" -ForegroundColor Green
+    if (!$NoCacheCopy) {
+        Write-Host "  - $(Join-Path $LocalCache 'fsr402_core.dll') (enables FSR 4.0.1/3.1.x & single-DLL games!)" -ForegroundColor Green
+    }
 } finally {
     if (Test-Path $WorkDir) { Remove-Item $WorkDir -Recurse -Force -ErrorAction SilentlyContinue }
 }

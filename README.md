@@ -21,6 +21,7 @@ An open-source DirectX 12 runtime wrapper, local shader transpilation pipeline, 
 | **Uniform `1/N` Frame Pacing** | Runtime patch across all **5/5** compiled SwapChain pacer copies in FSR 4.0.2 (`2×: 1/2+1/2`, `3×: 1/3+2/3`, `4×: 1/4+3/4`) plus zero-stall instant 10-frame ring reset on mode changes. |
 | **AMD Anti-Lag 2 Interop** | Tags extra `G1`/`G2` interpolated presents using AMD's SwapChain PrivateData interface (`INTERPOLATED 0x0C`) so Anti-Lag 2 maintains exact `1:1` real-frame accounting in `3×/4×` modes. |
 | **Zero-Dependency DX12 Overlay** | Built-in CS 6.6 compute overlay (`Home` key) with live FPS, base/output frametime, jitter telemetry, SDR/HDR10/scRGB transfer encoding, and instant INI auto-save. |
+| **Universal Game Compatibility (v1.4.3)** | Works with games shipping FSR `4.0.1` / `3.1.x` FG DLLs (auto-upgrades via global `fsr402_core.dll` cache & legacy `OVERRIDE_VERSION` fallback), single-DLL monolithic `amd_fidelityfx_dx12.dll` games, and all DX12 SwapChain creation paths (`WRAP_DX12` e.g. Cyberpunk 2077, `NEW_DX12`, `FOR_HWND_DX12`), with 1-click `install_game.bat`. |
 | **Windows 10 & 11 + Safe Guards** | Unlocks Windows 10 support, verifies `_orig.dll` via `bcrypt.dll` SHA-256, and includes a clean `>4K` fallback guard and safe SwapChain teardown. |
 
 ---
@@ -60,17 +61,14 @@ For RX 7800 XT 1440p benchmarks comparing FSR 4.0.2 MLFG vs FSR 3.1.6, see [docs
 
 ## Quick Installation (Players — No Compiler Required!)
 
-1. Download the latest **`rdna3-rdna2-fsr4mfg-v1.3.0-release.zip`** from **GitHub Releases**.
-2. Open your game's DX12 FidelityFX Frame Generation DLL folder (e.g. `bin64\`) and rename your official AMD FSR 4.0.2 core DLL:
-   ```text
-   amd_fidelityfx_framegeneration_dx12.dll  -->  amd_fidelityfx_framegeneration_dx12.dll.old
-   ```
-   *(Alternatively `amd_fidelityfx_framegeneration_dx12_orig.dll` is also supported.)*
-3. Extract the release ZIP into the same folder (placing our `amd_fidelityfx_framegeneration_dx12.dll`, `rdna3_mlfg.ini`, `setup_shaders.bat`, `setup_shaders.ps1`, and `tools_bin\` next to `.dll.old`).
-4. Double-click **`setup_shaders.bat`** once:
-   - It automatically locates Microsoft's open-source `dxc.exe` (or downloads it automatically if missing) and generates `rdna3_island.bin` and `rdna2_shaders.bin` **locally on your PC** in ~15 seconds.
-   - Packs are cached in `%LOCALAPPDATA%\RDNA3-MLFG\`, so you only need to run `setup_shaders.bat` **once** for all games on your PC!
-5. Launch the game, enable **FSR Frame Generation** in-game, and press **`Home`** to switch between `2×`, `3×`, and `4×`.
+1. Download **`rdna3-rdna2-fsr4mfg-v1.4.3-release.zip`** and extract it to any folder (e.g. `C:\RDNA3-MLFG\`).
+2. **One-time global setup — double-click `setup_shaders.bat` once:**
+   - Automatically finds (or prompts for) your official AMD FSR **4.0.2** `amd_fidelityfx_framegeneration_dx12.dll`, locates/downloads Microsoft's open-source `dxc.exe`, and builds `rdna3_island.bin` + `rdna2_shaders.bin` locally in ~15 seconds.
+   - Caches both the shader packs and `fsr402_core.dll` in `%LOCALAPPDATA%\RDNA3-MLFG\`, so you only need to run this **once** for all games on your PC.
+3. **Install into any game — drag & drop the game folder onto `install_game.bat`** (or double-click and enter the game path):
+   - Auto-detects modular FG DLLs (`4.0.2`, `4.0.1`, `3.1.x`), single monolithic `amd_fidelityfx_dx12.dll` games, and `amd_fidelityfx_loader_dx12.dll` layouts (searching up to 3 levels deep).
+   - Backs up the original DLL to `.dll.old` and installs the Universal proxy DLL + `rdna3_mlfg.ini`. (Supports `-Uninstall` to restore cleanly.)
+4. Launch the game, enable **FSR Frame Generation** in-game, and press **`Home`** to switch between `DFG`, `2×`, `3×`, and `4×`.
 
 > Türkçe kurulum rehberi için: [docs/INSTALL_TR.md](docs/INSTALL_TR.md)
 

@@ -28,6 +28,7 @@
 namespace mfg {
 
 static constexpr uint64_t DESC_SC_WRAP_DX12        = 0x00030001ULL;
+static constexpr uint64_t DESC_SC_NEW_DX12         = 0x00030005ULL;
 static constexpr uint64_t DESC_SC_FOR_HWND_DX12    = 0x00030006ULL;
 static constexpr uint64_t DESC_SC_NEW_CREATED_DX12 = 0x0003000AULL;
 
@@ -36,6 +37,14 @@ static constexpr int  CMD_RING_SLOTS             = 32;
 static constexpr UINT MIN_REAL_SWAPCHAIN_BUFFERS = 8; // 4x = 4 presents/frame x 2 full base frames = 8 buffers (matches 3x's 6/3 = 2 depth!)
 
 struct FfxSwapChainHeader { uint64_t type; FfxSwapChainHeader* pNext; };
+
+struct FfxCreateSwapChainNewDX12 {
+    FfxSwapChainHeader    header;
+    IDXGISwapChain4**     swapchain;
+    DXGI_SWAP_CHAIN_DESC* desc;
+    IDXGIFactory*         dxgiFactory;
+    ID3D12CommandQueue*   gameQueue;
+};
 
 struct FfxCreateSwapChainForHwndDX12 {
     FfxSwapChainHeader               header;
@@ -1764,6 +1773,13 @@ static HRESULT STDMETHODCALLTYPE hook_CreateSwapChainForHwnd(
             (unsigned)passDesc->SwapEffect, passDesc->Flags);
     }
     HRESULT hr = g_mfg.origCreateScForHwnd(fac, pDevice, hWnd, passDesc, pFsDesc, pRestrict, ppSc);
+    if (FAILED(hr) && passDesc != pDesc && pDesc) {
+        if (g_mfg.log) {
+            g_mfg.log("[RDNA3-MLFG] MFG: CreateSwapChainForHwnd with bufCount=%u failed (hr=0x%08lX), retrying with original bufCount=%u\n",
+                passDesc->BufferCount, hr, pDesc->BufferCount);
+        }
+        hr = g_mfg.origCreateScForHwnd(fac, pDevice, hWnd, pDesc, pFsDesc, pRestrict, ppSc);
+    }
     if (SUCCEEDED(hr) && ppSc && *ppSc) {
         IDXGISwapChain4* sc4 = nullptr;
         ID3D12CommandQueue* pq = nullptr;
@@ -1784,53 +1800,69 @@ static bool tryHandleSwapChainCreate(
 {
     auto* hdr = (FfxSwapChainHeader*)desc;
     for (auto* p = hdr; p != nullptr; p = p->pNext) {
+        IDXGIFactory2* fac2 = nullptr;
+        IDXGISwapChain4** ppSwapchain = nullptr;
+        bool matched = false;
+
         if (p->type == DESC_SC_FOR_HWND_DX12) {
+            matched = true;
             auto* scd = (FfxCreateSwapChainForHwndDX12*)p;
-            IDXGIFactory2* fac2 = nullptr;
+            ppSwapchain = scd->swapchain;
             if (scd->dxgiFactory) scd->dxgiFactory->QueryInterface(IID_PPV_ARGS(&fac2));
-            if (fac2) {
-                void** vt = *(void***)fac2;
-                DWORD oldP = 0;
-                VirtualProtect(&vt[15], sizeof(void*), PAGE_READWRITE, &oldP);
-                auto saved = (decltype(g_mfg.origCreateScForHwnd))vt[15];
-                g_mfg.origCreateScForHwnd = saved;
-                InterlockedExchangePointer(&vt[15], (void*)hook_CreateSwapChainForHwnd);
-
-                outRc = origCreateContext(context, desc, memCb);
-
-                InterlockedExchangePointer(&vt[15], (void*)saved);
-                VirtualProtect(&vt[15], sizeof(void*), oldP, &oldP);
-                fac2->Release();
-
-                if (outRc == 0) {
-                    if (context) g_mfg.scContext = *(void**)context;
-                    if (scd->swapchain && *scd->swapchain) hookProxySwapChain(*scd->swapchain);
-                }
-                return true;
-            }
+        } else if (p->type == DESC_SC_NEW_DX12) {
+            matched = true;
+            auto* ncd = (FfxCreateSwapChainNewDX12*)p;
+            ppSwapchain = ncd->swapchain;
+            if (ncd->dxgiFactory) ncd->dxgiFactory->QueryInterface(IID_PPV_ARGS(&fac2));
         } else if (p->type == DESC_SC_WRAP_DX12) {
+            // CRITICAL: FSR 4.0.2 WRAP_DX12 (0x00030001, e.g. Cyberpunk 2077) calls oldSc->GetParent(IDXGIFactory2),
+            // IMMEDIATELY calls oldSc->Release() (destroying oldSc!), and creates a brand-new real DXGI SwapChain
+            // via factory->CreateSwapChainForHwnd()! NEVER dereference oldSc after origCreateContext()!
+            matched = true;
             auto* wcd = (FfxCreateSwapChainWrapDX12*)p;
-            IDXGISwapChain4* origReal = (wcd->swapchain && *wcd->swapchain) ? *wcd->swapchain : nullptr;
-            outRc = origCreateContext(context, desc, memCb);
-            if (outRc == 0 && origReal) {
-                if (context) g_mfg.scContext = *(void**)context;
-                DXGI_SWAP_CHAIN_DESC1 sd1{};
-                if (SUCCEEDED(origReal->GetDesc1(&sd1)) &&
-                    (sd1.SwapEffect == DXGI_SWAP_EFFECT_FLIP_DISCARD || sd1.SwapEffect == DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL) &&
-                    sd1.BufferCount < MIN_REAL_SWAPCHAIN_BUFFERS)
-                {
-                    origReal->ResizeBuffers(MIN_REAL_SWAPCHAIN_BUFFERS, sd1.Width, sd1.Height, sd1.Format, sd1.Flags);
-                }
-                HWND hwnd = nullptr;
-                DXGI_SWAP_CHAIN_DESC sd{};
-                if (SUCCEEDED(origReal->GetDesc(&sd))) hwnd = sd.OutputWindow;
-                hookRealSwapChain(origReal, wcd->gameQueue, hwnd);
-                if (wcd->swapchain && *wcd->swapchain && *wcd->swapchain != origReal) {
-                    hookProxySwapChain(*wcd->swapchain);
+            ppSwapchain = wcd->swapchain;
+            IDXGISwapChain4* oldSc = (wcd->swapchain && *wcd->swapchain) ? *wcd->swapchain : nullptr;
+            if (oldSc) {
+                if (FAILED(oldSc->GetParent(IID_PPV_ARGS(&fac2))) || !fac2) {
+                    IDXGIFactory* fac1 = nullptr;
+                    if (SUCCEEDED(oldSc->GetParent(IID_PPV_ARGS(&fac1))) && fac1) {
+                        fac1->QueryInterface(IID_PPV_ARGS(&fac2));
+                        fac1->Release();
+                    }
                 }
             }
-            return true;
         }
+
+        if (!matched) continue;
+
+        if (fac2) {
+            // Normalize via QI to match the exact IDXGIFactory2 vtable AMD's createFrameinterpolationSwapchainForHwndDX12 calls
+            IDXGIFactory2* fac2qi = nullptr;
+            if (SUCCEEDED(fac2->QueryInterface(IID_PPV_ARGS(&fac2qi))) && fac2qi) {
+                fac2->Release();
+                fac2 = fac2qi;
+            }
+            void** vt = *(void***)fac2;
+            DWORD oldP = 0;
+            VirtualProtect(&vt[15], sizeof(void*), PAGE_READWRITE, &oldP);
+            auto saved = (decltype(g_mfg.origCreateScForHwnd))vt[15];
+            g_mfg.origCreateScForHwnd = saved;
+            InterlockedExchangePointer(&vt[15], (void*)hook_CreateSwapChainForHwnd);
+
+            outRc = origCreateContext(context, desc, memCb);
+
+            InterlockedExchangePointer(&vt[15], (void*)saved);
+            VirtualProtect(&vt[15], sizeof(void*), oldP, &oldP);
+            fac2->Release();
+        } else {
+            outRc = origCreateContext(context, desc, memCb);
+        }
+
+        if (outRc == 0) {
+            if (context) g_mfg.scContext = *(void**)context;
+            if (ppSwapchain && *ppSwapchain) hookProxySwapChain(*ppSwapchain);
+        }
+        return true;
     }
     return false;
 }

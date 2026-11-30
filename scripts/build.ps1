@@ -187,6 +187,8 @@ Invoke-Checked $Gxx @(
 Copy-Item (Join-Path $RepoRoot "config\rdna3_mlfg.ini")      (Join-Path $DistDir "rdna3_mlfg.ini")      -Force
 Copy-Item (Join-Path $RepoRoot "scripts\setup_shaders.bat")  (Join-Path $DistDir "setup_shaders.bat")   -Force
 Copy-Item (Join-Path $RepoRoot "scripts\setup_shaders.ps1")  (Join-Path $DistDir "setup_shaders.ps1")   -Force
+Copy-Item (Join-Path $RepoRoot "scripts\install_game.bat")   (Join-Path $DistDir "install_game.bat")    -Force
+Copy-Item (Join-Path $RepoRoot "scripts\install_game.ps1")   (Join-Path $DistDir "install_game.ps1")    -Force
 Copy-Item (Join-Path $RepoRoot "README.md")                  (Join-Path $DistDir "README.md")           -Force
 Copy-Item (Join-Path $RepoRoot "docs\INSTALL_TR.md")         (Join-Path $DistDir "INSTALL_TR.md")       -Force
 Copy-Item (Join-Path $RepoRoot "LICENSE")                    (Join-Path $DistDir "LICENSE")             -Force
