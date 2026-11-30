@@ -296,6 +296,7 @@ public:
         ID3D12Resource* backBuffer,
         const OverlaySettings& cfg,
         int activeMult,
+        float activeFracMult,
         int detectedMonHz,
         bool fgActive,
         float baseFps,
@@ -336,12 +337,12 @@ public:
         if (compact) {
             if (fgActive) {
                 if (cfg.selectedMode == MODE_DFG) {
-                    snprintf(line, sizeof(line), "DFG(%dX) | %3.0f->%3.0f FPS", activeMult, baseFps, outFps);
+                    snprintf(line, sizeof(line), "DFG(%.1fX) | %3.0f->%3.0f FPS", activeFracMult, baseFps, outFps);
                 } else {
                     snprintf(line, sizeof(line), "MLFG %dX | %3.0f->%3.0f FPS", activeMult, baseFps, outFps);
                 }
             } else {
-                if (cfg.selectedMode == MODE_DFG) snprintf(line, sizeof(line), "DFG(%dX) | FG STANDBY", activeMult);
+                if (cfg.selectedMode == MODE_DFG) snprintf(line, sizeof(line), "DFG(%.1fX) | FG STANDBY", activeFracMult);
                 else snprintf(line, sizeof(line), "MLFG %dX | FG STANDBY", activeMult);
             }
             writeRow(cb, 0, line);
@@ -376,7 +377,11 @@ public:
             if (fgActive) {
                 snprintf(line, sizeof(line), "BASE: %5.1f FPS (%5.1f MS)", baseFps, baseMs);
                 writeRow(cb, 4, line);
-                snprintf(line, sizeof(line), "OUT : %5.1f FPS (%5.1f MS) [%dX]", outFps, outMs, activeMult);
+                if (cfg.selectedMode == MODE_DFG) {
+                    snprintf(line, sizeof(line), "OUT : %5.1f FPS (%5.1f MS) [%.1fX]", outFps, outMs, activeFracMult);
+                } else {
+                    snprintf(line, sizeof(line), "OUT : %5.1f FPS (%5.1f MS) [%dX]", outFps, outMs, activeMult);
+                }
                 writeRow(cb, 5, line);
                 snprintf(line, sizeof(line), "JIT : %4.2f MS   MON: %3dHZ", jitterMs, detectedMonHz > 0 ? detectedMonHz : effHz);
                 writeRow(cb, 6, line);

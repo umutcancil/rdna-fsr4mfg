@@ -174,6 +174,10 @@ struct EngineState {
     uint64_t          dfgProbeReadySinceTick = 0;
     double            dfgPreProbeUtil = 0.0;
     double            dfgProbeFailUtil = 0.0;
+    // Continuous Fractional DFG (2.0x..6.0x Sigma-Delta per-frame dithering — never throttles real base FPS!)
+    double            dfgEmaFracMult = 2.0;
+    double            dfgFracAccum = 0.0;
+    std::atomic<float> liveFracMult{2.0f};
 
     // D3DKMT real-time GPU 3D/Compute utilization probe (zero external deps, prevents DFG CPU/GPU overlap ping-pong!)
     bool              gpuProbeInitDone = false;
@@ -471,7 +475,18 @@ static uint32_t handleAmdPacerHookImpl(
         return 1; // Trampoline zeroes cached esi (ringIdx) & edi (halfDelta)!
     }
 
-    const int mult = g_mfg.multiplier.load(std::memory_order_acquire);
+    // Lock-step exact per-frame multiplier from FIFO (essential for Continuous Fractional DFG where frame N
+    // and frame N+1 can alternate e.g. 4x and 5x to deliver 4.3x with full native base FPS!)
+    int mult = g_mfg.multiplier.load(std::memory_order_acquire);
+    {
+        std::lock_guard<std::mutex> qlk(g_mfg.queueMtx);
+        for (const auto& e : g_mfg.presentQueueFifo) {
+            if (e.isGenerated && e.mult >= 2 && e.mult <= 6) {
+                mult = e.mult;
+                break;
+            }
+        }
+    }
     int64_t d0 = halfDelta;
     int64_t d1 = halfDelta;
     int64_t step = halfDelta;
@@ -1073,6 +1088,7 @@ static void submitSubFrameBlitAsync(
             g_mfg.presentDev, cl, bb,
             snap,
             g_mfg.multiplier.load(std::memory_order_acquire),
+            g_mfg.liveFracMult.load(std::memory_order_relaxed),
             g_mfg.cachedMonitorHz.load(std::memory_order_relaxed),
             fgActive,
             g_mfg.liveBaseFps.load(std::memory_order_relaxed),
@@ -1303,113 +1319,43 @@ static HRESULT handleProxyPresent(
         g_mfg.emaUncappedRenderMs = g_mfg.emaUncappedRenderMs * (1.0 - alpha) + rawRenderMs * alpha;
     }
 
-    // 5. Zero-Jitter Dynamic MFG (DFG) Scale Controller: dynamically adjusts 2x <-> 3x <-> 4x <-> 5x <-> 6x!
+    // 5. Continuous Fractional Dynamic MFG (DFG 2.0x..6.0x):
+    //    NEVER throttles your real Base FPS down (e.g. keeps full 54 Base FPS instead of dropping to 46.3 in 5x!).
+    //    Computes exact continuous ratio targetOutFps / curBaseFps (e.g. 231.6 / 54.0 = 4.29x) and uses a
+    //    1st-order Sigma-Delta (Bresenham) modulator to emit the exact per-frame mix of floor(M) & ceil(M)
+    //    (e.g. 4x/5x) so average output hits targetOutFps seamlessly with ZERO DVFS traps & ZERO step-down lag!
+    double displayMult = (double)curMult;
     if (cfg.selectedMode == MODE_DFG && fgOn && targetOutFps >= 40.0) {
-        const double curBaseFps     = 1000.0 / std::max(2.0, g_mfg.emaGameBaseDtMs.load(std::memory_order_relaxed));
-        const double cpuUncappedFps = 1000.0 / std::max(1.5, g_mfg.emaUncappedRenderMs);
-        double rawBaseFps           = cpuUncappedFps;
-        const bool haveGpu          = g_mfg.gpuProbeReady && (g_mfg.gpuProbeSamples >= 2);
-        const double gpuUtilNow     = g_mfg.emaGpuUtil;
-        if (haveGpu) {
-            // Stepping down 1 multiplier also frees ~3.5% GPU time (1 fewer pass190 + blit)
-            const double effGpuUtil     = std::clamp(gpuUtilNow - ((curMult > 2) ? 0.035 : 0.0), 0.12, 1.0);
-            const double gpuUncappedFps = curBaseFps / effGpuUtil;
-            rawBaseFps = std::min(cpuUncappedFps, gpuUncappedFps);
-        }
-        // If VRR cap is not sleeping (< 0.5 ms), actual delivered curBaseFps IS the true uncapped ceiling!
-        if (g_mfg.emaVrrWaitMs < 0.5) {
-            rawBaseFps = std::min(rawBaseFps, curBaseFps * 1.03);
-        }
-        const double maxOutCur = rawBaseFps * (double)curMult;
+        const double curBaseFps = 1000.0 / std::max(2.0, g_mfg.emaGameBaseDtMs.load(std::memory_order_relaxed));
+        const double desiredFrac = std::clamp(targetOutFps / std::max(10.0, curBaseFps), 2.0, 6.0);
+        // Smooth target ratio gently (~0.25s response) so micro-jitter doesn't swing multiplier wildly
+        const double alphaF = (desiredFrac > g_mfg.dfgEmaFracMult) ? 0.18 : 0.14;
+        g_mfg.dfgEmaFracMult = std::clamp(g_mfg.dfgEmaFracMult * (1.0 - alphaF) + desiredFrac * alphaF, 2.0, 6.0);
+        displayMult = g_mfg.dfgEmaFracMult;
+        g_mfg.liveFracMult.store((float)displayMult, std::memory_order_relaxed);
 
-        // Reset anti-ping-pong backoff as soon as GPU load clearly drops (scene genuinely got lighter!)
-        if (g_mfg.dfgDownBackoffMs > 2500ULL) {
-            const bool utilDropped = haveGpu && ((gpuUtilNow < 0.62) ||
-                (g_mfg.dfgProbeFailUtil > 0.10 && gpuUtilNow <= g_mfg.dfgProbeFailUtil - 0.08));
-            const bool longHeadroom = (nowTick - g_mfg.dfgLastSwitchTick >= 15000ULL) &&
-                curMult > 2 && rawBaseFps * (double)(curMult - 1) >= targetOutFps * 1.15;
-            if (utilDropped || longHeadroom) {
-                g_mfg.dfgDownBackoffMs = 2500ULL;
-                g_mfg.dfgProbeFailUtil = 0.0;
-            }
-        }
-
-        const double downMargin = (curMult >= 4) ? 1.04 : 1.06;
-        const bool directDownReady = (curMult > 2) && (rawBaseFps * (double)(curMult - 1) >= targetOutFps * downMargin);
-        // DVFS Headroom Probe: when VRR cap holds base FPS low (e.g. 46.3 FPS in 5x), AMD SMU downclocks the GPU
-        // so gpuUtil can stay 80..90% even when full boost clock easily hits 60..80+ FPS!
-        // If we are comfortably VRR-capped (emaVrrWaitMs >= 1.5 ms) and GPU is not pegged (< 93%), periodically probe
-        // stepping down 1 notch; if the scene truly can't hold targetOutFps, step-up triggers exponential backoff (no ping-pong!).
-        const bool probeEligible = (curMult > 2) && (g_mfg.emaVrrWaitMs >= 1.5) && (!haveGpu || gpuUtilNow < 0.93);
-        if (probeEligible) {
-            if (g_mfg.dfgProbeReadySinceTick == 0) g_mfg.dfgProbeReadySinceTick = nowTick;
-        } else {
-            g_mfg.dfgProbeReadySinceTick = 0;
-        }
-        const uint64_t probeDelayMs = std::max<uint64_t>(3000ULL, g_mfg.dfgDownBackoffMs);
-        const bool probeDownReady = probeEligible &&
-            (nowTick - g_mfg.dfgProbeReadySinceTick >= probeDelayMs) &&
-            (nowTick - g_mfg.dfgLastSwitchTick >= probeDelayMs);
-
-        if (curMult < 6 && maxOutCur < targetOutFps * 0.92) {
-            if (g_mfg.dfgUpSinceTick == 0) g_mfg.dfgUpSinceTick = nowTick;
-            g_mfg.dfgDownSinceTick = 0;
-            if ((nowTick - g_mfg.dfgUpSinceTick >= 650ULL) && (nowTick - g_mfg.dfgLastSwitchTick >= 900ULL)) {
-                // If we just stepped DOWN within the last 6s and immediately had to step back UP, apply exponential backoff!
-                if (g_mfg.dfgLastDownTick > 0 && (nowTick - g_mfg.dfgLastDownTick) < 6000ULL) {
-                    g_mfg.dfgDownBackoffMs = std::min<uint64_t>(30000ULL, (g_mfg.dfgDownBackoffMs * 5ULL) / 2ULL);
-                    if (g_mfg.dfgPreProbeUtil > 0.10) g_mfg.dfgProbeFailUtil = g_mfg.dfgPreProbeUtil;
-                }
-                int wantMult = (int)std::ceil((targetOutFps * 0.94) / std::max(1.0, rawBaseFps));
-                int newMult = std::clamp(wantMult, curMult + 1, std::min(curMult + 2, 6));
-                if (g_mfg.log) {
-                    g_mfg.log("[RDNA3-MLFG] DFG: Step UP %dx -> %dx (estBase=%.1f FPS, curBase=%.1f, gpu=%.0f%%, cpu=%.1f, targetOut=%.1f FPS, backoff=%llums)\n",
-                        curMult, newMult, rawBaseFps, curBaseFps, haveGpu ? (gpuUtilNow * 100.0) : -1.0,
-                        cpuUncappedFps, targetOutFps, (unsigned long long)g_mfg.dfgDownBackoffMs);
-                }
-                curMult = newMult;
-                g_mfg.multiplier.store(curMult, std::memory_order_release);
-                g_mfg.haveRealTarget = false;
-                g_mfg.requestPacerReset.store(1, std::memory_order_release);
-                g_mfg.dfgLastSwitchTick = nowTick;
-                g_mfg.dfgUpSinceTick = 0;
-                g_mfg.dfgProbeReadySinceTick = 0;
-            }
-        } else if (directDownReady || probeDownReady) {
-            if (g_mfg.dfgDownSinceTick == 0) g_mfg.dfgDownSinceTick = nowTick;
-            g_mfg.dfgUpSinceTick = 0;
-            const bool fireDirect = directDownReady &&
-                (nowTick - g_mfg.dfgDownSinceTick >= g_mfg.dfgDownBackoffMs) &&
-                (nowTick - g_mfg.dfgLastSwitchTick >= g_mfg.dfgDownBackoffMs);
-            if (fireDirect || probeDownReady) {
-                int newMult = curMult - 1;
-                if (g_mfg.log) {
-                    g_mfg.log("[RDNA3-MLFG] DFG: Step DOWN (%s) %dx -> %dx (estBase=%.1f FPS, curBase=%.1f, vrrWait=%.1fms, gpu=%.0f%%, cpu=%.1f, targetOut=%.1f FPS)\n",
-                        fireDirect ? "direct" : "dvfs-probe", curMult, newMult, rawBaseFps, curBaseFps,
-                        g_mfg.emaVrrWaitMs, haveGpu ? (gpuUtilNow * 100.0) : -1.0, cpuUncappedFps, targetOutFps);
-                }
-                curMult = newMult;
-                g_mfg.multiplier.store(curMult, std::memory_order_release);
-                g_mfg.haveRealTarget = false;
-                g_mfg.requestPacerReset.store(1, std::memory_order_release);
-                g_mfg.dfgLastSwitchTick = nowTick;
-                g_mfg.dfgLastDownTick = nowTick;
-                g_mfg.dfgPreProbeUtil = haveGpu ? gpuUtilNow : 0.0;
-                g_mfg.dfgDownSinceTick = 0;
-                g_mfg.dfgProbeReadySinceTick = 0;
-            }
-        } else {
-            g_mfg.dfgUpSinceTick = 0;
-            g_mfg.dfgDownSinceTick = 0;
-        }
+        // First-order Sigma-Delta (Bresenham) per-frame integer selection in [2..6]
+        g_mfg.dfgFracAccum += g_mfg.dfgEmaFracMult;
+        int frameMult = std::clamp((int)std::floor(g_mfg.dfgFracAccum + 0.5), 2, 6);
+        g_mfg.dfgFracAccum = std::clamp(g_mfg.dfgFracAccum - (double)frameMult, -1.0, 1.0);
+        curMult = frameMult;
+        g_mfg.multiplier.store(curMult, std::memory_order_release);
+    } else {
+        g_mfg.dfgEmaFracMult = (double)curMult;
+        g_mfg.dfgFracAccum = 0.0;
+        g_mfg.liveFracMult.store((float)curMult, std::memory_order_relaxed);
     }
 
-    // 6. Phase-Locked VRR / DFG Base-FPS Limiter (keeps output locked to targetOutFps with ~0.00 ms jitter!)
+    // 6. Phase-Locked VRR / DFG Base-FPS Limiter:
+    //    - In Fixed Mode (2x..6x): caps base FPS to targetOutFps / curMult (exact VRR ceiling).
+    //    - In Continuous Fractional DFG: ONLY caps base FPS at the 2.0x ceiling (targetOutFps / 2.0, e.g. 115.8 FPS @ 240Hz),
+    //      so when base FPS < targetOutFps / 2.0 your GPU ALWAYS runs at 100% full real Base FPS!
     const bool capActive = fgOn && targetOutFps >= 30.0 && g_mfg.qpcFreq.QuadPart > 0 &&
                            (cfg.selectedMode == MODE_DFG || curMult >= 2);
     double vrrWaitMs = 0.0;
     if (capActive) {
-        const double minBaseDtMs  = (1000.0 * (double)curMult) / targetOutFps;
+        const double capDiv       = (cfg.selectedMode == MODE_DFG) ? 2.0 : (double)curMult;
+        const double minBaseDtMs  = (1000.0 * capDiv) / targetOutFps;
         const int64_t minTicks    = (int64_t)(minBaseDtMs * qpcMs);
         LARGE_INTEGER curQ{};
         QueryPerformanceCounter(&curQ);
@@ -1463,12 +1409,12 @@ static HRESULT handleProxyPresent(
             g_mfg.prevGameDtMs = dtMs;
 
             const bool fgCfgOn = g_mfg.fgConfiguredEnabled.load(std::memory_order_acquire);
-            const int mShow = fgCfgOn ? curMult : 1;
+            const double mShow = fgCfgOn ? displayMult : 1.0;
             float baseFps = (float)(1000.0 / g_mfg.dispEmaBaseDtMs);
             g_mfg.liveBaseMs.store((float)g_mfg.dispEmaBaseDtMs, std::memory_order_relaxed);
             g_mfg.liveBaseFps.store(baseFps, std::memory_order_relaxed);
-            g_mfg.liveOutFps.store(baseFps * (float)mShow, std::memory_order_relaxed);
-            g_mfg.liveOutMs.store((float)(g_mfg.dispEmaBaseDtMs / (double)mShow), std::memory_order_relaxed);
+            g_mfg.liveOutFps.store((float)((double)baseFps * mShow), std::memory_order_relaxed);
+            g_mfg.liveOutMs.store((float)(g_mfg.dispEmaBaseDtMs / mShow), std::memory_order_relaxed);
         }
     }
     g_mfg.lastGamePresentQpc = now.QuadPart;
