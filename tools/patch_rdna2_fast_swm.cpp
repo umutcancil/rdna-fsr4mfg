@@ -24,18 +24,51 @@ static const char* kNewLoadA = R"HLSL(SWM SwmLoadA_Init(uint byteOff, uint strid
 static const char* kOldDotAndMulStart = "float SwmDot16H2(uint4 aLo, uint4 aHi,";
 static const char* kOldMulEnd = "#endif\n}";
 
-static const char* kNewDotAndMul = R"HLSL(float SwmDot16Acc(uint4 aLo, uint4 aHi,
-                  float16_t2 b0, float16_t2 b1, float16_t2 b2, float16_t2 b3,
-                  float16_t2 b4, float16_t2 b5, float16_t2 b6, float16_t2 b7, float acc) {
-    float s0 = dot2add(SwmUnpackH2(aLo.x), b0, acc);
-    float s1 = dot2add(SwmUnpackH2(aLo.y), b1, 0.0f);
-    s0 = dot2add(SwmUnpackH2(aLo.z), b2, s0);
-    s1 = dot2add(SwmUnpackH2(aLo.w), b3, s1);
-    s0 = dot2add(SwmUnpackH2(aHi.x), b4, s0);
-    s1 = dot2add(SwmUnpackH2(aHi.y), b5, s1);
-    s0 = dot2add(SwmUnpackH2(aHi.z), b6, s0);
-    s1 = dot2add(SwmUnpackH2(aHi.w), b7, s1);
-    return s0 + s1;
+static const char* kNewDotAndMul = R"HLSL(void SwmDot4Rows(uint w0, uint w1, uint w2, uint w3,
+                 float16_t2 b0, float16_t2 b1, float16_t2 b2, float16_t2 b3,
+                 float16_t2 b4, float16_t2 b5, float16_t2 b6, float16_t2 b7,
+                 inout float c0, inout float c1, inout float c2, inout float c3) {
+    uint4 a0L = InitializerBuffer.Load4(w0);
+    uint4 a1L = InitializerBuffer.Load4(w1);
+    uint4 a2L = InitializerBuffer.Load4(w2);
+    uint4 a3L = InitializerBuffer.Load4(w3);
+    c0 = dot2add(SwmUnpackH2(a0L.x), b0, c0);
+    c1 = dot2add(SwmUnpackH2(a1L.x), b0, c1);
+    c2 = dot2add(SwmUnpackH2(a2L.x), b0, c2);
+    c3 = dot2add(SwmUnpackH2(a3L.x), b0, c3);
+    c0 = dot2add(SwmUnpackH2(a0L.y), b1, c0);
+    c1 = dot2add(SwmUnpackH2(a1L.y), b1, c1);
+    c2 = dot2add(SwmUnpackH2(a2L.y), b1, c2);
+    c3 = dot2add(SwmUnpackH2(a3L.y), b1, c3);
+    c0 = dot2add(SwmUnpackH2(a0L.z), b2, c0);
+    c1 = dot2add(SwmUnpackH2(a1L.z), b2, c1);
+    c2 = dot2add(SwmUnpackH2(a2L.z), b2, c2);
+    c3 = dot2add(SwmUnpackH2(a3L.z), b2, c3);
+    c0 = dot2add(SwmUnpackH2(a0L.w), b3, c0);
+    c1 = dot2add(SwmUnpackH2(a1L.w), b3, c1);
+    c2 = dot2add(SwmUnpackH2(a2L.w), b3, c2);
+    c3 = dot2add(SwmUnpackH2(a3L.w), b3, c3);
+
+    uint4 a0H = InitializerBuffer.Load4(w0 + 16u);
+    uint4 a1H = InitializerBuffer.Load4(w1 + 16u);
+    uint4 a2H = InitializerBuffer.Load4(w2 + 16u);
+    uint4 a3H = InitializerBuffer.Load4(w3 + 16u);
+    c0 = dot2add(SwmUnpackH2(a0H.x), b4, c0);
+    c1 = dot2add(SwmUnpackH2(a1H.x), b4, c1);
+    c2 = dot2add(SwmUnpackH2(a2H.x), b4, c2);
+    c3 = dot2add(SwmUnpackH2(a3H.x), b4, c3);
+    c0 = dot2add(SwmUnpackH2(a0H.y), b5, c0);
+    c1 = dot2add(SwmUnpackH2(a1H.y), b5, c1);
+    c2 = dot2add(SwmUnpackH2(a2H.y), b5, c2);
+    c3 = dot2add(SwmUnpackH2(a3H.y), b5, c3);
+    c0 = dot2add(SwmUnpackH2(a0H.z), b6, c0);
+    c1 = dot2add(SwmUnpackH2(a1H.z), b6, c1);
+    c2 = dot2add(SwmUnpackH2(a2H.z), b6, c2);
+    c3 = dot2add(SwmUnpackH2(a3H.z), b6, c3);
+    c0 = dot2add(SwmUnpackH2(a0H.w), b7, c0);
+    c1 = dot2add(SwmUnpackH2(a1H.w), b7, c1);
+    c2 = dot2add(SwmUnpackH2(a2H.w), b7, c2);
+    c3 = dot2add(SwmUnpackH2(a3H.w), b7, c3);
 }
 
 SWM SwmMulAccum(SWM aM, SWM bM, SWM c, uint lane, uint wbase) {
@@ -51,25 +84,11 @@ SWM SwmMulAccum(SWM aM, SWM bM, SWM c, uint lane, uint wbase) {
     float16_t2 b2 = SwmUnpackH2(bLo.z); float16_t2 b3 = SwmUnpackH2(bLo.w);
     float16_t2 b4 = SwmUnpackH2(bHi.x); float16_t2 b5 = SwmUnpackH2(bHi.y);
     float16_t2 b6 = SwmUnpackH2(bHi.z); float16_t2 b7 = SwmUnpackH2(bHi.w);
-#ifdef SWM_COMPACT_LOOP
-    SWM o = c;
-    [loop] for (uint r = 0u; r < 8u; ++r) {
-        uint rowOff = wBase + r * wStr;
-        float s = SwmDot16Acc(InitializerBuffer.Load4(rowOff), InitializerBuffer.Load4(rowOff + 16u), b0, b1, b2, b3, b4, b5, b6, b7, asfloat(SwmGetElem(o, r)));
-        o = SwmSetElem(o, r, asuint(s));
-    }
-    return o;
-#else
-    float s0 = SwmDot16Acc(InitializerBuffer.Load4(wBase + 0u * wStr), InitializerBuffer.Load4(wBase + 0u * wStr + 16u), b0, b1, b2, b3, b4, b5, b6, b7, asfloat(c.r0));
-    float s1 = SwmDot16Acc(InitializerBuffer.Load4(wBase + 1u * wStr), InitializerBuffer.Load4(wBase + 1u * wStr + 16u), b0, b1, b2, b3, b4, b5, b6, b7, asfloat(c.r1));
-    float s2 = SwmDot16Acc(InitializerBuffer.Load4(wBase + 2u * wStr), InitializerBuffer.Load4(wBase + 2u * wStr + 16u), b0, b1, b2, b3, b4, b5, b6, b7, asfloat(c.r2));
-    float s3 = SwmDot16Acc(InitializerBuffer.Load4(wBase + 3u * wStr), InitializerBuffer.Load4(wBase + 3u * wStr + 16u), b0, b1, b2, b3, b4, b5, b6, b7, asfloat(c.r3));
-    float s4 = SwmDot16Acc(InitializerBuffer.Load4(wBase + 4u * wStr), InitializerBuffer.Load4(wBase + 4u * wStr + 16u), b0, b1, b2, b3, b4, b5, b6, b7, asfloat(c.r4));
-    float s5 = SwmDot16Acc(InitializerBuffer.Load4(wBase + 5u * wStr), InitializerBuffer.Load4(wBase + 5u * wStr + 16u), b0, b1, b2, b3, b4, b5, b6, b7, asfloat(c.r5));
-    float s6 = SwmDot16Acc(InitializerBuffer.Load4(wBase + 6u * wStr), InitializerBuffer.Load4(wBase + 6u * wStr + 16u), b0, b1, b2, b3, b4, b5, b6, b7, asfloat(c.r6));
-    float s7 = SwmDot16Acc(InitializerBuffer.Load4(wBase + 7u * wStr), InitializerBuffer.Load4(wBase + 7u * wStr + 16u), b0, b1, b2, b3, b4, b5, b6, b7, asfloat(c.r7));
+    float s0 = asfloat(c.r0), s1 = asfloat(c.r1), s2 = asfloat(c.r2), s3 = asfloat(c.r3);
+    float s4 = asfloat(c.r4), s5 = asfloat(c.r5), s6 = asfloat(c.r6), s7 = asfloat(c.r7);
+    SwmDot4Rows(wBase + 0u * wStr, wBase + 1u * wStr, wBase + 2u * wStr, wBase + 3u * wStr, b0, b1, b2, b3, b4, b5, b6, b7, s0, s1, s2, s3);
+    SwmDot4Rows(wBase + 4u * wStr, wBase + 5u * wStr, wBase + 6u * wStr, wBase + 7u * wStr, b0, b1, b2, b3, b4, b5, b6, b7, s4, s5, s6, s7);
     return SwmMake(asuint(s0), asuint(s1), asuint(s2), asuint(s3), asuint(s4), asuint(s5), asuint(s6), asuint(s7));
-#endif
 })HLSL";
 
 int main(int argc, char** argv) {
@@ -113,6 +132,12 @@ int main(int argc, char** argv) {
             return 1;
         }
         norm.replace(p2, (p3 + strlen(kOldMulEnd)) - p2, kNewDotAndMul);
+
+        // Enforce Wave32 on all decompiled shaders so 32-lane SWM never degrades to half-empty Wave64
+        size_t pNt = norm.find("[numthreads(");
+        if (pNt != std::string::npos && norm.find("[WaveSize(32)]") == std::string::npos) {
+            norm.insert(pNt, "[WaveSize(32)]\n");
+        }
 
         std::ofstream of(outDir + fname, std::ios::binary);
         of.write(norm.data(), norm.size());

@@ -83,10 +83,12 @@ float2 exactVel(float2 uvM, float2 splat0Dim, float2 splat1Dim) {
     return f1 - f0;
 }
 
-float2 loadHalf2FromScratch(uint x, uint y, uint pairIdx) {
-    uint addr = (y + 1u) * 11544u + (x + 1u) * 12u + pairIdx * 4u;
-    uint packed = ScratchBuffer.Load(addr);
-    return float2(f16tof32(packed & 0xFFFFu), f16tof32(packed >> 16u));
+void loadMaskPixel(uint x, uint y, out float2 p01, out float2 p23, out float p4) {
+    uint addr = (y + 1u) * 11544u + (x + 1u) * 12u;
+    uint3 packed = ScratchBuffer.Load3(addr);
+    p01 = float2(f16tof32(packed.x & 0xFFFFu), f16tof32(packed.x >> 16u));
+    p23 = float2(f16tof32(packed.y & 0xFFFFu), f16tof32(packed.y >> 16u));
+    p4  = f16tof32(packed.z & 0xFFFFu);
 }
 
 void sampleMaskWeights(float2 uvM, float2 imgDim, uint2 maskDim, out float w[5]) {
@@ -95,24 +97,22 @@ void sampleMaskWeights(float2 uvM, float2 imgDim, uint2 maskDim, out float w[5])
     uint2 p1 = min(p0 + 1u, maskDim - 1u);
     float2 fracW = saturate(mCoord - float2(p0));
 
-    float vals[6];
-    [unroll]
-    for (uint pi = 0u; pi < 3u; pi++) {
-        float2 a = loadHalf2FromScratch(p0.x, p0.y, pi);
-        float2 b = loadHalf2FromScratch(p1.x, p0.y, pi);
-        float2 c = loadHalf2FromScratch(p0.x, p1.y, pi);
-        float2 d = loadHalf2FromScratch(p1.x, p1.y, pi);
-        float2 top = lerp(a, b, fracW.x);
-        float2 bot = lerp(c, d, fracW.x);
-        float2 res = lerp(top, bot, fracW.y);
-        vals[pi * 2u + 0u] = res.x;
-        vals[pi * 2u + 1u] = res.y;
-    }
-    w[0] = vals[0];
-    w[1] = vals[1];
-    w[2] = vals[2];
-    w[3] = vals[3];
-    w[4] = vals[4];
+    float2 a01, a23, b01, b23, c01, c23, d01, d23;
+    float  a4,  b4,  c4,  d4;
+    loadMaskPixel(p0.x, p0.y, a01, a23, a4);
+    loadMaskPixel(p1.x, p0.y, b01, b23, b4);
+    loadMaskPixel(p0.x, p1.y, c01, c23, c4);
+    loadMaskPixel(p1.x, p1.y, d01, d23, d4);
+
+    float2 r01 = lerp(lerp(a01, b01, fracW.x), lerp(c01, d01, fracW.x), fracW.y);
+    float2 r23 = lerp(lerp(a23, b23, fracW.x), lerp(c23, d23, fracW.x), fracW.y);
+    float  r4  = lerp(lerp(a4,  b4,  fracW.x), lerp(c4,  d4,  fracW.x), fracW.y);
+
+    w[0] = r01.x;
+    w[1] = r01.y;
+    w[2] = r23.x;
+    w[3] = r23.y;
+    w[4] = r4;
 }
 
 float sampleSplatValidity(Texture2D<uint2> tex, float2 uvM, float2 dim) {
@@ -128,20 +128,6 @@ float sampleSplatValidity(Texture2D<uint2> tex, float2 uvM, float2 dim) {
     float top = lerp(ok.w, ok.z, f.x);
     float bot = lerp(ok.x, ok.y, f.x);
     return lerp(top, bot, f.y);
-}
-
-// True manual bilinear sampling (guaranteeing smooth sub-pixel interpolation even if s0 is point-filtered!)
-float3 sampleRgbBilinear(Texture2D<float4> tex, float2 uv, float2 imgDim, int2 maxCoord) {
-    float2 p = uv * imgDim - 0.5f;
-    int2 p0 = int2(floor(p));
-    float2 f = saturate(p - float2(p0));
-    int2 c00 = clamp(p0,                int2(0, 0), maxCoord);
-    int2 c10 = clamp(p0 + int2(1, 0),   int2(0, 0), maxCoord);
-    int2 c01 = clamp(p0 + int2(0, 1),   int2(0, 0), maxCoord);
-    int2 c11 = clamp(p0 + int2(1, 1),   int2(0, 0), maxCoord);
-    float3 t0 = lerp(tex.Load(int3(c00, 0)).rgb, tex.Load(int3(c10, 0)).rgb, f.x);
-    float3 t1 = lerp(tex.Load(int3(c01, 0)).rgb, tex.Load(int3(c11, 0)).rgb, f.x);
-    return lerp(t0, t1, f.y);
 }
 
 float3 srgbToLinear(float3 c) {
@@ -169,16 +155,17 @@ void mlfi_4k_pass190(uint3 tid : SV_DispatchThreadID) {
     if (tid.x >= imgW || tid.y >= imgH) return;
 
     float2 imgDim = float2(imgW, imgH);
-    int2 maxCoord = int2(imgW - 1u, imgH - 1u);
     float2 invImgDim = 1.0f / imgDim;
     float2 uv = (float2(tid.xy) + 0.5f) * invImgDim;
 
     bool outsideRect = (uv.x > generationRectMaxUV.x || uv.y > generationRectMaxUV.y ||
                         uv.x < generationRectMinUV.x || uv.y < generationRectMinUV.y);
 
+    // Load rgb1[tid.xy] ONCE and reuse across fallback, cStatic, and HUD-less UI compositing!
+    float3 raw1 = r_input_rgb1.Load(int3(tid.xy, 0)).rgb;
     float3 outRgb;
     if (outsideRect || reset != 0) {
-        outRgb = r_input_rgb1.Load(int3(tid.xy, 0)).rgb;
+        outRgb = raw1;
     } else {
         uint2 maskDim = tensorSizes[90].xy;
         uint s0W, s0H, s1W, s1H;
@@ -211,8 +198,8 @@ void mlfi_4k_pass190(uint3 tid : SV_DispatchThreadID) {
             }
             minVel = vMin;
 
-            float gradPx = length((vMax - vMin) * imgDim);
-            if (gradPx < 2.0f) {
+            float2 gradVec = (vMax - vMin) * imgDim;
+            if (dot(gradVec, gradVec) < 4.0f) {
                 // Smooth region (95%+ of screen): 1-step exact advection!
                 bestUvM = clamp(uv + DELTA_T * vC, generationRectMinUV, generationRectMaxUV);
                 bestErrPx = 0.0f;
@@ -295,25 +282,16 @@ void mlfi_4k_pass190(uint3 tid : SV_DispatchThreadID) {
             uvFlow1 = clamp(uv + (1.0f - TARGET_T) * vFlow, generationRectMinUV, generationRectMaxUV);
         }
 
-        float3 cSplat1, cSplat0, cFlow0, cFlow1;
-        if (abs(DELTA_T) < 1e-5f) {
-            cSplat1 = r_input_rgb1.SampleLevel(g_sampler_linear, uvSplat1, 0.0f).rgb;
-            cSplat0 = r_input_rgb0.SampleLevel(g_sampler_linear, uvSplat0, 0.0f).rgb;
-            cFlow0  = r_input_rgb0.SampleLevel(g_sampler_linear, uvFlow0,  0.0f).rgb;
-            cFlow1  = r_input_rgb1.SampleLevel(g_sampler_linear, uvFlow1,  0.0f).rgb;
-        } else {
-            // Use hardware linear if linear, or true bilinear for crisp sub-pixel fractional t!
-            cSplat1 = sampleRgbBilinear(r_input_rgb1, uvSplat1, imgDim, maxCoord);
-            cSplat0 = sampleRgbBilinear(r_input_rgb0, uvSplat0, imgDim, maxCoord);
-            cFlow0  = r_input_rgb0.SampleLevel(g_sampler_linear, uvFlow0, 0.0f).rgb;
-            cFlow1  = r_input_rgb1.SampleLevel(g_sampler_linear, uvFlow1, 0.0f).rgb;
-        }
+        // Hardware bilinear SampleLevel (g_sampler_linear s0 is verified AMD static linear sampler!)
+        float3 cSplat1 = r_input_rgb1.SampleLevel(g_sampler_linear, uvSplat1, 0.0f).rgb;
+        float3 cSplat0 = r_input_rgb0.SampleLevel(g_sampler_linear, uvSplat0, 0.0f).rgb;
+        float3 cFlow0  = r_input_rgb0.SampleLevel(g_sampler_linear, uvFlow0,  0.0f).rgb;
+        float3 cFlow1  = r_input_rgb1.SampleLevel(g_sampler_linear, uvFlow1,  0.0f).rgb;
 
         float3 blendA = lerp(cSplat0, cSplat1, v1Valid);
         float3 blendB = lerp(cSplat1, cSplat0, v0Valid);
 
         float3 raw0 = r_input_rgb0.Load(int3(tid.xy, 0)).rgb;
-        float3 raw1 = r_input_rgb1.Load(int3(tid.xy, 0)).rgb;
         float3 cStatic = lerp(raw0, raw1, TARGET_T);
 
         float b0 = lerp(SCALE_1, SCALE_0, v1Valid);
@@ -332,10 +310,10 @@ void mlfi_4k_pass190(uint3 tid : SV_DispatchThreadID) {
             float3 bgFallback;
             if (TARGET_T < 0.5f) {
                 float2 uvBg0 = clamp(uv - TARGET_T * minVel, generationRectMinUV, generationRectMaxUV);
-                bgFallback = sampleRgbBilinear(r_input_rgb0, uvBg0, imgDim, maxCoord);
+                bgFallback = r_input_rgb0.SampleLevel(g_sampler_linear, uvBg0, 0.0f).rgb;
             } else {
                 float2 uvBg1 = clamp(uv + (1.0f - TARGET_T) * minVel, generationRectMinUV, generationRectMaxUV);
-                bgFallback = sampleRgbBilinear(r_input_rgb1, uvBg1, imgDim, maxCoord);
+                bgFallback = r_input_rgb1.SampleLevel(g_sampler_linear, uvBg1, 0.0f).rgb;
             }
             float blendBg = saturate((bestErrPx - 1.25f) * 1.25f);
             synthRgb = lerp(synthRgb, bgFallback, blendBg);
@@ -344,13 +322,13 @@ void mlfi_4k_pass190(uint3 tid : SV_DispatchThreadID) {
         outRgb = synthRgb;
     }
 
-    // Exact AMD HUD-less UI compositing
+    // Exact AMD HUD-less UI compositing (reuses already-loaded raw1!)
     if (hudlessAttachedFactor != 0) {
         float3 hudUi = r_hudless_ui.Load(int3(tid.xy, 0)).rgb;
         if (outsideRect) {
             outRgb = hudUi;
         } else {
-            float3 curRgb = r_input_rgb1.Load(int3(tid.xy, 0)).rgb;
+            float3 curRgb = raw1;
             float3 diff = abs(curRgb - hudUi);
             if (diff.r > 0.0f || diff.g > 0.0f || diff.b > 0.0f) {
                 float3 linCur = curRgb;

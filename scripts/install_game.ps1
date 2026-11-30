@@ -100,18 +100,22 @@ if ($Uninstall) {
     exit 0
 }
 
-# 1. Verify global cache (%LOCALAPPDATA%\RDNA3-MLFG\) has fsr402_core.dll + shader packs
+# 1. Verify global cache (%LOCALAPPDATA%\RDNA3-MLFG\) has fsr402_core.dll + up-to-date v1.4.5 shader packs
+$ShaderPackVer = "v1.4.5"
 $coreCache = Join-Path $LocalCache "fsr402_core.dll"
 $r3Cache   = Join-Path $LocalCache "rdna3_island.bin"
 $r2Cache   = Join-Path $LocalCache "rdna2_shaders.bin"
+$verCache  = Join-Path $LocalCache "shader_pack_ver.txt"
 
 $hasCore   = Test-Path $coreCache
-$hasPacks  = (Test-Path $r3Cache) -and (Test-Path $r2Cache)
+$packFresh = (Test-Path $verCache) -and ((Get-Content $verCache -Raw -ErrorAction SilentlyContinue).Trim() -eq $ShaderPackVer)
+$hasPacks  = (Test-Path $r3Cache) -and (Test-Path $r2Cache) -and $packFresh
 
 # Auto-locate official AMD FSR 4.0.2 core DLL (skipping our own small proxy wrapper!)
 if (!$hasCore -or !$hasPacks) {
     if (!$Fsr402Dll) {
         $searchCands = @(
+            $coreCache,
             (Join-Path $TargetDir "amd_fidelityfx_framegeneration_dx12.dll.old"),
             (Join-Path $TargetDir "amd_fidelityfx_framegeneration_dx12_orig.dll"),
             (Join-Path $TargetDir "amd_fidelityfx_framegeneration_dx12.dll"),
@@ -143,16 +147,29 @@ if (!$hasCore -or !$hasPacks) {
         exit 1
     }
     if ($hasPacks -and !$hasCore) {
-        # Upgrading from v1.3.x where shader packs already exist — just cache fsr402_core.dll instantly!
         New-Item -ItemType Directory -Path $LocalCache -Force | Out-Null
         Copy-Item $Fsr402Dll $coreCache -Force
-        Write-Host "[GUNCELLEME] Mevcut shader paketleri korundu; fsr402_core.dll aninda onbellege alindi!" -ForegroundColor Green
+        Write-Host "[GUNCELLEME] Mevcut $ShaderPackVer shader paketleri korundu; fsr402_core.dll aninda onbellege alindi!" -ForegroundColor Green
     } else {
         $setupScript = Join-Path $ScriptDir "setup_shaders.ps1"
         if (!(Test-Path $setupScript)) { $setupScript = Join-Path $ScriptDir "..\scripts\setup_shaders.ps1" }
-        Write-Host "Global FSR 4.0.2 cekirdek & shader onbellegi olusturuluyor..." -ForegroundColor Cyan
+        if ($hasCore -and !$packFresh) {
+            Write-Host "[GUNCELLEME] Yeni $ShaderPackVer hizlandirilmis RDNA 2/3 shader paketleri otomatik yenileniyor (~15 sn)..." -ForegroundColor Cyan
+        } else {
+            Write-Host "Global FSR 4.0.2 cekirdek & shader onbellegi olusturuluyor..." -ForegroundColor Cyan
+        }
         & $setupScript -OrigDll $Fsr402Dll -OutDir $LocalCache
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    }
+}
+
+# If an older install left local rdna2_shaders.bin / rdna3_island.bin inside the game folder, refresh them so the game uses v1.4.5!
+foreach ($oldBin in @("rdna2_shaders.bin", "rdna3_island.bin")) {
+    $localBin = Join-Path $TargetDir $oldBin
+    $cacheBin = Join-Path $LocalCache $oldBin
+    if ((Test-Path $localBin) -and (Test-Path $cacheBin)) {
+        Copy-Item $cacheBin $localBin -Force
+        Write-Host "  [GUNCELLENDI] Oyun klasorundeki $oldBin -> $ShaderPackVer surumune yukseltildi" -ForegroundColor Green
     }
 }
 

@@ -61,7 +61,7 @@ For RX 7800 XT 1440p benchmarks comparing FSR 4.0.2 MLFG vs FSR 3.1.6, see [docs
 
 ## Quick Installation (Players — No Compiler Required!)
 
-1. Download **`rdna3-rdna2-fsr4mfg-v1.4.4-release.zip`** and extract it to any folder (e.g. `C:\RDNA3-MLFG\`).
+1. Download **`rdna3-rdna2-fsr4mfg-v1.4.5-release.zip`** and extract it to any folder (e.g. `C:\RDNA3-MLFG\`).
 2. **One-time global setup — double-click `setup_shaders.bat` once:**
    - Automatically finds (or prompts for) your official AMD FSR **4.0.2** `amd_fidelityfx_framegeneration_dx12.dll`, locates/downloads Microsoft's open-source `dxc.exe`, and builds `rdna3_island.bin` + `rdna2_shaders.bin` locally in ~15 seconds.
    - Caches both the shader packs and `fsr402_core.dll` in `%LOCALAPPDATA%\RDNA3-MLFG\`, so you only need to run this **once** for all games on your PC.

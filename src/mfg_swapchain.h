@@ -95,7 +95,8 @@ struct EngineState {
     std::unordered_map<void*, ContextPsos> ctxPsos;
     ContextPsos activeDispatchPsos{};
 
-    // 4-slot GPU texture ring holding extra generated frames (G0 for 3x/4x, G1 for 4x) in COMMON state
+    // 6-slot GPU texture ring holding subsequent generated frames (3x: [0]=t67; 4x: [0]=t50, [1]=t75) in COMMON state.
+    // First sub-frame (3x: t33; 4x: t25) stays in AMD's outTex -> blitted straight into bb0 with ZERO extra CopyResource!
     ID3D12Resource* extraRing[RING_SLOTS][2] = {};
     UINT            extraW = 0, extraH = 0;
     DXGI_FORMAT     extraFmt = DXGI_FORMAT_UNKNOWN;
@@ -124,11 +125,6 @@ struct EngineState {
     ID3D12Fence*               fence = nullptr;
     HANDLE                     fenceEv = nullptr;
     UINT64                     fenceVal = 0;
-
-    // Saved copy of AMD's G_last backbuffer during multi-frame present
-    ID3D12Resource* savedLastTex = nullptr;
-    UINT            savedW = 0, savedH = 0;
-    DXGI_FORMAT     savedFmt = DXGI_FORMAT_UNKNOWN;
 
     // Timing state: baseDtMs is measured STRICTLY on Game Thread (ffxSC->Present), never polluted by Present sleeps!
     LARGE_INTEGER qpcFreq{};
@@ -719,9 +715,6 @@ static void drainPresentQueueGpu() {
 static void releasePresentGpuResources() {
     drainPresentQueueGpu();
     g_mfg.overlay.releaseGpu();
-    if (g_mfg.savedLastTex) { g_mfg.savedLastTex->Release(); g_mfg.savedLastTex = nullptr; }
-    g_mfg.savedW = g_mfg.savedH = 0;
-    g_mfg.savedFmt = DXGI_FORMAT_UNKNOWN;
     releaseExtraTextures();
     {
         std::lock_guard<std::mutex> qlk(g_mfg.queueMtx);
@@ -908,7 +901,7 @@ static bool ensureExtraTextures(ID3D12Device* dev, ID3D12Resource* refOut) {
     return true;
 }
 
-static bool ensurePresentCmdAndSaved(ID3D12Resource* bb) {
+static bool ensurePresentCmd(ID3D12Resource* bb) {
     if (!g_mfg.presentQueue || !bb) return false;
     if (!g_mfg.presentDev) {
         if (FAILED(g_mfg.presentQueue->GetDevice(IID_PPV_ARGS(&g_mfg.presentDev)))) return false;
@@ -925,23 +918,6 @@ static bool ensurePresentCmdAndSaved(ID3D12Resource* bb) {
             if (FAILED(g_mfg.presentDev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, g_mfg.cmdAlloc[i], nullptr, IID_PPV_ARGS(&g_mfg.cmdList[i])))) return false;
             g_mfg.cmdList[i]->Close();
         }
-    }
-    D3D12_RESOURCE_DESC rd = bb->GetDesc();
-    if (!g_mfg.savedLastTex || g_mfg.savedW != (UINT)rd.Width || g_mfg.savedH != rd.Height || g_mfg.savedFmt != rd.Format) {
-        if (g_mfg.savedLastTex) { g_mfg.savedLastTex->Release(); g_mfg.savedLastTex = nullptr; }
-        D3D12_HEAP_PROPERTIES hp = {D3D12_HEAP_TYPE_DEFAULT};
-        D3D12_RESOURCE_DESC nd = {};
-        nd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-        nd.Width = rd.Width; nd.Height = rd.Height;
-        nd.DepthOrArraySize = 1; nd.MipLevels = 1;
-        nd.Format = rd.Format; nd.SampleDesc.Count = 1;
-        if (FAILED(g_mfg.presentDev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &nd,
-                D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&g_mfg.savedLastTex)))) {
-            return false;
-        }
-        g_mfg.savedW = (UINT)rd.Width;
-        g_mfg.savedH = rd.Height;
-        g_mfg.savedFmt = rd.Format;
     }
     return true;
 }
@@ -1016,10 +992,9 @@ static void recordCopy(ID3D12GraphicsCommandList* cl, ID3D12Resource* dst, ID3D1
     }
 }
 
-// Fused non-blocking GPU submission: optionally saves bb->savedLastTex, copies srcTex->bb, draws overlay!
+// Fused non-blocking GPU submission: optionally copies srcTex->bb and/or draws overlay!
 static void submitSubFrameBlitAsync(
     ID3D12Resource* bb,
-    bool saveBbFirst,
     ID3D12Resource* srcTex,
     D3D12_RESOURCE_STATES srcRestState,
     bool drawOverlay,
@@ -1027,17 +1002,6 @@ static void submitSubFrameBlitAsync(
 {
     uint32_t slot = 0;
     ID3D12GraphicsCommandList* cl = beginPresentCmd(slot);
-
-    if (saveBbFirst && g_mfg.savedLastTex) {
-        D3D12_RESOURCE_BARRIER b1 = {};
-        b1.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        b1.Transition = {bb, 0, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE};
-        cl->ResourceBarrier(1, &b1);
-        recordCopy(cl, g_mfg.savedLastTex, bb);
-        b1.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
-        b1.Transition.StateAfter  = D3D12_RESOURCE_STATE_PRESENT;
-        cl->ResourceBarrier(1, &b1);
-    }
 
     if (srcTex) {
         D3D12_RESOURCE_BARRIER b1[2] = {};
@@ -1134,23 +1098,26 @@ static void STDMETHODCALLTYPE hook_MfgDispatch(ID3D12GraphicsCommandList* cl, UI
         const auto& cp = g_mfg.activeDispatchPsos;
         const int s = g_mfg.curDispatchSlot;
         if (cp.psoStock190 && g_mfg.curClPso == cp.psoStock190 && g_mfg.curDispatchOut) {
+            // Reverse chronological dispatch: write LATER sub-frames into extraRing, and leave the FIRST sub-frame
+            // (t=0.33 for 3x, t=0.25 for 4x) directly in AMD's outTex so AMD blits it straight into bb0!
+            // Eliminates savedLastTex + 2 full-frame 3D-queue CopyResource passes + 4 barriers EVERY frame!
             if (g_mfg.curDispatchMult == 3 && cp.psoT33 && cp.psoT67 && g_mfg.extraRing[s][0]) {
-                psoFn(cl, cp.psoT33);
+                psoFn(cl, cp.psoT67);
                 dispFn(cl, gx, gy, gz);
                 copyOutToExtra(cl, g_mfg.extraRing[s][0]);
-                psoFn(cl, cp.psoT67);
+                psoFn(cl, cp.psoT33);
                 dispFn(cl, gx, gy, gz);
                 psoFn(cl, cp.psoStock190);
                 g_mfg.dispatchedExtra = true;
                 return;
             } else if (g_mfg.curDispatchMult == 4 && cp.psoT25 && cp.psoT75 && g_mfg.extraRing[s][0] && g_mfg.extraRing[s][1]) {
-                psoFn(cl, cp.psoT25);
-                dispFn(cl, gx, gy, gz);
-                copyOutToExtra(cl, g_mfg.extraRing[s][0]);
-                psoFn(cl, cp.psoStock190);
+                psoFn(cl, cp.psoT75);
                 dispFn(cl, gx, gy, gz);
                 copyOutToExtra(cl, g_mfg.extraRing[s][1]);
-                psoFn(cl, cp.psoT75);
+                psoFn(cl, cp.psoStock190);
+                dispFn(cl, gx, gy, gz);
+                copyOutToExtra(cl, g_mfg.extraRing[s][0]);
+                psoFn(cl, cp.psoT25);
                 dispFn(cl, gx, gy, gz);
                 psoFn(cl, cp.psoStock190);
                 g_mfg.dispatchedExtra = true;
@@ -1560,9 +1527,13 @@ static HRESULT handleRealPresent(
 
         UINT idx0 = sc4->GetCurrentBackBufferIndex();
         ID3D12Resource* bb0 = nullptr;
-        if (SUCCEEDED(sc4->GetBuffer(idx0, IID_PPV_ARGS(&bb0))) && bb0 && ensurePresentCmdAndSaved(bb0)) {
+        if (SUCCEEDED(sc4->GetBuffer(idx0, IID_PPV_ARGS(&bb0))) && bb0 && ensurePresentCmd(bb0)) {
             LARGE_INTEGER c0{}, c1{};
-            submitSubFrameBlitAsync(bb0, true, g_mfg.extraRing[ent.ringSlot][0], D3D12_RESOURCE_STATE_COMMON, needOverlay, true);
+            // Sub-frame 0 (3x: t=0.33, 4x: t=0.25) is ALREADY in bb0 via AMD's outTex blit!
+            // Zero CopyResource, zero barriers, zero GPU submit unless overlay is open!
+            if (needOverlay) {
+                submitSubFrameBlitAsync(bb0, nullptr, D3D12_RESOURCE_STATE_COMMON, true, true);
+            }
             bb0->Release();
             QueryPerformanceCounter(&c0);
             HRESULT hr = callOrig(0, subFlags);
@@ -1576,30 +1547,37 @@ static HRESULT handleRealPresent(
             };
 
             double orig1Ms = 0.0, origLMs = 0.0;
-            if (canContinue() && ent.extraCnt == 2 && g_mfg.extraRing[ent.ringSlot][1]) {
+            // Sub-frame 1 (3x: t=0.67 [final], 4x: t=0.50 [middle]) -> extraRing[slot][0]
+            if (canContinue() && g_mfg.extraRing[ent.ringSlot][0]) {
                 hybridWaitUntil(t0.QuadPart + subTicks, subDtMs);
                 if (canContinue()) {
                     UINT idx1 = sc4->GetCurrentBackBufferIndex();
                     ID3D12Resource* bb1 = nullptr;
                     if (SUCCEEDED(sc4->GetBuffer(idx1, IID_PPV_ARGS(&bb1))) && bb1) {
-                        submitSubFrameBlitAsync(bb1, false, g_mfg.extraRing[ent.ringSlot][1], D3D12_RESOURCE_STATE_COMMON, needOverlay, true);
+                        submitSubFrameBlitAsync(bb1, g_mfg.extraRing[ent.ringSlot][0], D3D12_RESOURCE_STATE_COMMON, needOverlay, true);
                         bb1->Release();
                         notifyAmdAntiLag2Interpolated(sc);
                         QueryPerformanceCounter(&c0);
                         hr = callOrig(0, subFlags);
                         QueryPerformanceCounter(&c1);
-                        orig1Ms = 1000.0 * double(c1.QuadPart - c0.QuadPart) / double(g_mfg.qpcFreq.QuadPart);
+                        if (ent.extraCnt == 1) {
+                            g_mfg.lastGenLastPresentQpc = c0.QuadPart;
+                            origLMs = 1000.0 * double(c1.QuadPart - c0.QuadPart) / double(g_mfg.qpcFreq.QuadPart);
+                        } else {
+                            orig1Ms = 1000.0 * double(c1.QuadPart - c0.QuadPart) / double(g_mfg.qpcFreq.QuadPart);
+                        }
                     }
                 }
             }
 
-            if (canContinue()) {
-                hybridWaitUntil(t0.QuadPart + (int64_t)ent.extraCnt * subTicks, subDtMs);
+            // Sub-frame 2 (4x only: t=0.75 [final]) -> extraRing[slot][1]
+            if (canContinue() && ent.extraCnt == 2 && g_mfg.extraRing[ent.ringSlot][1]) {
+                hybridWaitUntil(t0.QuadPart + 2LL * subTicks, subDtMs);
                 if (canContinue()) {
                     UINT idxL = sc4->GetCurrentBackBufferIndex();
                     ID3D12Resource* bbL = nullptr;
                     if (SUCCEEDED(sc4->GetBuffer(idxL, IID_PPV_ARGS(&bbL))) && bbL) {
-                        submitSubFrameBlitAsync(bbL, false, g_mfg.savedLastTex, D3D12_RESOURCE_STATE_COPY_DEST, needOverlay, true);
+                        submitSubFrameBlitAsync(bbL, g_mfg.extraRing[ent.ringSlot][1], D3D12_RESOURCE_STATE_COMMON, needOverlay, true);
                         bbL->Release();
                         notifyAmdAntiLag2Interpolated(sc);
                         QueryPerformanceCounter(&c0);
@@ -1646,8 +1624,8 @@ static HRESULT handleRealPresent(
     if (needOverlay && g_mfg.presentQueue && sc4) {
         UINT idx = sc4->GetCurrentBackBufferIndex();
         ID3D12Resource* bb = nullptr;
-        if (SUCCEEDED(sc4->GetBuffer(idx, IID_PPV_ARGS(&bb))) && bb && ensurePresentCmdAndSaved(bb)) {
-            submitSubFrameBlitAsync(bb, false, nullptr, D3D12_RESOURCE_STATE_COMMON, true, fgActive);
+        if (SUCCEEDED(sc4->GetBuffer(idx, IID_PPV_ARGS(&bb))) && bb && ensurePresentCmd(bb)) {
+            submitSubFrameBlitAsync(bb, nullptr, D3D12_RESOURCE_STATE_COMMON, true, fgActive);
             bb->Release();
         } else if (bb) {
             bb->Release();
