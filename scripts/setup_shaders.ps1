@@ -1,12 +1,13 @@
 ﻿<#
 .SYNOPSIS
     Generates local RDNA 3 (rdna3_island.bin) and RDNA 2 (rdna2_shaders.bin) shader packs
-    on the user's machine from their own official AMD FSR 4.0.2 DLL.
+    on the user's machine from their own official AMD FSR 4.0.2 DLL (~28.3 MB).
 
 .DESCRIPTION
-    Zero compiler (g++) required! Uses the bundled prebuilt transpiler tools and Microsoft DXC
-    to generate compressed shader packs locally into %LOCALAPPDATA%\RDNA3-MLFG\ (shared across
-    all games) and into the game folder.
+    Zero compiler (g++) required! Auto-locates your official AMD FSR 4.0.2 DLL (or opens a
+    Windows File Picker when double-clicked), verifies it is NOT our own ~2 MB proxy DLL,
+    and generates compressed shader packs into %LOCALAPPDATA%\RDNA3-MLFG\ (shared across all games).
+    On RDNA 4 (RX 9000), skips shader transpilation completely (native FP8, MFG-only).
 #>
 param(
     [string]$OrigDll = "",
@@ -14,16 +15,57 @@ param(
     [string]$ToolsDir = "",
     [string]$OutDir = "",
     [int]$Jobs = 8,
-    [switch]$NoCacheCopy
+    [switch]$NoCacheCopy,
+    [switch]$NoGui
 )
 
 $ErrorActionPreference = "Stop"
-$ScriptDir = $PSScriptRoot
-
-# 1. Locate user's official AMD FSR 4.0.2 DLL (.dll.old, _orig.dll, fsr402_core.dll, or global cache)
+$ScriptDir  = $PSScriptRoot
 $LocalCache = Join-Path $env:LOCALAPPDATA "RDNA3-MLFG"
-if (!$OrigDll) {
-    $candidates = @(
+
+Write-Host "=====================================================================" -ForegroundColor Cyan
+Write-Host "  RDNA 4 / 3 / 2 FSR 4.0.2 MLFG + MFG — Global Shader & Core Setup" -ForegroundColor Cyan
+Write-Host "=====================================================================" -ForegroundColor Cyan
+
+function Test-IsOurProxyDll([string]$Path) {
+    if (!(Test-Path $Path -PathType Leaf)) { return $false }
+    $len = (Get-Item $Path).Length
+    if ($len -lt 15MB) {
+        $fvi = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($Path)
+        if ($fvi.ProductName -like "*RDNA*" -or $fvi.FileDescription -like "*RDNA*" -or $fvi.LegalCopyright -like "*Zero Derived*") {
+            return $true
+        }
+    }
+    return $false
+}
+
+function Test-OfficialFsr402Dll([string]$Path) {
+    if (!(Test-Path $Path -PathType Leaf)) { return $false }
+    $len = (Get-Item $Path).Length
+    if ($len -lt 15MB) { return $false }
+    if (Test-IsOurProxyDll $Path) { return $false }
+    $fvi = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($Path)
+    return ($fvi.FileVersion -like "4.0.2.*")
+}
+
+function Find-OfficialFsr402InDir([string]$Dir, [int]$MaxDepth = 3) {
+    if (!$Dir -or !(Test-Path $Dir -PathType Container)) { return "" }
+    $names = @("amd_fidelityfx_framegeneration_dx12.dll.old", "amd_fidelityfx_framegeneration_dx12_orig.dll", "fsr402_core.dll", "amd_fidelityfx_framegeneration_dx12.dll")
+    foreach ($n in $names) {
+        $p = Join-Path $Dir $n
+        if (Test-OfficialFsr402Dll $p) { return $p }
+    }
+    $hits = Get-ChildItem $Dir -Recurse -Depth $MaxDepth -File -ErrorAction SilentlyContinue |
+        Where-Object { ($_.Length -gt 15MB) -and ($_.Name -match "(?i)^(amd_fidelityfx_framegeneration_dx12(\.dll\.old|_orig\.dll|\.dll)|fsr402_core\.dll)$") }
+    foreach ($h in $hits) {
+        if (Test-OfficialFsr402Dll $h.FullName) { return $h.FullName }
+    }
+    return ""
+}
+
+function Find-OfficialFsr402Auto() {
+    # 1) Fast local & cache checks
+    $fastCands = @(
         (Join-Path $ScriptDir "amd_fidelityfx_framegeneration_dx12.dll.old"),
         (Join-Path $ScriptDir "amd_fidelityfx_framegeneration_dx12_orig.dll"),
         (Join-Path $ScriptDir "fsr402_core.dll"),
@@ -32,36 +74,172 @@ if (!$OrigDll) {
         (Join-Path (Get-Location).Path "fsr402_core.dll"),
         (Join-Path $LocalCache "fsr402_core.dll")
     )
-    foreach ($c in $candidates) {
-        if (Test-Path $c) { $OrigDll = $c; break }
+    foreach ($c in $fastCands) {
+        if (Test-OfficialFsr402Dll $c) { return $c }
+    }
+
+    Write-Host "Resmi AMD FSR 4.0.2 (~28.3 MB) DLL otomatik araniyor (Steam kutuphaneleri & Indirilenler)..." -ForegroundColor Cyan
+    # 2) Steam libraries from libraryfolders.vdf (fast, targeted steamapps\common scan only)
+    $steamRoots = [System.Collections.Generic.List[string]]::new()
+    try {
+        $regSteam = (Get-ItemProperty "HKCU:\Software\Valve\Steam" -ErrorAction SilentlyContinue).SteamPath
+        if ($regSteam) { $steamRoots.Add($regSteam.Replace("/", "\")) }
+    } catch {}
+    foreach ($defSteam in @("C:\Program Files (x86)\Steam", "C:\Program Files\Steam")) {
+        if ((Test-Path $defSteam) -and !($steamRoots -contains $defSteam)) { $steamRoots.Add($defSteam) }
+    }
+    $libPaths = [System.Collections.Generic.List[string]]::new()
+    foreach ($sr in $steamRoots) {
+        if (Test-Path (Join-Path $sr "steamapps\common")) { $libPaths.Add((Join-Path $sr "steamapps\common")) }
+        $vdf = Join-Path $sr "steamapps\libraryfolders.vdf"
+        if (Test-Path $vdf) {
+            $txt = Get-Content $vdf -Raw -ErrorAction SilentlyContinue
+            foreach ($m in [regex]::Matches($txt, '"path"\s+"([^"]+)"')) {
+                $lp = $m.Groups[1].Value.Replace("\\", "\")
+                $common = Join-Path $lp "steamapps\common"
+                if ((Test-Path $common) -and !($libPaths -contains $common)) { $libPaths.Add($common) }
+            }
+        }
+    }
+    foreach ($commonDir in $libPaths) {
+        $found = Find-OfficialFsr402InDir $commonDir 3
+        if ($found) { return $found }
+    }
+
+    # 3) User Downloads / Desktop shallow check (depth 1)
+    foreach ($uDir in @((Join-Path $env:USERPROFILE "Downloads"), (Join-Path $env:USERPROFILE "Desktop"))) {
+        $found = Find-OfficialFsr402InDir $uDir 1
+        if ($found) { return $found }
+    }
+    return ""
+}
+
+function Show-Fsr402FilePicker() {
+    if ($NoGui -or ![Environment]::UserInteractive) { return "" }
+    try {
+        Add-Type -AssemblyName System.Windows.Forms | Out-Null
+        $top = New-Object System.Windows.Forms.Form
+        $top.TopMost = $true
+        $top.StartPosition = "Manual"
+        $top.Location = New-Object System.Drawing.Point(-32000, -32000)
+        $top.Size = New-Object System.Drawing.Size(1, 1)
+        $top.ShowInTaskbar = $false
+
+        $dlg = New-Object System.Windows.Forms.OpenFileDialog
+        $dlg.Title = "Resmi AMD FSR 4.0.2 (~28.3 MB) DLL Secin / Select OFFICIAL AMD FSR 4.0.2 (~28.3 MB) DLL"
+        $dlg.Filter = "AMD FSR 4.0.2 DLL (amd_fidelityfx_framegeneration_dx12.dll*)|amd_fidelityfx_framegeneration_dx12.dll*;fsr402_core.dll|All DLL/Backup Files (*.dll;*.old)|*.dll;*.old|All Files (*.*)|*.*"
+        $dlg.CheckFileExists = $true
+        $res = $dlg.ShowDialog($top)
+        $picked = if ($res -eq [System.Windows.Forms.DialogResult]::OK) { $dlg.FileName } else { "" }
+        $dlg.Dispose()
+        $top.Dispose()
+        return $picked
+    } catch {
+        return ""
     }
 }
-if (!$OrigDll -or !(Test-Path $OrigDll)) {
-    Write-Host "Official AMD FSR 4.0.2 DLL not found automatically." -ForegroundColor Yellow
-    Write-Host "Please drag-and-drop your official AMD FSR 4.0.2 (4.0.2.4555)" -ForegroundColor Yellow
-    Write-Host "  'amd_fidelityfx_framegeneration_dx12.dll' onto setup_shaders.bat," -ForegroundColor Cyan
-    Write-Host "or rename it to 'amd_fidelityfx_framegeneration_dx12.dll.old' in this folder." -ForegroundColor Yellow
-    Write-Host "Note: You only need to do this ONCE on your PC; it will be cached globally in:" -ForegroundColor Gray
-    Write-Host "  $LocalCache\fsr402_core.dll" -ForegroundColor Gray
+
+# 1. Locate user's official AMD FSR 4.0.2 DLL (~28.3 MB)
+if ($OrigDll) {
+    $OrigDll = $OrigDll.Trim('"').Trim()
+    if (Test-Path $OrigDll -PathType Container) {
+        $inDir = Find-OfficialFsr402InDir $OrigDll 3
+        if ($inDir) {
+            $OrigDll = $inDir
+        } else {
+            Write-Host "[HATA / ERROR] Verilen klasorde resmi AMD FSR 4.0.2 (~28.3 MB) DLL bulunamadi: $OrigDll" -ForegroundColor Red
+            exit 1
+        }
+    }
+}
+
+if (!$OrigDll) {
+    $OrigDll = Find-OfficialFsr402Auto
+}
+
+if (!$OrigDll -or !(Test-Path $OrigDll -PathType Leaf)) {
+    Write-Host ""
+    Write-Host "[BILGI] Resmi AMD FSR 4.0.2 (~28.3 MB) DLL otomatik bulunamadi." -ForegroundColor Yellow
+    Write-Host "  DIKKAT: ZIP icinden cikan ~2 MB'lik bizim proxy DLL'imizi DEGIL," -ForegroundColor Yellow
+    Write-Host "  resmi ~28.3 MB'lik AMD FSR 4.0.2 (4.0.2.4555) 'amd_fidelityfx_framegeneration_dx12.dll' dosyasini secin!" -ForegroundColor Cyan
+    Write-Host "  (Oyun klasorunuzden veya AMD FidelityFX SDK 2.x icinden alabilirsiniz.)" -ForegroundColor Gray
+    Write-Host ""
+    $picked = Show-Fsr402FilePicker
+    if ($picked) {
+        $OrigDll = $picked
+    } elseif ([Environment]::UserInteractive -and !$NoGui) {
+        $typed = Read-Host "Resmi AMD FSR 4.0.2 (~28.3 MB) DLL (veya FSR 4.0.2 oyun klasoru) yolunu yapistirin"
+        $typed = $typed.Trim('"').Trim()
+        if ($typed -and (Test-Path $typed -PathType Container)) {
+            $OrigDll = Find-OfficialFsr402InDir $typed 3
+        } else {
+            $OrigDll = $typed
+        }
+    }
+}
+
+if (!$OrigDll -or !(Test-Path $OrigDll -PathType Leaf)) {
+    Write-Host "[HATA / ERROR] Resmi AMD FSR 4.0.2 DLL secilmedi veya bulunamadi." -ForegroundColor Red
     exit 1
 }
-$OrigDllAbs = (Resolve-Path $OrigDll).Path
-$TargetDir = if ($OutDir) { $OutDir } else { Split-Path $OrigDllAbs -Parent }
-Write-Host "Using official AMD DLL: $OrigDllAbs" -ForegroundColor Green
 
-# Verify this is official AMD FSR 4.0.2 (4.0.2.4555) — NOT FSR 3.1.x or FSR 4.0.1!
+$OrigDllAbs = (Resolve-Path $OrigDll).Path
+$OrigSize   = (Get-Item $OrigDllAbs).Length
+$OrigSizeMB = [math]::Round($OrigSize / 1MB, 2)
 $fvi = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($OrigDllAbs)
 $sha = (Get-FileHash $OrigDllAbs -Algorithm SHA256).Hash.ToLower()
+
+Write-Host "Using DLL: $OrigDllAbs ($OrigSizeMB MB)" -ForegroundColor Green
 Write-Host "  Detected FileVersion: $($fvi.FileVersion) | SHA-256: $sha" -ForegroundColor Gray
-if ($fvi.FileVersion -notlike "4.0.2.*") {
+
+# Strict validation: reject our own ~2 MB proxy DLL with a crystal-clear message!
+if ((Test-IsOurProxyDll $OrigDllAbs) -or ($OrigSize -lt 15MB)) {
     Write-Host ""
-    Write-Host "[ERROR] Wrong AMD FSR Frame Generation DLL version!" -ForegroundColor Red
-    Write-Host "  Found:    $($fvi.FileVersion) ($OrigDllAbs)" -ForegroundColor Red
-    Write-Host "  Required: Official AMD FSR 4.0.2 (4.0.2.4555)" -ForegroundColor Yellow
-    Write-Host "  Note: Many games ship with FSR 3.1.x or FSR 4.0.1 by default." -ForegroundColor Yellow
-    Write-Host "  Please place an official AMD FSR 4.0.2 (4.0.2.4555) DLL as 'amd_fidelityfx_framegeneration_dx12.dll.old' and re-run setup_shaders.bat." -ForegroundColor Yellow
+    Write-Host "=====================================================================" -ForegroundColor Red
+    Write-Host "[HATA / ERROR] YANLIS DLL SECILDI! (Bu projenin kendi ~2 MB proxy DLL'i)" -ForegroundColor Red
+    Write-Host "  You selected THIS project's own proxy DLL ($OrigSizeMB MB), NOT AMD's official DLL!" -ForegroundColor Red
+    Write-Host "=====================================================================" -ForegroundColor Red
+    Write-Host "  Secilen / Selected : $OrigDllAbs ($OrigSizeMB MB)" -ForegroundColor Yellow
+    Write-Host "  Gerekli / Required : Resmi AMD FSR 4.0.2 (4.0.2.4555, ~28.3 MB / 29,679,376 B)" -ForegroundColor Cyan
+    Write-Host ""
+    Write-Host "  Cozum / Fix:" -ForegroundColor White
+    Write-Host "   - ZIP arsivinden cikan ~2 MB'lik DLL'i DEGIL, resmi AMD FSR 4.0.2" -ForegroundColor Gray
+    Write-Host "     destekli bir oyunun orijinal ~28.3 MB'lik 'amd_fidelityfx_framegeneration_dx12.dll'" -ForegroundColor Gray
+    Write-Host "     dosyasini (veya yedeklediginiz .dll.old dosyasini) secin." -ForegroundColor Gray
     exit 1
 }
+
+if ($fvi.FileVersion -notlike "4.0.2.*") {
+    Write-Host ""
+    Write-Host "[HATA / ERROR] Yanlis AMD FSR Frame Generation DLL surumu!" -ForegroundColor Red
+    Write-Host "  Bulunan / Found    : $($fvi.FileVersion) ($OrigDllAbs)" -ForegroundColor Red
+    Write-Host "  Gerekli / Required : Resmi AMD FSR 4.0.2 (4.0.2.4555, ~28.3 MB)" -ForegroundColor Yellow
+    Write-Host "  Not: Bircok oyun varsayilan olarak FSR 3.1.x veya FSR 4.0.1 ile gelir." -ForegroundColor Gray
+    Write-Host "  Lutfen resmi AMD FSR 4.0.2 (4.0.2.4555) DLL dosyasini secip tekrar calistirin." -ForegroundColor Yellow
+    exit 1
+}
+
+# Detect RDNA 4 (RX 9000): zero local shader packs needed! Just cache fsr402_core.dll and exit cleanly.
+New-Item -ItemType Directory -Path $LocalCache -Force | Out-Null
+$isRdna4 = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Where-Object {
+    ($_.Name -match "RX 90\d\d") -or ($_.PNPDeviceID -match "VEN_1002&DEV_75[5-9][0-9A-Fa-f]")
+}).Count -gt 0
+if ($isRdna4 -and !$OutDir) {
+    $coreCache = Join-Path $LocalCache "fsr402_core.dll"
+    if ([IO.Path]::GetFullPath($OrigDllAbs) -ne [IO.Path]::GetFullPath($coreCache)) {
+        Copy-Item $OrigDllAbs $coreCache -Force
+    }
+    Write-Host ""
+    Write-Host "[OK] RDNA 4 (RX 9000) GPU algilandi!" -ForegroundColor Green
+    Write-Host "  RDNA 4 kartlarda donanimsal FP8 dogal calistigi icin yerel .bin shader paketine GEREK YOKTUR." -ForegroundColor Green
+    Write-Host "  Resmi cekirdek onbellege alindi: $coreCache" -ForegroundColor Cyan
+    Write-Host "  Simdi dogrudan install_game.bat ile oyunlariniza kurabilirsiniz!" -ForegroundColor Cyan
+    exit 0
+}
+
+# Default output directory is ALWAYS %LOCALAPPDATA%\RDNA3-MLFG\ (always writable, shared by all games)
+$TargetDir = if ($OutDir) { $OutDir } else { $LocalCache }
+New-Item -ItemType Directory -Path $TargetDir -Force | Out-Null
 
 # 2. Locate tools_bin directory
 if (!$ToolsDir) {
@@ -74,9 +252,6 @@ if (!$ToolsDir -or !(Test-Path (Join-Path $ToolsDir "extract_4k_shaders.exe"))) 
 }
 
 # 3. Locate Microsoft dxc.exe (local -> PATH -> Windows SDK -> %LOCALAPPDATA%\RDNA3-MLFG\dxc -> auto-download)
-$LocalCache = Join-Path $env:LOCALAPPDATA "RDNA3-MLFG"
-New-Item -ItemType Directory -Path $LocalCache -Force | Out-Null
-
 function Find-Dxc([string]$Explicit) {
     if ($Explicit -and (Test-Path $Explicit)) { return (Resolve-Path $Explicit).Path }
     $localCand = @(
@@ -173,6 +348,11 @@ try {
     Write-Host "[1/4] Extracting mlfi_4k_* shaders & disassembling locally..." -ForegroundColor Cyan
     Invoke-Checked (Join-Path $ToolsDir "extract_4k_shaders.exe") @($OrigDllAbs, $All4kDir)
 
+    $extractedCount = (Get-ChildItem $All4kDir -Filter "mlfi_4k_pass*.dxbc" -ErrorAction SilentlyContinue).Count
+    if ($extractedCount -lt 180) {
+        throw "Expected 191 official AMD FSR 4.0.2 MLFG shaders, but found only $extractedCount! Ensure you selected the official ~28.3 MB AMD FSR 4.0.2 (4.0.2.4555) DLL."
+    }
+
     $wmmaPasses = @(
         2,4,6,8,10,12,14,16,20,22,24,26,29,32,35,38,41,44,47,50,52,57,59,61,
         63,65,67,69,71,73,75,77,79,81,86,88,90,92,94,96,98,100,102,104,106,108,
@@ -191,7 +371,7 @@ try {
     }
     Invoke-DxcBatch $disTasks $Jobs
 
-    Write-Host "[2/4] Building local RDNA 3 FP16 island pack (31 passes)..." -ForegroundColor Cyan
+    Write-Host "[2/4] Building local RDNA 3 / 3.5 FP16 island pack (31 passes)..." -ForegroundColor Cyan
     Invoke-Checked (Join-Path $ToolsDir "transpile_fp8_island.exe") @($All4kLlDir, $IslandDir)
     Invoke-Checked (Join-Path $ToolsDir "gen_rdna3_fasternet.exe")  @($IslandDir, "1", "4")
     $islTasks = foreach ($pn in $islandPasses) {

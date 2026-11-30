@@ -14,12 +14,12 @@ Bu proje **AMD RDNA 4** (`RX 9060 / 9070 / 9070 XT` — %100 doğal FP8 WMMA, s�
 1. **`rdna-fsr4-mfg-v1.4.8-release.zip`** dosyasını bilgisayarınızda bir klasöre çıkarın (ör. `C:\RDNA-MLFG\`).
 2. **GPU Neslinize Göre Otomatik Kurulum:**
    - **RDNA 4 (`RX 9060 / 9070 / 9070 XT`) Kullanıcıları:** **`setup_shaders.bat` çalıştırmanıza GEREK YOKTUR!** Kartınız donanımsal FP8 WMMA'yı doğal desteklediği için hiçbir FP8→FP16 emülasyonu veya yerel `.bin` shader paketi kullanılmaz; doğrudan 3. adıma geçip oyun klasörünü `install_game.bat` üzerine bırakabilirsiniz. (Sadece oyun eski FSR `3.1.x / 4.0.1` ile geliyorsa tek seferlik resmi FSR 4.0.2 DLL yolu sorulur.)
-   - **RDNA 3 / 3.5 (`RX 7000`, ROG Ally `780M / 890M / 8060S`) ve RDNA 2 (`RX 6000`) Kullanıcıları — İlk seferde sadece 1 kez `setup_shaders.bat` çalıştırın:**
-     - Sisteminizdeki veya elinizdeki resmi AMD FSR **4.0.2** `amd_fidelityfx_framegeneration_dx12.dll` dosyasını otomatik bulur (veya yolunu sorar).
+   - **RDNA 3 / 3.5 (`RX 7000`, ROG Ally `780M / 890M / 8060S`) ve RDNA 2 (`RX 6000`) Kullanıcıları — İlk seferde sadece 1 kez `setup_shaders.bat` dosyasını çift tıklayın:**
+     - Steam kütüphanelerinizi, İndirilenler ve Masaüstü klasörlerinizi tarayarak resmi AMD FSR **4.0.2** `amd_fidelityfx_framegeneration_dx12.dll` dosyasını (**`~28.3 MB`** — ZIP içinden çıkan `~2 MB`'lık kendi proxy DLL'imizi *değil!*) otomatik bulur; bulamazsa Windows dosya seçici penceresini açar.
      - Microsoft'un açık kaynak `dxc.exe` aracını bulup (yoksa otomatik indirip) ~15 saniyede `rdna3_island.bin` + `rdna2_shaders.bin` shader paketlerini üretir.
      - Hem shader paketlerini hem de resmi FSR 4.0.2 çekirdeğini (`fsr402_core.dll`) `%LOCALAPPDATA%\RDNA3-MLFG\` önbelleğine kopyalar — bu sayede bu adımı bilgisayarınızda **yalnızca 1 kez** yapmanız tüm oyunlar için yeterlidir!
 3. **Herhangi bir oyuna tek tıkla kurulum — `install_game.bat`:**
-   - Oyun klasörünü doğrudan **`install_game.bat`** üzerine sürükleyip bırakın (veya çift tıklayıp oyun klasörünü seçin).
+   - **`install_game.bat`** dosyasına çift tıklayıp açılan Windows klasör seçiciden oyun klasörünü seçin (veya oyun klasörünü doğrudan `install_game.bat` üzerine sürükleyip bırakın).
    - Kurucu GPU neslinizi ve oyun klasöründeki (3 alt klasör derinliğine kadar) aşağıdaki tüm yapıları otomatik algılar, orijinal DLL'i `.dll.old` olarak yedekler ve doğru isimle proxy DLL'imizi kurar:
      - **Modüler FSR FG (`amd_fidelityfx_framegeneration_dx12.dll`)** — Sürümü `4.0.2`, `4.0.1` veya `3.1.x` olsa bile otomatik olarak önbellekteki FSR `4.0.2` MLFG'ye yükseltir.
      - **Tek DLL'li (Monolithic) FSR (`amd_fidelityfx_dx12.dll`)** — Upscaler isteklerini oyunun orijinal `amd_fidelityfx_dx12.dll.old` dosyasına yönlendirirken Frame Generation + SwapChain isteklerini FSR `4.0.2` MLFG + MFG motorumuza geçirir.

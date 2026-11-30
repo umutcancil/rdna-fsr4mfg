@@ -13,7 +13,8 @@
 param(
     [string]$GameDir = "",
     [string]$Fsr402Dll = "",
-    [switch]$Uninstall
+    [switch]$Uninstall,
+    [switch]$NoGui
 )
 
 $ErrorActionPreference = "Stop"
@@ -37,28 +38,134 @@ if (!$ProxyDll) {
     exit 1
 }
 
-# Prompt for game folder if not supplied
+function Show-GameFolderPicker() {
+    if ($NoGui -or ![Environment]::UserInteractive) { return "" }
+    try {
+        Add-Type -AssemblyName System.Windows.Forms | Out-Null
+        $top = New-Object System.Windows.Forms.Form
+        $top.TopMost = $true
+        $top.StartPosition = "Manual"
+        $top.Location = New-Object System.Drawing.Point(-32000, -32000)
+        $top.Size = New-Object System.Drawing.Size(1, 1)
+        $top.ShowInTaskbar = $false
+
+        $dlg = New-Object System.Windows.Forms.FolderBrowserDialog
+        $dlg.Description = "Oyun klasorunu secin / Select the game folder (e.g. Cyberpunk 2077, Crimson Desert)"
+        $dlg.ShowNewFolderButton = $false
+        $res = $dlg.ShowDialog($top)
+        $picked = if ($res -eq [System.Windows.Forms.DialogResult]::OK) { $dlg.SelectedPath } else { "" }
+        $dlg.Dispose()
+        $top.Dispose()
+        return $picked
+    } catch {
+        return ""
+    }
+}
+
+function Show-Fsr402FilePicker() {
+    if ($NoGui -or ![Environment]::UserInteractive) { return "" }
+    try {
+        Add-Type -AssemblyName System.Windows.Forms | Out-Null
+        $top = New-Object System.Windows.Forms.Form
+        $top.TopMost = $true
+        $top.StartPosition = "Manual"
+        $top.Location = New-Object System.Drawing.Point(-32000, -32000)
+        $top.Size = New-Object System.Drawing.Size(1, 1)
+        $top.ShowInTaskbar = $false
+
+        $dlg = New-Object System.Windows.Forms.OpenFileDialog
+        $dlg.Title = "Resmi AMD FSR 4.0.2 (~28.3 MB) DLL Secin / Select OFFICIAL AMD FSR 4.0.2 (~28.3 MB) DLL"
+        $dlg.Filter = "AMD FSR 4.0.2 DLL (amd_fidelityfx_framegeneration_dx12.dll*)|amd_fidelityfx_framegeneration_dx12.dll*;fsr402_core.dll|All DLL/Backup Files (*.dll;*.old)|*.dll;*.old|All Files (*.*)|*.*"
+        $dlg.CheckFileExists = $true
+        $res = $dlg.ShowDialog($top)
+        $picked = if ($res -eq [System.Windows.Forms.DialogResult]::OK) { $dlg.FileName } else { "" }
+        $dlg.Dispose()
+        $top.Dispose()
+        return $picked
+    } catch {
+        return ""
+    }
+}
+
+# Prompt for game folder via native Windows Folder Picker (fallback to console Read-Host)
 if (!$GameDir) {
-    $GameDir = Read-Host "Oyun klasor yolunu yapistirin (veya klasoru install_game.bat uzerine surukleyin)"
+    Write-Host "Oyun klasoru secim penceresi aciliyor..." -ForegroundColor Cyan
+    $GameDir = Show-GameFolderPicker
+    if (!$GameDir -and [Environment]::UserInteractive -and !$NoGui) {
+        $GameDir = Read-Host "Oyun klasor yolunu yapistirin (veya klasoru install_game.bat uzerine surukleyin)"
+    }
 }
 $GameDir = $GameDir.Trim('"').Trim()
+if ($GameDir -and (Test-Path $GameDir -PathType Leaf)) {
+    # If the user accidentally selected the game .exe or a .dll inside the folder, use its parent folder!
+    $GameDir = Split-Path $GameDir -Parent
+}
 if (!$GameDir -or !(Test-Path $GameDir -PathType Container)) {
-    Write-Host "[ERROR] Gecerli bir klasor bulunamadi: $GameDir" -ForegroundColor Red
+    Write-Host "[ERROR] Gecerli bir oyun klasoru secilmedi: $GameDir" -ForegroundColor Red
     exit 1
 }
 $GameDir = (Resolve-Path $GameDir).Path
 
-# Helper: check if a DLL is our own wrapper (by ProductName/InternalName or size < 4 MB)
+# Helper: check if a DLL is our own wrapper (by ProductName/FileDescription or size < 15 MB)
 function Test-IsOurWrapper([string]$DllPath) {
-    if (!(Test-Path $DllPath)) { return $false }
+    if (!(Test-Path $DllPath -PathType Leaf)) { return $false }
     $len = (Get-Item $DllPath).Length
-    if ($len -lt 4MB) {
+    if ($len -lt 15MB) {
         $fvi = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($DllPath)
-        if ($fvi.FileDescription -like "*RDNA*" -or $fvi.ProductName -like "*RDNA*" -or $fvi.OriginalFilename -like "*mlfg*") {
+        if ($fvi.FileDescription -like "*RDNA*" -or $fvi.ProductName -like "*RDNA*" -or $fvi.OriginalFilename -like "*mlfg*" -or $fvi.LegalCopyright -like "*Zero Derived*") {
             return $true
         }
     }
     return $false
+}
+
+function Test-OfficialFsr402Dll([string]$DllPath) {
+    if (!(Test-Path $DllPath -PathType Leaf)) { return $false }
+    if ((Get-Item $DllPath).Length -lt 15MB) { return $false }
+    if (Test-IsOurWrapper $DllPath) { return $false }
+    $fvi = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($DllPath)
+    return ($fvi.FileVersion -like "4.0.2.*")
+}
+
+function Find-OfficialFsr402InSteamAndUserDirs() {
+    $steamRoots = [System.Collections.Generic.List[string]]::new()
+    try {
+        $regSteam = (Get-ItemProperty "HKCU:\Software\Valve\Steam" -ErrorAction SilentlyContinue).SteamPath
+        if ($regSteam) { $steamRoots.Add($regSteam.Replace("/", "\")) }
+    } catch {}
+    foreach ($defSteam in @("C:\Program Files (x86)\Steam", "C:\Program Files\Steam")) {
+        if ((Test-Path $defSteam) -and !($steamRoots -contains $defSteam)) { $steamRoots.Add($defSteam) }
+    }
+    $scanDirs = [System.Collections.Generic.List[string]]::new()
+    foreach ($sr in $steamRoots) {
+        $c0 = Join-Path $sr "steamapps\common"
+        if ((Test-Path $c0) -and !($scanDirs -contains $c0)) { $scanDirs.Add($c0) }
+        $vdf = Join-Path $sr "steamapps\libraryfolders.vdf"
+        if (Test-Path $vdf) {
+            $txt = Get-Content $vdf -Raw -ErrorAction SilentlyContinue
+            foreach ($m in [regex]::Matches($txt, '"path"\s+"([^"]+)"')) {
+                $common = Join-Path ($m.Groups[1].Value.Replace("\\", "\")) "steamapps\common"
+                if ((Test-Path $common) -and !($scanDirs -contains $common)) { $scanDirs.Add($common) }
+            }
+        }
+    }
+    foreach ($dir in $scanDirs) {
+        $hits = Get-ChildItem $dir -Recurse -Depth 3 -File -ErrorAction SilentlyContinue |
+            Where-Object { ($_.Length -gt 15MB) -and ($_.Name -match "(?i)^(amd_fidelityfx_framegeneration_dx12(\.dll\.old|_orig\.dll|\.dll)|fsr402_core\.dll)$") }
+        foreach ($h in $hits) {
+            if (Test-OfficialFsr402Dll $h.FullName) { return $h.FullName }
+        }
+    }
+    foreach ($uDir in @((Join-Path $env:USERPROFILE "Downloads"), (Join-Path $env:USERPROFILE "Desktop"))) {
+        if (Test-Path $uDir) {
+            $hits = Get-ChildItem $uDir -Recurse -Depth 1 -File -ErrorAction SilentlyContinue |
+                Where-Object { ($_.Length -gt 15MB) -and ($_.Name -match "(?i)^(amd_fidelityfx_framegeneration_dx12(\.dll\.old|_orig\.dll|\.dll)|fsr402_core\.dll)$") }
+            foreach ($h in $hits) {
+                if (Test-OfficialFsr402Dll $h.FullName) { return $h.FullName }
+            }
+        }
+    }
+    return ""
 }
 
 # Helper: locate actual FSR DLL directory (also searches up to 3 levels deep e.g. Binaries\Win64, bin\x64)
@@ -112,14 +219,14 @@ $r3Cache   = Join-Path $LocalCache "rdna3_island.bin"
 $r2Cache   = Join-Path $LocalCache "rdna2_shaders.bin"
 $verCache  = Join-Path $LocalCache "shader_pack_ver.txt"
 
-$hasCore   = Test-Path $coreCache
+$hasCore   = Test-OfficialFsr402Dll $coreCache
 $packFresh = $isRdna4 -or ((Test-Path $verCache) -and ((Get-Content $verCache -Raw -ErrorAction SilentlyContinue).Trim() -eq $ShaderPackVer))
 $hasPacks  = $isRdna4 -or ((Test-Path $r3Cache) -and (Test-Path $r2Cache) -and $packFresh)
 if ($isRdna4) {
     Write-Host "[ALGILANDI] RDNA 4 (RX 9000) GPU -> Native FP8 MLFG + MFG-Only modu (shader transpilation gerekmiyor!)" -ForegroundColor Green
 }
 
-# Auto-locate official AMD FSR 4.0.2 core DLL (skipping our own small proxy wrapper!)
+# Auto-locate official AMD FSR 4.0.2 core DLL (~28.3 MB, skipping our own ~2 MB proxy wrapper!)
 if (!$hasCore -or !$hasPacks) {
     if (!$Fsr402Dll) {
         $searchCands = @(
@@ -137,21 +244,32 @@ if (!$hasCore -or !$hasPacks) {
             if ($cachedOld) { $searchCands += $cachedOld.FullName }
         }
         foreach ($cand in $searchCands) {
-            if ((Test-Path $cand) -and !(Test-IsOurWrapper $cand) -and ((Get-Item $cand).Length -gt 10MB)) {
-                $fvi = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($cand)
-                if ($fvi.FileVersion -like "4.0.2.*") { $Fsr402Dll = $cand; break }
-            }
+            if (Test-OfficialFsr402Dll $cand) { $Fsr402Dll = $cand; break }
         }
+    }
+    if (!$Fsr402Dll) {
+        Write-Host "Resmi AMD FSR 4.0.2 (~28.3 MB) DLL Steam kutuphanelerinde araniyor..." -ForegroundColor Cyan
+        $Fsr402Dll = Find-OfficialFsr402InSteamAndUserDirs
     }
     if (!$Fsr402Dll) {
         Write-Host ""
         Write-Host "[BILGI] Bilgisayarinizda henuz tek seferlik global FSR 4.0.2 onbellegi kurulmamis." -ForegroundColor Yellow
-        Write-Host "Bu islem PC basina YALNIZCA 1 KEZ yapilir; ardindan 4.0.1 / 3.1.x ve tek-DLL oyunlara direkt kurulur." -ForegroundColor Yellow
-        $Fsr402Dll = Read-Host "Resmi AMD FSR 4.0.2 (4.0.2.4555) 'amd_fidelityfx_framegeneration_dx12.dll' yolunu girin"
-        $Fsr402Dll = $Fsr402Dll.Trim('"').Trim()
+        Write-Host "  DIKKAT: ZIP icinden cikan ~2 MB'lik bizim proxy DLL'imizi DEGIL," -ForegroundColor Yellow
+        Write-Host "  resmi ~28.3 MB'lik AMD FSR 4.0.2 (4.0.2.4555) DLL'ini secin!" -ForegroundColor Cyan
+        $Fsr402Dll = Show-Fsr402FilePicker
+        if (!$Fsr402Dll -and [Environment]::UserInteractive -and !$NoGui) {
+            $Fsr402Dll = Read-Host "Resmi AMD FSR 4.0.2 (~28.3 MB) 'amd_fidelityfx_framegeneration_dx12.dll' yolunu girin"
+            $Fsr402Dll = $Fsr402Dll.Trim('"').Trim()
+        }
     }
-    if (!$Fsr402Dll -or !(Test-Path $Fsr402Dll)) {
-        Write-Host "[ERROR] Resmi AMD FSR 4.0.2 DLL bulunamadi. Once setup_shaders.bat ile 1 kez kurun." -ForegroundColor Red
+    if (!$Fsr402Dll -or !(Test-Path $Fsr402Dll -PathType Leaf)) {
+        Write-Host "[ERROR] Resmi AMD FSR 4.0.2 (~28.3 MB) DLL bulunamadi." -ForegroundColor Red
+        exit 1
+    }
+    if (!(Test-OfficialFsr402Dll $Fsr402Dll)) {
+        $szMB = [math]::Round((Get-Item $Fsr402Dll).Length / 1MB, 2)
+        Write-Host "[HATA / ERROR] Secilen dosya resmi AMD FSR 4.0.2 (~28.3 MB) DLL'i DEGIL! ($Fsr402Dll — $szMB MB)" -ForegroundColor Red
+        Write-Host "  ZIP icinden cikan ~2 MB'lik proxy DLL'i degil, resmi ~28.3 MB'lik AMD FSR 4.0.2 (4.0.2.4555) DLL'ini secin!" -ForegroundColor Yellow
         exit 1
     }
     if ($hasPacks -and !$hasCore) {
@@ -166,7 +284,7 @@ if (!$hasCore -or !$hasPacks) {
         } else {
             Write-Host "Global FSR 4.0.2 cekirdek & shader onbellegi olusturuluyor..." -ForegroundColor Cyan
         }
-        & $setupScript -OrigDll $Fsr402Dll -OutDir $LocalCache
+        & $setupScript -OrigDll $Fsr402Dll -OutDir $LocalCache -NoGui:$NoGui
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     }
 }

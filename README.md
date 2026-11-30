@@ -67,9 +67,9 @@ For RX 7800 XT 1440p benchmarks comparing FSR 4.0.2 MLFG vs FSR 3.1.6, see [docs
 2. **GPU-Automatic Setup:**
    - **RDNA 4 (`RX 9060 / 9070 / 9070 XT`):** **No shader packs or `setup_shaders.bat` needed!** Because RDNA 4 runs 100% Native AMD FP8 MLFG with zero emulation, simply drag & drop your game folder directly onto **`install_game.bat`** (only requires an official FSR 4.0.2 DLL if the game shipped with an older FSR `3.1.x / 4.0.1` DLL).
    - **RDNA 3 / 3.5 (`RX 7000`, ROG Ally `780M / 890M / 8060S`) & RDNA 2 (`RX 6000`) — One-time global setup:** Double-click **`setup_shaders.bat`** once:
-     - Automatically finds (or prompts for) your official AMD FSR **4.0.2** `amd_fidelityfx_framegeneration_dx12.dll`, locates/downloads Microsoft's open-source `dxc.exe`, and builds `rdna3_island.bin` + `rdna2_shaders.bin` locally in ~15 seconds.
-     - Caches both the shader packs and `fsr402_core.dll` in `%LOCALAPPDATA%\RDNA3-MLFG\`, so you only need to run this **once** for all games on your PC.
-3. **Install into any game — drag & drop the game folder onto `install_game.bat`** (or double-click and enter the game path):
+     - Automatically scans Steam libraries, Downloads, and Desktop for your official AMD FSR **4.0.2** `amd_fidelityfx_framegeneration_dx12.dll` (`~28.3 MB` — **not** this project's `~2 MB` proxy DLL!), or opens a native Windows File Picker if not found automatically.
+     - Locates/downloads Microsoft's open-source `dxc.exe`, builds `rdna3_island.bin` + `rdna2_shaders.bin` locally in ~15 seconds, and caches everything in `%LOCALAPPDATA%\RDNA3-MLFG\` (once per PC for all games).
+3. **Install into any game — double-click `install_game.bat`** (opens a Windows Folder Picker) or drag & drop the game folder onto `install_game.bat`:
    - Auto-detects your GPU generation, plus modular FG DLLs (`4.0.2`, `4.0.1`, `3.1.x`), single monolithic `amd_fidelityfx_dx12.dll` games, and `amd_fidelityfx_loader_dx12.dll` layouts (searching up to 3 levels deep).
    - Backs up the original DLL to `.dll.old` and installs the Universal proxy DLL + `rdna3_mlfg.ini`. (Supports `-Uninstall` to restore cleanly.)
 4. Launch the game, enable **FSR Frame Generation** in-game, and press **`Home`** to switch between `DFG`, `2×`, `3×`, and `4×` (and toggle `VRR CAP`: `AUTO / OFF / MAN`).
