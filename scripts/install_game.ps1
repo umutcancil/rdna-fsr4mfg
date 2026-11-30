@@ -100,8 +100,8 @@ if ($Uninstall) {
     exit 0
 }
 
-# 1. Verify global cache (%LOCALAPPDATA%\RDNA3-MLFG\) has fsr402_core.dll + up-to-date v1.4.5 shader packs
-$ShaderPackVer = "v1.4.5"
+# 1. Verify global cache (%LOCALAPPDATA%\RDNA3-MLFG\) has fsr402_core.dll + up-to-date v1.4.6 shader packs
+$ShaderPackVer = "v1.4.6"
 $coreCache = Join-Path $LocalCache "fsr402_core.dll"
 $r3Cache   = Join-Path $LocalCache "rdna3_island.bin"
 $r2Cache   = Join-Path $LocalCache "rdna2_shaders.bin"
@@ -163,7 +163,7 @@ if (!$hasCore -or !$hasPacks) {
     }
 }
 
-# If an older install left local rdna2_shaders.bin / rdna3_island.bin inside the game folder, refresh them so the game uses v1.4.5!
+# If an older install left local rdna2_shaders.bin / rdna3_island.bin inside the game folder, refresh them so the game uses v1.4.6!
 foreach ($oldBin in @("rdna2_shaders.bin", "rdna3_island.bin")) {
     $localBin = Join-Path $TargetDir $oldBin
     $cacheBin = Join-Path $LocalCache $oldBin

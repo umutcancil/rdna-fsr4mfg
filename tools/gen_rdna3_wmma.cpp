@@ -396,25 +396,36 @@ static std::string gen186() {
     return os.str();
 }
 
-static std::string gen50() {
+struct Upsample2x2 {
+    int passId, cbIdx, nIc;
+    uint32_t W0, Bias0, inBase, inRowStride, inPlaneStride, outBase, outRowStride, outPlaneStride;
+};
+static const std::vector<Upsample2x2> kUpsample2x2 = {
+    { 50, 22, 12, 5745152u, 5892608u, 5032080u, 1088u,  21760u,  5293200u, 2112u,   80256u},
+    { 79, 37,  8, 8425472u, 8491008u, 5674128u, 2112u,  80256u,  6316176u, 4160u,  307840u},
+    {108, 52,  6, 9921280u, 9958144u, 9202736u, 4160u, 307840u, 11049776u, 8256u, 1205376u},
+};
+
+static std::string genUpsample2x2(const Upsample2x2& p) {
     std::ostringstream os;
-    os << "// Zero-alloca 4-Wave Parallel Subpixel RDNA 3 FP16 WMMA 2x2 Upsample for mlfi_4k_pass50\n";
-    os << kHwHeader << "\n[numthreads(32, 1, 4)]\n";
-    os << "void mlfi_4k_pass50(uint3 _gid : SV_GroupID, uint3 _tid : SV_DispatchThreadID, uint3 _gtid : SV_GroupThreadID) {\n";
-    os << "    uint gx = _gid.x, gy = _gid.y, gz = _gid.z, gtid = _gtid.x, sub = _gtid.z;\n";
-    os << "    WM a = LoadBiasAcc(5892608u + (gz << 6u));\n";
+    uint32_t wOcStride = (uint32_t)p.nIc * 2048u;
+    os << "// Zero-alloca 4-Wave Parallel Subpixel RDNA 3 FP16 WMMA 2x2 Upsample for mlfi_4k_pass" << p.passId << "\n";
+    os << kHwHeader << "\n[WaveSize(32)]\n[numthreads(32, 1, 4)]\n";
+    os << "void mlfi_4k_pass" << p.passId << "(uint3 _gid : SV_GroupID, uint3 _tid : SV_DispatchThreadID, uint3 _gtid : SV_GroupThreadID) {\n";
+    os << "    uint gx = _gid.x, gy = _gid.y, gz = _gid.z, gtid = _gtid.x & 31u, sub = WaveReadLaneFirst(_gtid.z);\n";
+    os << "    WM a = LoadBiasAcc(" << p.Bias0 << "u + (gz << 6u));\n";
     os << "    uint wSub = (sub == 0u) ? 0u : ((sub == 1u) ? 1024u : ((sub == 2u) ? 512u : 1536u));\n";
-    os << "    uint wBase = 5745152u + gz * 24576u + wSub;\n";
-    os << "    uint inBase = 5032080u + 1088u * (gy + 1u) + ((gx << 9u) | 32u);\n";
-    os << "    [loop] for (uint ic = 0u; ic < 12u; ++ic) {\n";
-    os << "        a = WmmaAcc(LoadWeightA(wBase + ic * 2048u), LoadScratchB(inBase + ic * 21760u), a);\n";
+    os << "    uint wBase = " << p.W0 << "u + gz * " << wOcStride << "u + wSub;\n";
+    os << "    uint inBase = " << p.inBase << "u + " << p.inRowStride << "u * (gy + 1u) + ((gx << 9u) | 32u);\n";
+    os << "    [loop] for (uint ic = 0u; ic < " << p.nIc << "u; ++ic) {\n";
+    os << "        a = WmmaAcc(LoadWeightA(wBase + ic * 2048u), LoadScratchB(inBase + ic * " << p.inPlaneStride << "u), a);\n";
     os << "    }\n";
     os << "    a = LeakyRelu02Acc(a);\n";
-    os << "    uint4 tsz = tensorSizes[22u];\n";
+    os << "    uint4 tsz = tensorSizes[" << p.cbIdx << "u];\n";
     os << "    uint px = (((gtid << 1u) & 30u) | (gx << 5u)) | (sub >> 1u);\n";
     os << "    uint py = (gy << 1u) + (sub & 1u);\n";
     os << "    bool oob = (px >= tsz.x) || (py >= tsz.y);\n";
-    os << "    uint outOff = 5293200u + 80256u * gz + 2112u * (py + 1u) + ((gx << 10u) | 32u) + ((sub >> 1u) * 32u);\n";
+    os << "    uint outOff = " << p.outBase << "u + " << p.outPlaneStride << "u * gz + " << p.outRowStride << "u * (py + 1u) + ((gx << 10u) | 32u) + ((sub >> 1u) * 32u);\n";
     os << "    StoreScratchB_s(outOff, 64u, AccToB(MaskZeroAcc(a, oob)));\n";
     os << "}\n";
     return os.str();
@@ -435,9 +446,9 @@ static const std::vector<ResBlock96> kRes96 = {
 static std::string genRes96(const ResBlock96& p) {
     std::ostringstream os;
     os << "// Zero-alloca Split-K=2 2x-tiled RDNA 3 FP16 WMMA 96->96 3x3 ResBlock for mlfi_4k_pass" << p.passId << "\n";
-    os << kHwHeader << "\ngroupshared uint g_splitK[512];\n\n[numthreads(32, 1, 2)]\n";
+    os << kHwHeader << "\ngroupshared uint g_splitK[512];\n\n[WaveSize(32)]\n[numthreads(32, 1, 2)]\n";
     os << "void mlfi_4k_pass" << p.passId << "(uint3 _gid : SV_GroupID, uint3 _tid : SV_DispatchThreadID, uint3 _gtid : SV_GroupThreadID) {\n";
-    os << "    uint gx = _gid.x, gy = _gid.y, gz = _gid.z, gtid = _gtid.x & 31u, kz = _gtid.z;\n";
+    os << "    uint gx = _gid.x, gy = _gid.y, gz = _gid.z, gtid = _gtid.x & 31u, kz = WaveReadLaneFirst(_gtid.z);\n";
     os << "    WM c0 = ZeroAcc(), c1 = ZeroAcc();\n";
     os << "    uint row0 = 4160u * gy + (gx << 10u) + " << p.inBase << "u;\n";
     os << "    uint wBase = " << p.W0 << "u + gz * 27648u;\n";
@@ -499,9 +510,9 @@ static const std::vector<ResBlock128> kRes128 = {
 static std::string genRes128(const ResBlock128& p) {
     std::ostringstream os;
     os << "// Zero-alloca Split-K=4 2x-tiled RDNA 3 FP16 WMMA 128->128 3x3 ResBlock for mlfi_4k_pass" << p.passId << "\n";
-    os << kHwHeader << "\ngroupshared uint g_splitK[1536];\n\n[numthreads(32, 1, 4)]\n";
+    os << kHwHeader << "\ngroupshared uint g_splitK[1536];\n\n[WaveSize(32)]\n[numthreads(32, 1, 4)]\n";
     os << "void mlfi_4k_pass" << p.passId << "(uint3 _gid : SV_GroupID, uint3 _tid : SV_DispatchThreadID, uint3 _gtid : SV_GroupThreadID) {\n";
-    os << "    uint gx = _gid.x, gy = _gid.y, gz = _gid.z, gtid = _gtid.x & 31u, kz = _gtid.z;\n";
+    os << "    uint gx = _gid.x, gy = _gid.y, gz = _gid.z, gtid = _gtid.x & 31u, kz = WaveReadLaneFirst(_gtid.z);\n";
     os << "    WM c0 = ZeroAcc(), c1 = ZeroAcc();\n";
     os << "    uint row0 = 2112u * gy + (gx << 10u) + " << p.inBase << "u;\n";
     os << "    uint wBase = " << p.W0 << "u + gz * 36864u;\n";
@@ -628,6 +639,283 @@ void mlfi_4k_pass188(uint3 _gid : SV_GroupID, uint3 _tid : SV_DispatchThreadID, 
 )HLSL";
 }
 
+struct Conv32 { int passId, cbIdx; uint32_t W0, Bias0, inBase, outBase; bool interleaved; };
+static const std::vector<Conv32> kConv32 = {
+    {  4,  3,    4224u,   22656u, 5032080u, 7442832u, false},
+    {  6,  4,   22784u,   41216u, 7442832u, 5032080u, false},
+    { 12,  7,   49792u,   68224u, 5032080u, 7442832u, false},
+    { 14,  8,   68352u,   86784u, 7442832u, 5032080u, false},
+    {117, 57, 9972992u, 9991424u, 6150320u, 8561072u, true },
+};
+
+static std::string genConv32(const Conv32& p) {
+    std::ostringstream os;
+    os << "// Zero-alloca 4-Wave (2-OC x Split-K=2) 2x-tiled RDNA 3 FP16 WMMA 32->32 3x3 Conv for mlfi_4k_pass" << p.passId << "\n";
+    os << kHwHeader << "\ngroupshared uint g_splitK[1024];\n\n[WaveSize(32)]\n[numthreads(32, 1, 4)]\n";
+    os << "void mlfi_4k_pass" << p.passId << "(uint3 _gid : SV_GroupID, uint3 _tid : SV_DispatchThreadID, uint3 _gtid : SV_GroupThreadID) {\n";
+    os << "    uint gx = _gid.x, gy = _gid.y, gz = _gid.z, gtid = _gtid.x & 31u, z = WaveReadLaneFirst(_gtid.z);\n";
+    os << "    uint ocRel = z & 1u, kz = z >> 1u;\n";
+    os << "    uint oc = (gz << 1u) + ocRel;\n";
+    os << "    WM c0 = ZeroAcc(), c1 = ZeroAcc();\n";
+    if (!p.interleaved) {
+        os << "    uint sIc = 8256u * gy + (gx << 10u) + " << p.inBase << "u + kz * 1205376u;\n";
+        os << "    uint wIc = " << p.W0 << "u + oc * 9216u + kz * 4608u;\n";
+        os << "    [unroll] for (uint dy = 0u; dy < 3u; ++dy) {\n";
+        os << "        uint sRow = sIc + dy * 8256u;\n";
+        os << "        uint wRow = wIc + dy * 1536u;\n";
+        os << "        [unroll] for (uint dx = 0u; dx < 3u; ++dx) {\n";
+        os << "            WM b0 = LoadScratchB(sRow + dx * 32u);\n";
+        os << "            WM b1 = LoadScratchB(sRow + dx * 32u + 512u);\n";
+        os << "            WM w  = LoadWeightA(wRow + dx * 512u);\n";
+        os << "            c0 = WmmaAcc(w, b0, c0); c1 = WmmaAcc(w, b1, c1);\n";
+        os << "        }\n";
+        os << "    }\n";
+    } else {
+        os << "    uint sIc = 16512u * gy + (gx << 11u) + " << p.inBase << "u + (kz << 5u);\n";
+        os << "    uint wIc = " << p.W0 << "u + oc * 9216u + kz * 4608u;\n";
+        os << "    [unroll] for (uint dy = 0u; dy < 3u; ++dy) {\n";
+        os << "        uint sRow = sIc + dy * 16512u;\n";
+        os << "        uint wRow = wIc + dy * 1536u;\n";
+        os << "        [unroll] for (uint dx = 0u; dx < 3u; ++dx) {\n";
+        os << "            WM b0 = LoadScratchB_s(sRow + dx * 64u, 64u);\n";
+        os << "            WM b1 = LoadScratchB_s(sRow + dx * 64u + 1024u, 64u);\n";
+        os << "            WM w  = LoadWeightA(wRow + dx * 512u);\n";
+        os << "            c0 = WmmaAcc(w, b0, c0); c1 = WmmaAcc(w, b1, c1);\n";
+        os << "        }\n";
+        os << "    }\n";
+    }
+    os << "    if (kz == 1u) {\n";
+    os << "        uint base = ocRel * 512u + gtid;\n";
+    os << "        g_splitK[base +   0u] = c0.r0; g_splitK[base +  32u] = c0.r1; g_splitK[base +  64u] = c0.r2; g_splitK[base +  96u] = c0.r3;\n";
+    os << "        g_splitK[base + 128u] = c0.r4; g_splitK[base + 160u] = c0.r5; g_splitK[base + 192u] = c0.r6; g_splitK[base + 224u] = c0.r7;\n";
+    os << "        g_splitK[base + 256u] = c1.r0; g_splitK[base + 288u] = c1.r1; g_splitK[base + 320u] = c1.r2; g_splitK[base + 352u] = c1.r3;\n";
+    os << "        g_splitK[base + 384u] = c1.r4; g_splitK[base + 416u] = c1.r5; g_splitK[base + 448u] = c1.r6; g_splitK[base + 480u] = c1.r7;\n";
+    os << "    }\n";
+    os << "    GroupMemoryBarrierWithGroupSync();\n";
+    os << "    if (kz == 0u) {\n";
+    os << "        uint base = ocRel * 512u + gtid;\n";
+    os << "        WM p0, p1;\n";
+    os << "        p0.r0 = g_splitK[base +   0u]; p0.r1 = g_splitK[base +  32u]; p0.r2 = g_splitK[base +  64u]; p0.r3 = g_splitK[base +  96u];\n";
+    os << "        p0.r4 = g_splitK[base + 128u]; p0.r5 = g_splitK[base + 160u]; p0.r6 = g_splitK[base + 192u]; p0.r7 = g_splitK[base + 224u];\n";
+    os << "        p1.r0 = g_splitK[base + 256u]; p1.r1 = g_splitK[base + 288u]; p1.r2 = g_splitK[base + 320u]; p1.r3 = g_splitK[base + 352u];\n";
+    os << "        p1.r4 = g_splitK[base + 384u]; p1.r5 = g_splitK[base + 416u]; p1.r6 = g_splitK[base + 448u]; p1.r7 = g_splitK[base + 480u];\n";
+    os << "        WM bias = LoadBiasAcc(" << p.Bias0 << "u + (oc << 6u));\n";
+    os << "        c0 = LeakyRelu02Acc(AddAcc(AddAcc(c0, p0), bias));\n";
+    os << "        c1 = LeakyRelu02Acc(AddAcc(AddAcc(c1, p1), bias));\n";
+    os << "        uint4 tsz = tensorSizes[" << p.cbIdx << "u];\n";
+    os << "        uint px0 = (gx << 5u) | (gtid & 15u), px1 = ((gx << 5u) + 16u) | (gtid & 15u);\n";
+    os << "        bool oob0 = (px0 >= tsz.x) || (gy >= tsz.y), oob1 = (px1 >= tsz.x) || (gy >= tsz.y);\n";
+    if (!p.interleaved) {
+        os << "        uint outRow = " << p.outBase << "u + 1205376u * oc + 8256u * (gy + 1u) + ((gx << 10u) | 32u);\n";
+        os << "        StoreScratchB(outRow,        AccToB(MaskZeroAcc(c0, oob0)));\n";
+        os << "        StoreScratchB(outRow + 512u, AccToB(MaskZeroAcc(c1, oob1)));\n";
+    } else {
+        os << "        uint outRow = " << p.outBase << "u + 16512u * (gy + 1u) + ((gx << 11u) | 64u) + (oc << 5u);\n";
+        os << "        StoreScratchB_s(outRow,         64u, AccToB(MaskZeroAcc(c0, oob0)));\n";
+        os << "        StoreScratchB_s(outRow + 1024u, 64u, AccToB(MaskZeroAcc(c1, oob1)));\n";
+    }
+    os << "    }\n";
+    os << "}\n";
+    return os.str();
+}
+
+struct ResBlock48 { int passId, cbIdx; uint32_t W0, Bias0, inBase, outBase; };
+static const std::vector<ResBlock48> kRes48 = {
+    {121, 59, 10004096u, 10045568u, 6150320u, 7073840u},
+    {124, 60, 10045824u, 10087296u, 7073840u, 6150320u},
+    {127, 61, 10087552u, 10129024u, 6150320u, 7073840u},
+    {130, 62, 10129280u, 10170752u, 7073840u, 6150320u},
+    {133, 63, 10171008u, 10212480u, 6150320u, 7073840u},
+    {136, 64, 10212736u, 10254208u, 7073840u, 6150320u},
+    {139, 65, 10254464u, 10295936u, 6150320u, 7073840u},
+    {142, 66, 10296192u, 10337664u, 7073840u, 6150320u},
+};
+
+static std::string genRes48(const ResBlock48& p) {
+    std::ostringstream os;
+    os << "// Zero-alloca Split-K=3 2x-tiled RDNA 3 FP16 WMMA 48->48 3x3 ResBlock for mlfi_4k_pass" << p.passId << "\n";
+    os << kHwHeader << "\ngroupshared uint g_splitK[1024];\n\n[WaveSize(32)]\n[numthreads(32, 1, 3)]\n";
+    os << "void mlfi_4k_pass" << p.passId << "(uint3 _gid : SV_GroupID, uint3 _tid : SV_DispatchThreadID, uint3 _gtid : SV_GroupThreadID) {\n";
+    os << "    uint gx = _gid.x, gy = _gid.y, gz = _gid.z, gtid = _gtid.x & 31u, kz = WaveReadLaneFirst(_gtid.z);\n";
+    os << "    WM c0 = ZeroAcc(), c1 = ZeroAcc();\n";
+    os << "    uint sIc = 4160u * gy + (gx << 10u) + " << p.inBase << "u + kz * 307840u;\n";
+    os << "    uint wIc = " << p.W0 << "u + gz * 13824u + kz * 4608u;\n";
+    os << "    [unroll] for (uint dy = 0u; dy < 3u; ++dy) {\n";
+    os << "        uint sRow = sIc + dy * 4160u;\n";
+    os << "        uint wRow = wIc + dy * 1536u;\n";
+    os << "        [unroll] for (uint dx = 0u; dx < 3u; ++dx) {\n";
+    os << "            WM b0 = LoadScratchB(sRow + dx * 32u);\n";
+    os << "            WM b1 = LoadScratchB(sRow + dx * 32u + 512u);\n";
+    os << "            WM w  = LoadWeightA(wRow + dx * 512u);\n";
+    os << "            c0 = WmmaAcc(w, b0, c0); c1 = WmmaAcc(w, b1, c1);\n";
+    os << "        }\n";
+    os << "    }\n";
+    os << "    if (kz > 0u) {\n";
+    os << "        uint base = (kz - 1u) * 512u + gtid;\n";
+    os << "        g_splitK[base +   0u] = c0.r0; g_splitK[base +  32u] = c0.r1; g_splitK[base +  64u] = c0.r2; g_splitK[base +  96u] = c0.r3;\n";
+    os << "        g_splitK[base + 128u] = c0.r4; g_splitK[base + 160u] = c0.r5; g_splitK[base + 192u] = c0.r6; g_splitK[base + 224u] = c0.r7;\n";
+    os << "        g_splitK[base + 256u] = c1.r0; g_splitK[base + 288u] = c1.r1; g_splitK[base + 320u] = c1.r2; g_splitK[base + 352u] = c1.r3;\n";
+    os << "        g_splitK[base + 384u] = c1.r4; g_splitK[base + 416u] = c1.r5; g_splitK[base + 448u] = c1.r6; g_splitK[base + 480u] = c1.r7;\n";
+    os << "    }\n";
+    os << "    GroupMemoryBarrierWithGroupSync();\n";
+    os << "    if (kz == 0u) {\n";
+    os << "        [unroll] for (uint s = 0u; s < 2u; ++s) {\n";
+    os << "            uint base = s * 512u + gtid;\n";
+    os << "            WM p0, p1;\n";
+    os << "            p0.r0 = g_splitK[base +   0u]; p0.r1 = g_splitK[base +  32u]; p0.r2 = g_splitK[base +  64u]; p0.r3 = g_splitK[base +  96u];\n";
+    os << "            p0.r4 = g_splitK[base + 128u]; p0.r5 = g_splitK[base + 160u]; p0.r6 = g_splitK[base + 192u]; p0.r7 = g_splitK[base + 224u];\n";
+    os << "            p1.r0 = g_splitK[base + 256u]; p1.r1 = g_splitK[base + 288u]; p1.r2 = g_splitK[base + 320u]; p1.r3 = g_splitK[base + 352u];\n";
+    os << "            p1.r4 = g_splitK[base + 384u]; p1.r5 = g_splitK[base + 416u]; p1.r6 = g_splitK[base + 448u]; p1.r7 = g_splitK[base + 480u];\n";
+    os << "            c0 = AddAcc(c0, p0); c1 = AddAcc(c1, p1);\n";
+    os << "        }\n";
+    os << "        WM bias = LoadBiasAcc(" << p.Bias0 << "u + (gz << 6u));\n";
+    os << "        uint centerRel = 307840u * gz + 4160u * (gy + 1u) + ((gx << 10u) | 32u);\n";
+    os << "        c0 = LeakyRelu02Acc(AddAcc(AddAcc(c0, bias), BToAcc(LoadScratchB(centerRel + " << p.inBase << "u))));\n";
+    os << "        c1 = LeakyRelu02Acc(AddAcc(AddAcc(c1, bias), BToAcc(LoadScratchB(centerRel + " << (p.inBase + 512u) << "u))));\n";
+    os << "        uint4 tsz = tensorSizes[" << p.cbIdx << "u];\n";
+    os << "        uint px0 = (gx << 5u) | (gtid & 15u), px1 = ((gx << 5u) + 16u) | (gtid & 15u);\n";
+    os << "        bool oob0 = (px0 >= tsz.x) || (gy >= tsz.y), oob1 = (px1 >= tsz.x) || (gy >= tsz.y);\n";
+    os << "        StoreScratchB(centerRel + " << p.outBase << "u,        AccToB(MaskZeroAcc(c0, oob0)));\n";
+    os << "        StoreScratchB(centerRel + " << (p.outBase + 512u) << "u, AccToB(MaskZeroAcc(c1, oob1)));\n";
+    os << "    }\n";
+    os << "}\n";
+    return os.str();
+}
+
+static std::string gen22() {
+    std::ostringstream os;
+    os << "// Zero-alloca Split-K=6 RDNA 3 FP16 WMMA 96->96 3x3 Conv for mlfi_4k_pass22\n";
+    os << kHwHeader << "\ngroupshared uint g_splitK[1280];\n\n[WaveSize(32)]\n[numthreads(32, 1, 6)]\n";
+    os << "void mlfi_4k_pass22(uint3 _gid : SV_GroupID, uint3 _tid : SV_DispatchThreadID, uint3 _gtid : SV_GroupThreadID) {\n";
+    os << "    uint gx = _gid.x, gy = _gid.y, gz = _gid.z, gtid = _gtid.x & 31u, kz = WaveReadLaneFirst(_gtid.z);\n";
+    os << "    WM c = ZeroAcc();\n";
+    os << "    uint sIc = 2112u * gy + (gx << 9u) + 5378400u + kz * 80256u;\n";
+    os << "    uint wIc = 116096u + gz * 27648u + kz * 4608u;\n";
+    os << "    [unroll] for (uint dy = 0u; dy < 3u; ++dy) {\n";
+    os << "        uint sRow = sIc + dy * 2112u;\n";
+    os << "        uint wRow = wIc + dy * 1536u;\n";
+    os << "        [unroll] for (uint dx = 0u; dx < 3u; ++dx) {\n";
+    os << "            c = WmmaAcc(LoadWeightA(wRow + dx * 512u), LoadScratchB(sRow + dx * 32u), c);\n";
+    os << "        }\n";
+    os << "    }\n";
+    os << "    if (kz > 0u) {\n";
+    os << "        uint base = (kz - 1u) * 256u + gtid;\n";
+    os << "        g_splitK[base +   0u] = c.r0; g_splitK[base +  32u] = c.r1; g_splitK[base +  64u] = c.r2; g_splitK[base +  96u] = c.r3;\n";
+    os << "        g_splitK[base + 128u] = c.r4; g_splitK[base + 160u] = c.r5; g_splitK[base + 192u] = c.r6; g_splitK[base + 224u] = c.r7;\n";
+    os << "    }\n";
+    os << "    GroupMemoryBarrierWithGroupSync();\n";
+    os << "    if (kz == 0u) {\n";
+    os << "        [unroll] for (uint s = 0u; s < 5u; ++s) {\n";
+    os << "            uint base = s * 256u + gtid;\n";
+    os << "            WM p;\n";
+    os << "            p.r0 = g_splitK[base +   0u]; p.r1 = g_splitK[base +  32u]; p.r2 = g_splitK[base +  64u]; p.r3 = g_splitK[base +  96u];\n";
+    os << "            p.r4 = g_splitK[base + 128u]; p.r5 = g_splitK[base + 160u]; p.r6 = g_splitK[base + 192u]; p.r7 = g_splitK[base + 224u];\n";
+    os << "            c = AddAcc(c, p);\n";
+    os << "        }\n";
+    os << "        WM bias = LoadBiasAcc(281984u + (gz << 6u));\n";
+    os << "        c = LeakyRelu02Acc(AddAcc(c, bias));\n";
+    os << "        uint4 tsz = tensorSizes[12u];\n";
+    os << "        uint px = (gx << 4u) | (gtid & 15u);\n";
+    os << "        bool oob = (px >= tsz.x) || (gy >= tsz.y);\n";
+    os << "        uint outRow = 5859936u + 80256u * gz + 2112u * (gy + 1u) + ((gx << 9u) | 32u);\n";
+    os << "        StoreScratchB(outRow, AccToB(MaskZeroAcc(c, oob)));\n";
+    os << "    }\n";
+    os << "}\n";
+    return os.str();
+}
+
+static std::string gen24() {
+    std::ostringstream os;
+    os << "// Zero-alloca Split-K=3 RDNA 3 FP16 WMMA Stride-2 2x2 Conv (96->192) for mlfi_4k_pass24\n";
+    os << kHwHeader << "\ngroupshared uint g_splitK[512];\n\n[WaveSize(32)]\n[numthreads(32, 1, 3)]\n";
+    os << "void mlfi_4k_pass24(uint3 _gid : SV_GroupID, uint3 _tid : SV_DispatchThreadID, uint3 _gtid : SV_GroupThreadID) {\n";
+    os << "    uint gx = _gid.x, gy = _gid.y, gz = _gid.z, gtid = _gtid.x & 31u, kz = WaveReadLaneFirst(_gtid.z);\n";
+    os << "    WM c = ZeroAcc();\n";
+    os << "    uint y0 = (gy << 1u) | 1u, y1 = y0 + 1u, x0 = (gx << 10u) | 32u;\n";
+    os << "    uint r0 = 2112u * y0 + x0 + 5859936u, r1 = 2112u * y1 + x0 + 5859936u;\n";
+    os << "    uint wBase = 282368u + gz * 12288u;\n";
+    os << "    uint ic0 = kz << 1u;\n";
+    os << "    [unroll] for (uint k = 0u; k < 2u; ++k) {\n";
+    os << "        uint ic = ic0 + k;\n";
+    os << "        uint pOff = ic * 80256u;\n";
+    os << "        uint wIc  = wBase + ic * 2048u;\n";
+    os << "        c = WmmaAcc(LoadWeightA(wIc +    0u), LoadScratchB_s(r0 + pOff +  0u, 64u), c);\n";
+    os << "        c = WmmaAcc(LoadWeightA(wIc +  512u), LoadScratchB_s(r0 + pOff + 32u, 64u), c);\n";
+    os << "        c = WmmaAcc(LoadWeightA(wIc + 1024u), LoadScratchB_s(r1 + pOff +  0u, 64u), c);\n";
+    os << "        c = WmmaAcc(LoadWeightA(wIc + 1536u), LoadScratchB_s(r1 + pOff + 32u, 64u), c);\n";
+    os << "    }\n";
+    os << "    if (kz > 0u) {\n";
+    os << "        uint base = (kz - 1u) * 256u + gtid;\n";
+    os << "        g_splitK[base +   0u] = c.r0; g_splitK[base +  32u] = c.r1; g_splitK[base +  64u] = c.r2; g_splitK[base +  96u] = c.r3;\n";
+    os << "        g_splitK[base + 128u] = c.r4; g_splitK[base + 160u] = c.r5; g_splitK[base + 192u] = c.r6; g_splitK[base + 224u] = c.r7;\n";
+    os << "    }\n";
+    os << "    GroupMemoryBarrierWithGroupSync();\n";
+    os << "    if (kz == 0u) {\n";
+    os << "        [unroll] for (uint s = 0u; s < 2u; ++s) {\n";
+    os << "            uint base = s * 256u + gtid;\n";
+    os << "            WM p;\n";
+    os << "            p.r0 = g_splitK[base +   0u]; p.r1 = g_splitK[base +  32u]; p.r2 = g_splitK[base +  64u]; p.r3 = g_splitK[base +  96u];\n";
+    os << "            p.r4 = g_splitK[base + 128u]; p.r5 = g_splitK[base + 160u]; p.r6 = g_splitK[base + 192u]; p.r7 = g_splitK[base + 224u];\n";
+    os << "            c = AddAcc(c, p);\n";
+    os << "        }\n";
+    os << "        WM bias = LoadBiasAcc(429824u + (gz << 6u));\n";
+    os << "        c = LeakyRelu02Acc(AddAcc(c, bias));\n";
+    os << "        uint4 tsz = tensorSizes[13u];\n";
+    os << "        uint px = (gx << 4u) | (gtid & 15u);\n";
+    os << "        bool oob = (px >= tsz.x) || (gy >= tsz.y);\n";
+    os << "        uint outRow = 5032080u + 21760u * gz + 1088u * (gy + 1u) + ((gx << 9u) | 32u);\n";
+    os << "        StoreScratchB(outRow, AccToB(MaskZeroAcc(c, oob)));\n";
+    os << "    }\n";
+    os << "}\n";
+    return os.str();
+}
+
+static std::string gen115() {
+    std::ostringstream os;
+    os << "// Zero-alloca 4-Wave (2-OC x Split-K=2) 2x-tiled RDNA 3 FP16 WMMA Stride-2 2x2 Conv for mlfi_4k_pass115\n";
+    os << kHwHeader << "\ngroupshared uint g_splitK[1024];\n\n[WaveSize(32)]\n[numthreads(32, 1, 4)]\n";
+    os << "void mlfi_4k_pass115(uint3 _gid : SV_GroupID, uint3 _tid : SV_DispatchThreadID, uint3 _gtid : SV_GroupThreadID) {\n";
+    os << "    uint gx = _gid.x, gy = _gid.y, gz = _gid.z, gtid = _gtid.x & 31u, z = WaveReadLaneFirst(_gtid.z);\n";
+    os << "    uint ocRel = z & 1u, kz = z >> 1u;\n";
+    os << "    uint oc = (gz << 1u) + ocRel;\n";
+    os << "    WM c0 = ZeroAcc(), c1 = ZeroAcc();\n";
+    os << "    uint y0 = (gy << 1u) | 1u, y1 = y0 + 1u, x0 = (gx << 12u) | 64u;\n";
+    os << "    uint r0 = 30848u * y0 + x0 + 19138864u + (kz << 5u);\n";
+    os << "    uint r1 = 30848u * y1 + x0 + 19138864u + (kz << 5u);\n";
+    os << "    uint wIc = 9964672u + oc * 4096u + kz * 2048u;\n";
+    os << "    { WM w = LoadWeightA(wIc +    0u); c0 = WmmaAcc(w, LoadScratchB_s(r0 +    0u, 128u), c0); c1 = WmmaAcc(w, LoadScratchB_s(r0 + 2048u, 128u), c1); }\n";
+    os << "    { WM w = LoadWeightA(wIc +  512u); c0 = WmmaAcc(w, LoadScratchB_s(r0 +   64u, 128u), c0); c1 = WmmaAcc(w, LoadScratchB_s(r0 + 2112u, 128u), c1); }\n";
+    os << "    { WM w = LoadWeightA(wIc + 1024u); c0 = WmmaAcc(w, LoadScratchB_s(r1 +    0u, 128u), c0); c1 = WmmaAcc(w, LoadScratchB_s(r1 + 2048u, 128u), c1); }\n";
+    os << "    { WM w = LoadWeightA(wIc + 1536u); c0 = WmmaAcc(w, LoadScratchB_s(r1 +   64u, 128u), c0); c1 = WmmaAcc(w, LoadScratchB_s(r1 + 2112u, 128u), c1); }\n";
+    os << "    if (kz == 1u) {\n";
+    os << "        uint base = ocRel * 512u + gtid;\n";
+    os << "        g_splitK[base +   0u] = c0.r0; g_splitK[base +  32u] = c0.r1; g_splitK[base +  64u] = c0.r2; g_splitK[base +  96u] = c0.r3;\n";
+    os << "        g_splitK[base + 128u] = c0.r4; g_splitK[base + 160u] = c0.r5; g_splitK[base + 192u] = c0.r6; g_splitK[base + 224u] = c0.r7;\n";
+    os << "        g_splitK[base + 256u] = c1.r0; g_splitK[base + 288u] = c1.r1; g_splitK[base + 320u] = c1.r2; g_splitK[base + 352u] = c1.r3;\n";
+    os << "        g_splitK[base + 384u] = c1.r4; g_splitK[base + 416u] = c1.r5; g_splitK[base + 448u] = c1.r6; g_splitK[base + 480u] = c1.r7;\n";
+    os << "    }\n";
+    os << "    GroupMemoryBarrierWithGroupSync();\n";
+    os << "    if (kz == 0u) {\n";
+    os << "        uint base = ocRel * 512u + gtid;\n";
+    os << "        WM p0, p1;\n";
+    os << "        p0.r0 = g_splitK[base +   0u]; p0.r1 = g_splitK[base +  32u]; p0.r2 = g_splitK[base +  64u]; p0.r3 = g_splitK[base +  96u];\n";
+    os << "        p0.r4 = g_splitK[base + 128u]; p0.r5 = g_splitK[base + 160u]; p0.r6 = g_splitK[base + 192u]; p0.r7 = g_splitK[base + 224u];\n";
+    os << "        p1.r0 = g_splitK[base + 256u]; p1.r1 = g_splitK[base + 288u]; p1.r2 = g_splitK[base + 320u]; p1.r3 = g_splitK[base + 352u];\n";
+    os << "        p1.r4 = g_splitK[base + 384u]; p1.r5 = g_splitK[base + 416u]; p1.r6 = g_splitK[base + 448u]; p1.r7 = g_splitK[base + 480u];\n";
+    os << "        WM bias = LoadBiasAcc(9972864u + (oc << 6u));\n";
+    os << "        c0 = LeakyRelu02Acc(AddAcc(AddAcc(c0, p0), bias));\n";
+    os << "        c1 = LeakyRelu02Acc(AddAcc(AddAcc(c1, p1), bias));\n";
+    os << "        uint4 tsz = tensorSizes[56u];\n";
+    os << "        uint px0 = (gx << 5u) | (gtid & 15u), px1 = ((gx << 5u) + 16u) | (gtid & 15u);\n";
+    os << "        bool oob0 = (px0 >= tsz.x) || (gy >= tsz.y), oob1 = (px1 >= tsz.x) || (gy >= tsz.y);\n";
+    os << "        uint outRow = 6150320u + 16512u * (gy + 1u) + ((gx << 11u) | 64u) + (oc << 5u);\n";
+    os << "        StoreScratchB_s(outRow,         64u, AccToB(MaskZeroAcc(c0, oob0)));\n";
+    os << "        StoreScratchB_s(outRow + 1024u, 64u, AccToB(MaskZeroAcc(c1, oob1)));\n";
+    os << "    }\n";
+    os << "}\n";
+    return os.str();
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) {
         std::fprintf(stderr, "Usage: %s <out_r3opt_dir>\n", argv[0]);
@@ -639,16 +927,21 @@ int main(int argc, char** argv) {
         std::ofstream f(outDir + "mlfi_4k_pass" + std::to_string(pn) + "_r3opt.hlsl", std::ios::binary);
         f.write(s.data(), s.size());
     };
-    writeS(50,  gen50());
+    writeS(22,  gen22());
+    writeS(24,  gen24());
+    writeS(115, gen115());
     writeS(154, gen154());
     writeS(156, gen156());
     writeS(166, gen166());
     writeS(186, gen186());
     writeS(188, gen188());
-    for (const auto& p : kPlanar3x3) writeS(p.passId, genPlanar3x3(p));
-    for (const auto& p : kStride2)   writeS(p.passId, genStride2(p));
-    for (const auto& p : kRes96)     writeS(p.passId, genRes96(p));
-    for (const auto& p : kRes128)    writeS(p.passId, genRes128(p));
-    std::printf("Generated 27 zero-alloca Multi-Wave/Split-K RDNA 3 HW-WMMA + 5ch pass188 shaders!\n");
+    for (const auto& p : kConv32)      writeS(p.passId, genConv32(p));
+    for (const auto& p : kUpsample2x2) writeS(p.passId, genUpsample2x2(p));
+    for (const auto& p : kRes48)       writeS(p.passId, genRes48(p));
+    for (const auto& p : kPlanar3x3)   writeS(p.passId, genPlanar3x3(p));
+    for (const auto& p : kStride2)     writeS(p.passId, genStride2(p));
+    for (const auto& p : kRes96)       writeS(p.passId, genRes96(p));
+    for (const auto& p : kRes128)      writeS(p.passId, genRes128(p));
+    std::printf("Generated 45 zero-alloca Multi-Wave/Split-K RDNA 3 HW-WMMA + 5ch pass188 shaders!\n");
     return 0;
 }

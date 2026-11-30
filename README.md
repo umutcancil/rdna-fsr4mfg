@@ -14,8 +14,8 @@ An open-source DirectX 12 runtime wrapper, local shader transpilation pipeline, 
 
 | Capability | Details |
 | :--- | :--- |
-| **RDNA 3 Hardware FP16 WMMA** | Lossless OCP FP8 E4M3FN → IEEE 754 FP16 shadow island (`pass156..186`), 27 hand-optimized zero-`alloca` HW-WMMA kernels, and occupancy-tuned fused FasterNet passes (`~1.89–2.01 ms` @ 1440p on RX 7800 XT). |
-| **RDNA 2 Pure SM 6.6 Backend** | Automated DXIL→HLSL Software-WMMA transpiler + 32-wide scalar-SMEM `dot2add` kernels (`93` compressed shaders via native Windows XPRESS-HUFF) for RX 6000 GPUs. |
+| **RDNA 3 Hardware FP16 WMMA** | Lossless OCP FP8 E4M3FN → IEEE 754 FP16 shadow island (`pass156..186`), **45** hand-optimized zero-`alloca` Multi-Wave/Split-K HW-WMMA kernels, and Multi-Wave LDS Zero-Duplicate-Residual FasterNet (`~1.38–1.40 ms` @ 1440p on RX 7800 XT, `100% bit-exact`). |
+| **RDNA 2 Pure SM 6.6 Backend** | Automated DXIL→HLSL Software-WMMA transpiler + 32-wide Scalar-SMEM `dot2add` kernels (`93` compressed shaders via native Windows XPRESS-HUFF, `1.43×` faster in `v1.4.5+`) for RX 6000 GPUs. |
 | **Dynamic MFG (`DFG`) & Fixed `2×/3×/4×`** | Parametric optical-flow `pass190(t)` synthesis (`t = 0.25, 0.33, 0.50, 0.67, 0.75`) with **Dynamic MFG (`DFG`)** that automatically scales `2× ↔ 3× ↔ 4×` to fill your VRR ceiling (or custom target FPS) at `~0.00 ms` jitter. |
 | **Auto / Manual Monitor-Hz VRR Cap** | Automatically syncs to the active desktop/game monitor's live refresh rate (Hz) every second, with live `[Home]` menu toggle to uncheck Auto and type/adjust a manual Hz cap (`30–500 Hz`). |
 | **Uniform `1/N` Frame Pacing** | Runtime patch across all **5/5** compiled SwapChain pacer copies in FSR 4.0.2 (`2×: 1/2+1/2`, `3×: 1/3+2/3`, `4×: 1/4+3/4`) plus zero-stall instant 10-frame ring reset on mode changes. |
@@ -32,7 +32,7 @@ An open-source DirectX 12 runtime wrapper, local shader transpilation pipeline, 
 flowchart LR
     Game["Game Engine (DX12 + FFX API)"] --> Wrapper["src/wrapper.cpp\n(FFX Proxy & D3D12 Hooks)"]
     Wrapper --> Orig["Official AMD FSR 4.0.2\n(..._orig.dll, user-supplied)"]
-    Wrapper --> R3["RDNA 3 Backend\nFP8->FP16 Island + 27 HW-WMMA"]
+    Wrapper --> R3["RDNA 3 Backend\nFP8->FP16 Island + 45 HW-WMMA"]
     Wrapper --> R2["RDNA 2 Backend\n93 Pure SM 6.6 SWM Shaders"]
     Wrapper --> MFG["src/mfg_swapchain.h\n2x/3x/4x Burst + 5/5 Pacer Hook + Anti-Lag 2"]
     MFG --> Pass190["Parametric pass190(t)\nt = 0.25, 0.33, 0.50, 0.67, 0.75"]
@@ -61,7 +61,7 @@ For RX 7800 XT 1440p benchmarks comparing FSR 4.0.2 MLFG vs FSR 3.1.6, see [docs
 
 ## Quick Installation (Players — No Compiler Required!)
 
-1. Download **`rdna3-rdna2-fsr4mfg-v1.4.5-release.zip`** and extract it to any folder (e.g. `C:\RDNA3-MLFG\`).
+1. Download **`rdna3-rdna2-fsr4mfg-v1.4.6-release.zip`** and extract it to any folder (e.g. `C:\RDNA3-MLFG\`).
 2. **One-time global setup — double-click `setup_shaders.bat` once:**
    - Automatically finds (or prompts for) your official AMD FSR **4.0.2** `amd_fidelityfx_framegeneration_dx12.dll`, locates/downloads Microsoft's open-source `dxc.exe`, and builds `rdna3_island.bin` + `rdna2_shaders.bin` locally in ~15 seconds.
    - Caches both the shader packs and `fsr402_core.dll` in `%LOCALAPPDATA%\RDNA3-MLFG\`, so you only need to run this **once** for all games on your PC.
