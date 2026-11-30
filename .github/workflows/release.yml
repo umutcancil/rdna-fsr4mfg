@@ -91,28 +91,26 @@ jobs:
           Set-Content "dist\SHA256SUMS.txt" "$zipHash  $zipName`r`n$dllHash  amd_fidelityfx_framegeneration_dx12.dll"
 
           $notes = @"
-          # $tag — RDNA 4 / RDNA 3 (3.5) / RDNA 2 FSR 4.0.2 MLFG + Multi-Frame Generation (``DFG / 2× / 3× / 4×``)
+          # $tag — RDNA 4 / RDNA 3 (3.5) / RDNA 2 FSR 4.0.2 MLFG + Multi-Frame Generation (``DFG / 2× / 3× / 4× / 5× / 6×``)
 
-          Universal DirectX 12 runtime wrapper & **Multi-Frame Generation (``DFG / 2× / 3× / 4×``)** engine for **AMD FidelityFX™ FSR 4.0.2 MLFG** across **all 3 modern RDNA generations** — **RDNA 4 (100% Native FP8, MFG-Only)**, **RDNA 3 / 3.5 (RX 7000 & ROG Ally / 780M / 890M / 8060S APUs)**, and **RDNA 2 (RX 6000 Pure SM 6.6)** — with uniform ``1/N`` frame pacing, AMD Anti-Lag 2 interop, and an interactive ``[Home]`` DX12 overlay.
+          Universal DirectX 12 runtime wrapper & **Multi-Frame Generation (``DFG / 2× / 3× / 4× / 5× / 6×``)** engine for **AMD FidelityFX™ FSR 4.0.2 MLFG** across **all 3 modern RDNA generations** — **RDNA 4 (100% Native FP8, MFG-Only)**, **RDNA 3 / 3.5 (RX 7000 & ROG Ally / 780M / 890M / 8060S APUs)**, and **RDNA 2 (RX 6000 Pure SM 6.6)** — with uniform ``1/N`` frame pacing, AMD Anti-Lag 2 interop, and an interactive ``[Home]`` DX12 overlay.
 
           > [!CAUTION]
           > **Single-Player Only — Anti-Cheat Warning**: Do NOT use this project in online or multiplayer games protected by Anti-Cheat (EAC, BattlEye, Ricochet, Vanguard, VAC, etc.).
 
           > [!IMPORTANT]
-          > **Zero Proprietary Binaries / Zero Derived Shaders**: Built directly from source on GitHub Actions with **zero AMD dependencies** and audited via ``objdump -p`` for zero MinGW/pthread runtime DLLs. On **RDNA 4**, zero local shader packs are needed. On **RDNA 3/3.5 & RDNA 2**, local shader packs (``rdna3_island.bin`` / ``rdna2_shaders.bin``) are generated locally on your PC via ``setup_shaders.bat`` from your own official AMD FSR 4.0.2 (``4.0.2.4555``) DLL.
+          > **Zero Proprietary Binaries / Zero Derived Shaders**: Built directly from source on GitHub Actions with **zero AMD dependencies** and audited via ``objdump -p`` for zero MinGW/pthread runtime DLLs. On **RDNA 4**, zero local shader packs are needed. On **RDNA 3/3.5 & RDNA 2**, local shader packs (``rdna3_island.bin`` / ``rdna2_shaders.bin``) are generated locally on your PC via ``setup_shaders.bat`` from your own official AMD FSR 4.0.2 (``4.0.2.4555``, ``~28.3 MB``) DLL.
 
-          ## What's New in $tag — Full RDNA 4 Native FP8 + RDNA 3/3.5 + RDNA 2 Architecture
-          - **Native RDNA 4 Support — Zero Emulation, MFG-Only (``RX 9060 / 9070 / 9070 XT``)**:
-            - Dynamically detects hardware ``16×16×16 OCP FP8 E4M3FN WMMA`` via AMD's official ``IAmdExtD3DDevice8::GetWaveMatrixProperties`` gate (with Navi 44/48 PCI ID fallback ``0x7550..0x759F``).
-            - On RDNA 4, **completely bypasses** all FP8→FP16 emulation, ``ScratchBuffer`` / ``InitializerBuffer`` expansion, weight conversion, ``CopyBufferRegion`` hooking, and local ``.bin`` shader packs — running **100% unmodified native AMD FP8 MLFG** (including native ``>4K`` ``mlfi_8k``!) with ``IAmdExtD3DShaderIntrinsics::Enable()`` preserved.
-            - Hooks only ``mlfi_4k_pass190`` to unlock our full **``DFG / 2× / 3× / 4×`` Multi-Frame Generation**, uniform ``1/N`` pacing, Anti-Lag 2 tagging, and ``[Home]`` overlay on RDNA 4 with zero MLFG overhead.
-            - ``install_game.bat`` now detects RDNA 4 GPUs automatically and skips DXC shader transpilation completely!
-          - **RDNA 3 & RDNA 3.5 Hardware FP16 WMMA (``RX 7000``, ROG Ally ``780M / 890M / 8060S``)**:
-            - Includes full PCI/APU detection for RDNA 3 & RDNA 3.5 APUs (Phoenix, Hawk Point, Strix Point, Strix Halo, Krackan) plus all ``v1.4.6`` optimizations (**45** zero-``alloca`` Multi-Wave/Split-K HW-WMMA kernels + Multi-Wave LDS Zero-Duplicate-Residual FasterNet: **``-11.7%`` / ``1.13×`` faster**, ``PSNR = 999.00 dB / 0 diffPx``).
-          - **RDNA 2 Pure SM 6.6 Software-WMMA (``RX 6000``)**:
-            - Includes all ``v1.4.5`` ``[WaveSize(32)]`` + Scalar-SMEM ``dot2add`` kernels (**``-29.9%`` / ``1.43×`` faster**, ``PSNR = 999.00 dB``), zero-copy reversed ``3×/4×`` dispatch, and static CI build verification.
-          - **Live Uncapped FPS Toggle — ``VRR : OFF (UNCAPPED MAX)`` (``v1.4.7``)**:
-            - 3-state live ``VRR CAP`` cycle inside ``[Home]`` (``Space`` / ``Enter``): **``AUTO`` → ``OFF (UNCAPPED MAX)`` → ``MAN <Hz>``** (``AutoVrrCap=1 / 2 / 0``). Verified on RX 7800 XT @ 1440p Cyberpunk 2077: **``Avg 92.14 Base FPS`` → ``277–325 FPS`` (``3×``) / ``335–412.6 FPS`` (``4×``)** with zero stalls.
+          ## What's New in $tag — 5× & 6× MFG + 1-Click GUI Setup Wizards
+          - **``5×`` & ``6×`` Multi-Frame Generation + Dynamic MFG (``2× ↔ 6×``)**:
+            - Expanded parametric optical-flow ``pass190(t)`` synthesis to **11** exact time kernels (adding ``t = 0.20, 0.40, 0.60, 0.80`` for ``5×`` and ``t = 1/6, 5/6`` reusing ``1/3, 1/2, 2/3`` for ``6×``).
+            - Unified ``1/N`` AMD pacer formula (``2×..6×``), 12-backbuffer DXGI SwapChain depth (with automatic ``12 → 8 → orig`` fallback), 48-slot non-stalling present ring, **lazy per-mode VRAM ring allocation** (zero extra VRAM in ``2×/3×/4×``!), and full Anti-Lag 2 ``0x0C`` tagging across ``G1..G4``.
+            - Upgraded the ``[Home]`` DX12 overlay to ``480×256`` with color-coded **``[DFG] [2X] [3X] [4X] [5X] [6X]``** pills, direct ``1–6`` selection, ``Shift+F10`` (``5×``) / ``Shift+F11`` (``6×``) global hotkeys, and ``30–600 Hz / FPS`` VRR & DFG target range.
+          - **Foolproof Double-Click Setup & Game Installer Wizards**:
+            - ``setup_shaders.bat`` & ``install_game.bat`` now auto-scan Steam libraries (``libraryfolders.vdf``), Downloads, and Desktop for your official ``~28.3 MB`` AMD FSR 4.0.2 DLL, open native Windows File / Folder Picker dialogs when double-clicked, and strictly reject accidental selection of our own ``~2 MB`` proxy DLL with a clear bilingual warning.
+          - **Native RDNA 4 FP8 (MFG-Only), RDNA 3/3.5 & RDNA 2 (``v1.4.5–v1.4.8``)**:
+            - RDNA 4 (``RX 9060 / 9070 / 9070 XT``) runs 100% native AMD FP8 MLFG (zero emulation, zero ``.bin`` packs, native ``>4K`` ``mlfi_8k``) with full ``DFG / 2×–6×`` MFG.
+            - Includes all RDNA 3/3.5 (``v1.4.6`` ``-11.7%``), RDNA 2 (``v1.4.5`` ``-29.9%``), and live ``VRR : OFF (UNCAPPED MAX)`` (``v1.4.7``) upgrades.
 
           ## Quick Installation
           1. Extract ``$zipName`` to any folder (e.g. ``C:\RDNA-MLFG\``).
@@ -140,4 +138,4 @@ jobs:
           $ErrorActionPreference = "Continue"
           gh release delete "$env:RELEASE_TAG" --yes 2>$null
           $ErrorActionPreference = "Stop"
-          gh release create "$env:RELEASE_TAG" "$env:ZIP_PATH" "dist\SHA256SUMS.txt" --title "$env:RELEASE_TAG — RDNA 4 / RDNA 3 (3.5) / RDNA 2 FSR 4.0.2 MLFG + Multi-Frame Generation (DFG / 2x / 3x / 4x)" --notes-file "dist\RELEASE_NOTES.md" --latest
+          gh release create "$env:RELEASE_TAG" "$env:ZIP_PATH" "dist\SHA256SUMS.txt" --title "$env:RELEASE_TAG — RDNA 4 / RDNA 3 (3.5) / RDNA 2 FSR 4.0.2 MLFG + Multi-Frame Generation (DFG / 2x-6x)" --notes-file "dist\RELEASE_NOTES.md" --latest

@@ -490,7 +490,7 @@ static void ensureLoaded() {
         g_cfgTargetBaseFps     = readIntEnvOrIni ("MLFG_TARGET_BASE_FPS", iniPath.c_str(), "TargetBaseFps",   0);
         g_cfgFrameGenMultiplier = readIntEnvOrIni("MLFG_MULTIPLIER",      iniPath.c_str(), "FrameGenMultiplier", 2);
         if (g_cfgFrameGenMultiplier < 2) g_cfgFrameGenMultiplier = 2;
-        if (g_cfgFrameGenMultiplier > 4) g_cfgFrameGenMultiplier = 4;
+        if (g_cfgFrameGenMultiplier > 6) g_cfgFrameGenMultiplier = 6;
         if (g_cfgTargetBaseFps < 0) g_cfgTargetBaseFps = 0;
         if (g_cfgTargetBaseFps > 360) g_cfgTargetBaseFps = 360;
 
@@ -503,14 +503,14 @@ static void ensureLoaded() {
                     initOverlayCfg.selectedMode = mfg::MODE_DFG;
                 } else {
                     int m = atoi(modeBuf);
-                    if (m >= 2 && m <= 4) initOverlayCfg.selectedMode = m;
+                    if (m >= 2 && m <= 6) initOverlayCfg.selectedMode = m;
                 }
             }
         }
         initOverlayCfg.vrrMode      = g_cfgAutoVrrCap;
-        initOverlayCfg.vrrManualHz  = std::clamp(readIntEnvOrIni("MLFG_MANUAL_VRR_HZ", iniPath.c_str(), "ManualVrrHz", 144), 30, 500);
+        initOverlayCfg.vrrManualHz  = std::clamp(readIntEnvOrIni("MLFG_MANUAL_VRR_HZ", iniPath.c_str(), "ManualVrrHz", 144), 30, 600);
         initOverlayCfg.dfgAuto      = readBoolEnvOrIni("MLFG_DFG_AUTO", iniPath.c_str(), "DfgAuto", true);
-        initOverlayCfg.dfgTargetFps = std::clamp(readIntEnvOrIni("MLFG_DFG_TARGET_FPS", iniPath.c_str(), "DfgTargetFps", 180), 40, 500);
+        initOverlayCfg.dfgTargetFps = std::clamp(readIntEnvOrIni("MLFG_DFG_TARGET_FPS", iniPath.c_str(), "DfgTargetFps", 180), 40, 600);
 
         QueryPerformanceFrequency(&g_qpcFreq);
         if (g_cfgEnablePacingStats) {
@@ -537,7 +537,7 @@ static void ensureLoaded() {
 
         char exePath[MAX_PATH] = {};
         GetModuleFileNameA(nullptr, exePath, MAX_PATH);
-        const char* kBanner = "v1.4.8-RDNA-MLFG-MFG-Universal";
+        const char* kBanner = "v1.4.9-RDNA-MLFG-MFG-6X-Universal";
         logMsg("[RDNA3-MLFG] %s Initializing (mode=%s self=%s pid=%lu exe=%s dir=%s scratchTarget=%llu B)\n",
             kBanner, g_monolithicMode ? "MONOLITHIC(amd_fidelityfx_dx12)" : "MODULAR(framegeneration)",
             selfFileName.c_str(), (unsigned long)GetCurrentProcessId(), exePath, dir.c_str(), (unsigned long long)NEW_SCRATCH_SIZE);

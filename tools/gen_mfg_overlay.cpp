@@ -116,12 +116,12 @@ int main(int argc, char** argv) {
 cbuffer OverlayCB : register(b0) {
     uint  panelW;
     uint  panelH;
-    uint  selectedMode; // 0=DFG, 2=2X, 3=3X, 4=4X
+    uint  selectedMode; // 0=DFG, 2=2X, 3=3X, 4=4X, 5=5X, 6=6X
     uint  compactMode;
     uint  transferMode;
     uint  numRows;
     uint  selectedRow;  // 0=MODE, 1=VRR, 2=DFG_TARGET
-    uint  activeMult;   // 2, 3, or 4 (live scale when DFG active)
+    uint  activeMult;   // 2..6 (live scale when DFG active)
     uint4 textPacked[30]; // 480 bytes = 10 rows x 48 chars
 };
 RWTexture2D<float4> g_patch : register(u0);
@@ -176,7 +176,9 @@ void main(uint3 tid : SV_DispatchThreadID) {
     float3 accent = (selectedMode == 0u) ? float3(0.76f, 0.40f, 0.98f)
                   : ((selectedMode == 2u) ? float3(0.20f, 0.72f, 0.98f)
                   : ((selectedMode == 3u) ? float3(0.18f, 0.90f, 0.58f)
-                                          : float3(0.98f, 0.68f, 0.18f)));
+                  : ((selectedMode == 4u) ? float3(0.98f, 0.68f, 0.18f)
+                  : ((selectedMode == 5u) ? float3(0.98f, 0.36f, 0.24f)
+                                          : float3(0.98f, 0.22f, 0.62f)))));
     float3 cardCol = isHeader ? float3(0.06f, 0.14f, 0.22f) : float3(0.04f, 0.06f, 0.09f);
     float  cardAlpha = isHeader ? 0.92f : 0.86f;
 
@@ -203,10 +205,14 @@ void main(uint3 tid : SV_DispatchThreadID) {
         }
     }
 
-    // Exact pill alignment for "MODE: [DFG] [2X] [3X] [4X]" (startX=14, pitch=12 px/char)
-    // "[DFG]" cols 6..10 -> 86..146; "[2X]" cols 12..15 -> 158..206; "[3X]" cols 17..20 -> 218..266; "[4X]" cols 22..25 -> 278..326
+    // Exact pill alignment for "MODE: [DFG] [2X] [3X] [4X] [5X] [6X]" (startX=14, pitch=12 px/char, panelW=480)
+    // "[DFG]" cols 6..10 -> 82..148; "[2X]" 154..208; "[3X]" 214..268; "[4X]" 274..328; "[5X]" 334..388; "[6X]" 394..448
     if (compactMode == 0u && y >= 35u && y < 57u) {
-        uint pillX0 = (selectedMode == 0u) ? 82u : ((selectedMode == 2u) ? 154u : ((selectedMode == 3u) ? 214u : 274u));
+        uint pillX0 = (selectedMode == 0u) ? 82u
+                    : ((selectedMode == 2u) ? 154u
+                    : ((selectedMode == 3u) ? 214u
+                    : ((selectedMode == 4u) ? 274u
+                    : ((selectedMode == 5u) ? 334u : 394u))));
         uint pillW  = (selectedMode == 0u) ? 66u : 54u;
         uint pillX1 = pillX0 + pillW;
         if (x >= pillX0 && x < pillX1) {
@@ -214,7 +220,9 @@ void main(uint3 tid : SV_DispatchThreadID) {
             float3 ac = (selectedMode == 0u) ? float3(0.48f, 0.20f, 0.72f)
                       : ((selectedMode == 2u) ? float3(0.10f, 0.52f, 0.82f)
                       : ((selectedMode == 3u) ? float3(0.08f, 0.62f, 0.38f)
-                                              : float3(0.80f, 0.44f, 0.08f)));
+                      : ((selectedMode == 4u) ? float3(0.80f, 0.44f, 0.08f)
+                      : ((selectedMode == 5u) ? float3(0.80f, 0.20f, 0.12f)
+                                              : float3(0.76f, 0.12f, 0.44f)))));
             cardCol = pb ? float3(0.95f, 0.98f, 1.0f) : ac;
             cardAlpha = 0.96f;
         }

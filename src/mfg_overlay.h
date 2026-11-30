@@ -17,12 +17,12 @@
 
 namespace mfg {
 
-static constexpr UINT OVERLAY_MAX_W = 448;
+static constexpr UINT OVERLAY_MAX_W = 480;
 static constexpr UINT OVERLAY_MAX_H = 256;
 static constexpr UINT OVERLAY_POS_X = 24;
 static constexpr UINT OVERLAY_POS_Y = 24;
 
-// Mode constants: 0 = Dynamic MFG (DFG), 2 = Fixed 2X, 3 = Fixed 3X, 4 = Fixed 4X
+// Mode constants: 0 = Dynamic MFG (DFG), 2..6 = Fixed 2X..6X
 static constexpr int MODE_DFG = 0;
 
 // VRR cap modes: 0 = Manual Hz, 1 = Auto (sync to monitor Hz), 2 = Off (uncapped max FPS)
@@ -31,22 +31,22 @@ static constexpr int VRR_AUTO   = 1;
 static constexpr int VRR_OFF    = 2;
 
 struct OverlaySettings {
-    int  selectedMode = 2;        // 0=DFG, 2=2X, 3=3X, 4=4X
+    int  selectedMode = 2;        // 0=DFG, 2=2X, 3=3X, 4=4X, 5=5X, 6=6X
     int  vrrMode      = VRR_AUTO; // 0=MANUAL, 1=AUTO, 2=OFF (uncapped)
-    int  vrrManualHz  = 144;      // manual monitor Hz (30..500)
+    int  vrrManualHz  = 144;      // manual monitor Hz (30..600)
     bool dfgAuto      = true;     // true = fill VRR cap with 0.00ms jitter, false = manual target FPS
-    int  dfgTargetFps = 180;      // manual DFG target output FPS (40..500)
+    int  dfgTargetFps = 180;      // manual DFG target output FPS (40..600)
 };
 
 struct OverlayCB {
     uint32_t panelW;
     uint32_t panelH;
-    uint32_t selectedMode; // 0=DFG, 2=2X, 3=3X, 4=4X
+    uint32_t selectedMode; // 0=DFG, 2=2X, 3=3X, 4=4X, 5=5X, 6=6X
     uint32_t compactMode;
     uint32_t transferMode;
     uint32_t numRows;
     uint32_t selectedRow;  // 0=MODE, 1=VRR, 2=DFG_TARGET
-    uint32_t activeMult;   // 2, 3, or 4
+    uint32_t activeMult;   // 2..6
     uint32_t textPacked[120]; // 30 x uint4 = 480 bytes (10 rows x 48 chars)
 };
 
@@ -100,10 +100,10 @@ public:
             if (!m_isTyping) return;
             if (m_typingDigits > 0) {
                 if (m_selectedRow == 1 && cfg.vrrMode == VRR_MANUAL) {
-                    int clamped = std::clamp(m_typingVal, 30, 500);
+                    int clamped = std::clamp(m_typingVal, 30, 600);
                     if (cfg.vrrManualHz != clamped) { cfg.vrrManualHz = clamped; changed = true; }
                 } else if (m_selectedRow == 2 && !cfg.dfgAuto) {
-                    int clamped = std::clamp(m_typingVal, 40, 500);
+                    int clamped = std::clamp(m_typingVal, 40, 600);
                     if (cfg.dfgTargetFps != clamped) { cfg.dfgTargetFps = clamped; changed = true; }
                 }
             }
@@ -113,6 +113,7 @@ public:
         };
 
         bool changed = false;
+        bool shiftHeld = ((GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0);
 
         if (rising(VK_HOME, m_prevHome)) {
             if (m_menuOpen) commitTyping(changed);
@@ -123,11 +124,12 @@ public:
         }
 
         // Global quick-switch hotkeys (work even with menu closed, showing 2.8s toast)
+        // F12=DFG, F9=2X, F10=3X, F11=4X, Shift+F10=5X, Shift+F11=6X
         int quickMode = cfg.selectedMode;
         if (rising(VK_F12, m_prevF12)) quickMode = MODE_DFG;
         if (rising(VK_F9,  m_prevF9))  quickMode = 2;
-        if (rising(VK_F10, m_prevF10)) quickMode = 3;
-        if (rising(VK_F11, m_prevF11)) quickMode = 4;
+        if (rising(VK_F10, m_prevF10)) quickMode = shiftHeld ? 5 : 3;
+        if (rising(VK_F11, m_prevF11)) quickMode = shiftHeld ? 6 : 4;
         if (quickMode != cfg.selectedMode) {
             cfg.selectedMode = quickMode;
             changed = true;
@@ -135,8 +137,6 @@ public:
         }
 
         if (m_menuOpen) {
-            bool shiftHeld = ((GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0);
-
             if (rising(VK_UP, m_prevUp)) {
                 commitTyping(changed);
                 m_selectedRow = (m_selectedRow + 2) % 3;
@@ -162,21 +162,23 @@ public:
             }
 
             if (m_selectedRow == 0) {
-                // Row 0: MODE [DFG] [2X] [3X] [4X]
-                static const int kOrder[4] = { MODE_DFG, 2, 3, 4 };
+                // Row 0: MODE [DFG] [2X] [3X] [4X] [5X] [6X]
+                static const int kOrder[6] = { MODE_DFG, 2, 3, 4, 5, 6 };
                 int curIdx = 1;
-                for (int i = 0; i < 4; i++) if (kOrder[i] == cfg.selectedMode) curIdx = i;
+                for (int i = 0; i < 6; i++) if (kOrder[i] == cfg.selectedMode) curIdx = i;
                 if (trigLeft) {
-                    cfg.selectedMode = kOrder[(curIdx + 3) % 4];
+                    cfg.selectedMode = kOrder[(curIdx + 5) % 6];
                     changed = true;
                 } else if (trigRight) {
-                    cfg.selectedMode = kOrder[(curIdx + 1) % 4];
+                    cfg.selectedMode = kOrder[(curIdx + 1) % 6];
                     changed = true;
                 }
-                if (pressedDigit == 1) { cfg.selectedMode = MODE_DFG; changed = true; }
+                if (pressedDigit == 1)      { cfg.selectedMode = MODE_DFG; changed = true; }
                 else if (pressedDigit == 2) { cfg.selectedMode = 2; changed = true; }
                 else if (pressedDigit == 3) { cfg.selectedMode = 3; changed = true; }
                 else if (pressedDigit == 4) { cfg.selectedMode = 4; changed = true; }
+                else if (pressedDigit == 5) { cfg.selectedMode = 5; changed = true; }
+                else if (pressedDigit == 6) { cfg.selectedMode = 6; changed = true; }
             } else if (m_selectedRow == 1) {
                 // Row 1: VRR CAP ([X] AUTO -> [ ] OFF (UNCAPPED) -> [ ] MAN <Hz>)
                 if (trigSpace || (trigEnter && !m_isTyping)) {
@@ -194,11 +196,11 @@ public:
                     int step = shiftHeld ? 10 : 1;
                     if (trigLeft) {
                         m_isTyping = false; m_typingDigits = 0;
-                        cfg.vrrManualHz = std::clamp(cfg.vrrManualHz - step, 30, 500);
+                        cfg.vrrManualHz = std::clamp(cfg.vrrManualHz - step, 30, 600);
                         changed = true;
                     } else if (trigRight) {
                         m_isTyping = false; m_typingDigits = 0;
-                        cfg.vrrManualHz = std::clamp(cfg.vrrManualHz + step, 30, 500);
+                        cfg.vrrManualHz = std::clamp(cfg.vrrManualHz + step, 30, 600);
                         changed = true;
                     }
                     if (pressedDigit >= 0) {
@@ -206,7 +208,7 @@ public:
                         if (m_typingDigits < 3) {
                             m_typingVal = m_typingVal * 10 + pressedDigit;
                             m_typingDigits++;
-                            if (m_typingVal >= 30 && m_typingVal <= 500) {
+                            if (m_typingVal >= 30 && m_typingVal <= 600) {
                                 cfg.vrrManualHz = m_typingVal;
                                 changed = true;
                             }
@@ -215,7 +217,7 @@ public:
                         m_typingVal /= 10;
                         if (m_typingDigits > 0) m_typingDigits--;
                         if (m_typingDigits == 0) m_isTyping = false;
-                        else if (m_typingVal >= 30 && m_typingVal <= 500) {
+                        else if (m_typingVal >= 30 && m_typingVal <= 600) {
                             cfg.vrrManualHz = m_typingVal;
                             changed = true;
                         }
@@ -233,11 +235,11 @@ public:
                     int step = shiftHeld ? 1 : 5;
                     if (trigLeft) {
                         m_isTyping = false; m_typingDigits = 0;
-                        cfg.dfgTargetFps = std::clamp(cfg.dfgTargetFps - step, 40, 500);
+                        cfg.dfgTargetFps = std::clamp(cfg.dfgTargetFps - step, 40, 600);
                         changed = true;
                     } else if (trigRight) {
                         m_isTyping = false; m_typingDigits = 0;
-                        cfg.dfgTargetFps = std::clamp(cfg.dfgTargetFps + step, 40, 500);
+                        cfg.dfgTargetFps = std::clamp(cfg.dfgTargetFps + step, 40, 600);
                         changed = true;
                     }
                     if (pressedDigit >= 0) {
@@ -245,7 +247,7 @@ public:
                         if (m_typingDigits < 3) {
                             m_typingVal = m_typingVal * 10 + pressedDigit;
                             m_typingDigits++;
-                            if (m_typingVal >= 40 && m_typingVal <= 500) {
+                            if (m_typingVal >= 40 && m_typingVal <= 600) {
                                 cfg.dfgTargetFps = m_typingVal;
                                 changed = true;
                             }
@@ -254,7 +256,7 @@ public:
                         m_typingVal /= 10;
                         if (m_typingDigits > 0) m_typingDigits--;
                         if (m_typingDigits == 0) m_isTyping = false;
-                        else if (m_typingVal >= 40 && m_typingVal <= 500) {
+                        else if (m_typingVal >= 40 && m_typingVal <= 600) {
                             cfg.dfgTargetFps = m_typingVal;
                             changed = true;
                         }
@@ -344,8 +346,8 @@ public:
             }
             writeRow(cb, 0, line);
         } else {
-            writeRow(cb, 0, "RDNA MLFG 4.0.2   DYNAMIC MFG");
-            writeRow(cb, 1, "MODE: [DFG] [2X] [3X] [4X]");
+            writeRow(cb, 0, "RDNA MLFG 4.0.2   DYNAMIC MFG (2X-6X)");
+            writeRow(cb, 1, "MODE: [DFG] [2X] [3X] [4X] [5X] [6X]");
 
             if (cfg.vrrMode == VRR_AUTO) {
                 snprintf(line, sizeof(line), "VRR : [X] AUTO %3dHZ (%3d FPS)", effHz, vrrOutInt);
@@ -390,9 +392,9 @@ public:
                 writeRow(cb, 6, line);
             }
 
-            writeRow(cb, 7, "[UP/DN] ROW  [SPACE] AUTO/MAN  [L/R] ADJUST");
-            writeRow(cb, 8, "[0-9/BKSP] TYPE HZ OR FPS   [SHIFT] FAST STEP");
-            writeRow(cb, 9, "[F12] DFG [F9] 2X [F10] 3X [F11] 4X [HOME] HIDE");
+            writeRow(cb, 7, "[UP/DN] ROW  [SPACE] AUTO/OFF/MAN  [L/R] ADJUST");
+            writeRow(cb, 8, "[1-6] MODE   [0-9/BKSP] TYPE HZ/FPS [SHIFT] STEP");
+            writeRow(cb, 9, "[F12]DFG [F9-11]2-4X [SH+F10/11]5/6X [HOME]HIDE");
         }
 
         static constexpr UINT CB_STRIDE = 512u;

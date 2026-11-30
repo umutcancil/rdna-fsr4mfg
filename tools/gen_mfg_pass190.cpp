@@ -414,11 +414,17 @@ int main(int argc, char** argv) {
     g_outHdr  = argv[3];
     CreateDirectoryA(g_outDir.c_str(), nullptr);
     Variant vars[] = {
+        {"t17", 1.0 / 6.0},
+        {"t20", 0.20},
         {"t25", 0.25},
         {"t33", 1.0 / 3.0},
+        {"t40", 0.40},
         {"t50", 0.50},
+        {"t60", 0.60},
         {"t67", 2.0 / 3.0},
         {"t75", 0.75},
+        {"t80", 0.80},
+        {"t83", 5.0 / 6.0},
     };
 
     FILE* hdr = fopen(g_outHdr.c_str(), "wb");
@@ -460,6 +466,6 @@ int main(int argc, char** argv) {
         fprintf(hdr, "};\n\n");
     }
     fclose(hdr);
-    printf("Wrote %s (total 5 shaders = %zu bytes)\n", g_outHdr.c_str(), totalBytes);
+    printf("Wrote %s (total %zu shaders = %zu bytes)\n", g_outHdr.c_str(), sizeof(vars) / sizeof(vars[0]), totalBytes);
     return 0;
 }

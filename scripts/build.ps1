@@ -147,7 +147,7 @@ foreach ($name in $runtimeSetupTools) {
 
 # 2. Compile ONLY our original HLSL shaders (zero AMD DLL required!)
 if (!$SkipShaders) {
-    Write-Host "[2/4] Compiling original RDNA 3 HW-WMMA (45 passes), parametric pass190 (5 passes), & Home overlay..." -ForegroundColor Cyan
+    Write-Host "[2/4] Compiling original RDNA 3 HW-WMMA (45 passes), parametric pass190 (11 passes: 2x-6x), & Home overlay..." -ForegroundColor Cyan
     Invoke-Checked (Join-Path $ToolsDir "gen_rdna3_wmma.exe") @($R3OptDir)
     $r3OptPasses = @(
         4,6,12,14,22,24,
@@ -254,7 +254,7 @@ if ($RunTests) {
 
         Push-Location $TestRunDir
         try {
-            foreach ($mult in @(2, 3, 4)) {
+            foreach ($mult in @(2, 3, 4, 5, 6)) {
                 Set-Content "rdna3_mlfg.ini" "[Settings]`r`nFrameGenMultiplier=$mult`r`nAutoVrrCap=1`r`n"
                 & $TestExe
                 if ($LASTEXITCODE -ne 0) { throw "test_mfg_swapchain.exe failed for ${mult}x (exit=$LASTEXITCODE)" }
