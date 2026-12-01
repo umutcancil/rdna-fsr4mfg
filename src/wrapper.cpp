@@ -219,6 +219,8 @@ static bool g_cfgForceSync        = false;
 static bool g_cfgAllowAbove4K     = false;
 static bool g_cfgEnablePacingStats = false;
 static bool g_cfgDebugPacingLines  = false;
+static bool g_cfgGpuTimestamps    = true;
+static bool g_cfgTelemetry        = true;
 static int  g_cfgAutoVrrCap        = mfg::VRR_AUTO; // 0=MANUAL, 1=AUTO, 2=OFF (uncapped)
 static int  g_cfgTargetBaseFps     = 0;
 static int  g_cfgFrameGenMultiplier = 2;
@@ -472,6 +474,8 @@ static void ensureLoaded() {
         g_cfgAllowAbove4K      = readBoolEnvOrIni("MLFG_ALLOW_ABOVE_4K", iniPath.c_str(), "AllowAbove4K",     false);
         g_cfgEnablePacingStats = readBoolEnvOrIni("MLFG_PACING_STATS",  iniPath.c_str(), "EnablePacingStats", false);
         g_cfgDebugPacingLines  = readBoolEnvOrIni("MLFG_DEBUG_PACING",  iniPath.c_str(), "DebugPacingLines",  false);
+        g_cfgGpuTimestamps     = readBoolEnvOrIni("MLFG_GPU_TIMESTAMPS", iniPath.c_str(), "GpuTimestamps",    true);
+        g_cfgTelemetry         = readBoolEnvOrIni("MLFG_TELEMETRY",     iniPath.c_str(), "Telemetry",         true);
         {
             char vbuf[32] = {};
             int vmode = mfg::VRR_AUTO;
@@ -539,10 +543,10 @@ static void ensureLoaded() {
         logMsg("[RDNA-MLFG] %s Initializing (mode=%s self=%s pid=%lu exe=%s dir=%s scratchTarget=%llu B)\n",
             kBanner, g_monolithicMode ? "MONOLITHIC(amd_fidelityfx_dx12)" : "MODULAR(framegeneration)",
             selfFileName.c_str(), (unsigned long)GetCurrentProcessId(), exePath, dir.c_str(), (unsigned long long)NEW_SCRATCH_SIZE);
-        mfg::initEngine(logMsg, iniPath, initOverlayCfg, dir, g_localDir, exePath);
-        logMsg("[RDNA-MLFG] Config: FrameGenMultiplier=%dx AutoVrrCap=%d ForceSyncPacing=%d TargetBaseFps=%d EnablePacingStats=%d DebugPacingLines=%d ForceRDNA2=%d AllowAbove4K=%d DisableLog=%d (ini=%s)\n",
+        mfg::initEngine(logMsg, iniPath, initOverlayCfg, dir, g_localDir, exePath, "1.5.1", g_cfgTelemetry, g_cfgGpuTimestamps);
+        logMsg("[RDNA-MLFG] Config: FrameGenMultiplier=%dx AutoVrrCap=%d ForceSyncPacing=%d TargetBaseFps=%d EnablePacingStats=%d DebugPacingLines=%d ForceRDNA2=%d AllowAbove4K=%d DisableLog=%d GpuTimestamps=%d Telemetry=%d (ini=%s)\n",
             g_cfgFrameGenMultiplier, (int)g_cfgAutoVrrCap, (int)g_cfgForceSync, g_cfgTargetBaseFps, (int)g_cfgEnablePacingStats, (int)g_cfgDebugPacingLines,
-            (int)g_cfgForceRdna2, (int)g_cfgAllowAbove4K, (int)g_cfgDisableLog, iniPath.c_str());
+            (int)g_cfgForceRdna2, (int)g_cfgAllowAbove4K, (int)g_cfgDisableLog, (int)g_cfgGpuTimestamps, (int)g_cfgTelemetry, iniPath.c_str());
 
         // In Monolithic mode (amd_fidelityfx_dx12.dll), load the game's original monolithic DLL for Upscaler & non-FG effects
         if (g_monolithicMode) {
@@ -986,12 +990,19 @@ static bool isRdna3PciDevice(uint32_t vendorId, uint32_t deviceId) {
     return false;
 }
 
+static std::string g_backendFallbackReason = "none";
+
 static GpuPath detectGpuPath(ID3D12Device* dev) {
+    g_backendFallbackReason = "none";
     if (g_cfgForceRdna2) {
+        g_backendFallbackReason = "ForceRDNA2=1 in rdna3_mlfg.ini";
         logMsg("[RDNA-MLFG] ForceRDNA2 enabled -> forcing RDNA 2 Pure-SM6.6 Software-WMMA path (ZERO AmdExt)\n");
         return GpuPath::RDNA2_SWM;
     }
-    if (!dev) return GpuPath::RDNA2_SWM;
+    if (!dev) {
+        g_backendFallbackReason = "null ID3D12Device";
+        return GpuPath::RDNA2_SWM;
+    }
 
     bool probeRan = false;
     bool hasFp8Wmma = false;
@@ -1055,6 +1066,7 @@ static GpuPath detectGpuPath(ID3D12Device* dev) {
                     if (isRdna4PciDevice(ad.VendorId, ad.DeviceId))      path = GpuPath::RDNA4_NATIVE;
                     else if (isRdna3PciDevice(ad.VendorId, ad.DeviceId)) path = GpuPath::RDNA3_FP16;
                     else                                                 path = GpuPath::RDNA2_SWM;
+                    g_backendFallbackReason = "Wrapped ID3D12Device -> DXGI LUID fallback";
                     logMsg("[RDNA-MLFG] DXGI LUID fallback: Vendor=0x%04X Device=0x%04X -> %s\n",
                         ad.VendorId, ad.DeviceId,
                         path == GpuPath::RDNA4_NATIVE ? "RDNA4 NATIVE FP8 (MFG-only)" :
@@ -1347,8 +1359,8 @@ ffxReturnCode_t ffxCreateContext(ffxContext* context, ffxApiHeader* desc, const 
     }
     VirtualProtect(vt, 32 * sizeof(void*), oldP, &oldP);
 
-    const char* pathLabel = (g_gpuPath == GpuPath::RDNA4_NATIVE) ? "RDNA4_NATIVE" : (g_gpuPath == GpuPath::RDNA3_FP16 ? "RDNA3_FP16" : "RDNA2_SWM");
-    if (rc == 0) mfg::setTeleBackendPath(pathLabel);
+    const char* pathLabel = (g_gpuPath == GpuPath::RDNA4_NATIVE) ? "RDNA4 native FP8" : (g_gpuPath == GpuPath::RDNA3_FP16 ? "RDNA3 FP16" : "RDNA2 SW-WMMA");
+    if (rc == 0) mfg::setTeleBackendPath(pathLabel, g_backendFallbackReason.c_str());
     mfg::onTeleDeviceBound(dev);
     logMsg("[RDNA-MLFG] ffxCreateContext rc=%u ctx=%p path=%s replacedPSOs=%d initDef=%p initUp=%p\n",
         rc, context ? *context : nullptr, pathLabel,

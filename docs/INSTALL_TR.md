@@ -1,6 +1,6 @@
 # RDNA 4 / RDNA 3 (3.5) / RDNA 2 FSR 4.0.2 MLFG + MFG — Kurulum ve Derleme Rehberi (Türkçe)
 
-Bu proje **AMD RDNA 4** (`RX 9060 / 9070 / 9070 XT` — %100 doğal FP8 WMMA, sıfır emülasyon, sadece MFG katmanı), **AMD RDNA 3 / 3.5** (`RX 7000`, ROG Ally `780M / 890M / 8060S` — donanımsal FP16 WMMA) ve **AMD RDNA 2** (`RX 6000` — saf SM 6.6 Software-WMMA, Early-G0 + Mutlak Zamanlama Pacer ile tam GPU kullanımı) kartlarında **FSR 4.0.2 MLFG + Multi-Frame Generation (`DFG / 2× / 3× / 4× / 5× / 6×`)** çalıştırır.
+Bu proje **AMD RDNA 4** (`RX 9060 / 9070 / 9070 XT` — %100 doğal FP8 WMMA, sıfır emülasyon, sadece MFG katmanı; *Untested — community testers wanted / topluluk testçileri aranıyor*), **AMD RDNA 3 / 3.5** (`RX 7000`, ROG Ally `780M / 890M / 8060S` — donanımsal FP16 WMMA) ve **AMD RDNA 2** (`RX 6000` — saf SM 6.6 Software-WMMA, Early-G0 + Mutlak Zamanlama Pacer ile tam GPU kullanımı) kartlarında **FSR 4.0.2 MLFG + Multi-Frame Generation (`DFG / 2× / 3× / 4× / 5× / 6×`)** çalıştırır. *(Resmi benchmark ölçümleri yalnızca `RX 7800 XT` üzerinde alınmıştır.)*
 
 **Sıfır tescilli binary ve sıfır türetilmiş shader dağıtımı** prensibiyle tasarlanmıştır: hazır yayınlanan `amd_fidelityfx_framegeneration_dx12.dll` (`~1.5 MB`) içinde **hiçbir AMD DLL'i, model ağırlığı veya türetilmiş shader yoktur**. RDNA 4'te hiçbir yerel shader paketine bile gerek yoktur; RDNA 3/3.5 ve RDNA 2 için gereken yerel shader paketleri (`rdna3_island.bin` ve `rdna2_shaders.bin`) tek tıkla çalışan `setup_shaders.bat` ile kullanıcının kendi bilgisayarında kendi yasal AMD FSR 4.0.2 DLL'inden üretilir.
 
@@ -43,11 +43,33 @@ Bu proje **AMD RDNA 4** (`RX 9060 / 9070 / 9070 XT` — %100 doğal FP8 WMMA, s�
 | **`Space` / `Enter`** | **`VRR CAP`** 3 durum arasında geçir (**`AUTO → OFF (UNCAPPED MAX) → MANUEL`**) veya **`DFG TARGET`** için `AUTO ↔ MANUEL` değiştir |
 | **`1–6` / `0–9` / `Backspace`** | `MODE` satırında `1–6` ile anında `DFG / 2×–6×` seç veya manuel Hz (`30–600`) / DFG hedef FPS (`40–600`) yaz |
 | **`F12` / `F9–F11` / `Shift+F10–F11`** | Doğrudan hızlı geçiş: **`F12`**=`DFG`, **`F9`**=`2×`, **`F10`**=`3×`, **`F11`**=`4×`, **`Shift+F10`**=`5×`, **`Shift+F11`**=`6×` (`rdna3_mlfg.ini`'ye kaydedilir) |
-| **`F8` / `F7`** | **`F8`**: küçük durum rozetini aç/kapat; **`F7`**: canlı benchmark kaydını başlat/durdur (otomatik özet rapor + kare bazlı `.csv` kaydeder) |
+| **`F8`** | Küçük durum rozetini aç / kapat |
+| **`F7`** | Canlı çoklu-mod benchmark kaydını başlat / durdur (`rdna_mlfg_bench_<tarih>.csv` ve `_report.txt` dosyalarını hem oyun `.exe` klasörüne hem de `%LOCALAPPDATA%\RDNA3-MLFG\` altına kaydeder) |
+
+### Overlay Mod Renkleri (`[Home]`)
+
+| Mod | Renk | Hex Kodu |
+| :--- | :--- | :--- |
+| **`DFG`** | Mor / Eflatun | `#C266FA` |
+| **`2×`** | Açık Mavi / Camgöbeği | `#33B8FA` |
+| **`3×`** | Zümrüt Yeşili | `#2EE694` |
+| **`4×`** | Turuncu / Amber | `#FAAD2E` |
+| **`5×`** | Mercan Kırmızısı | `#FA5C3D` |
+| **`6×`** | Fuşya / Pembe | `#FA389E` |
+
+> Renk yardımcı ipucudur, asıl bilgi yazıdır (`RDNA4 MODE (NATIVE FP8)` / `RDNA3 MODE (FP16)` / `RDNA2 MODE (SW-WMMA)`).
 
 ---
 
-## 3. Geliştiriciler İçin Kaynak Koddan Derleme
+## 3. Gizlilik ve Telemetri
+
+- **Neler ölçülür:** Yalnızca yerel FPS, base/output frametime, jitter, GPU adı ve Vendor/Device ID, GPU kullanım %, VRAM kullanımı/bütçesi, DX12 `ID3D12QueryHeap` MLFG GPU süresi (ms), sürücü/Windows/CPU/RAM bilgisi ve çözünürlük/ekran/oyun grafik ayarı özeti.
+- **Tamamen yerel:** Loglar (`rdna_mlfg.log`), otomatik özet raporlar (`rdna_mlfg_benchmark_report.txt`) ve `[F7]` CSV kayıtları yalnızca yerel diskte kalır; hiçbir veri ağ üzerinden dışarı gönderilmez.
+- **Kapatma seçenekleri (`rdna3_mlfg.ini`):** `Telemetry=0` ile tüm metrik toplama, oturum raporu ve `[F7]` CSV kaydı; `GpuTimestamps=0` ile `ID3D12QueryHeap` / `ResolveQueryData` donanım zaman damgaları tamamen devre dışı bırakılabilir.
+
+---
+
+## 4. Geliştiriciler İçin Kaynak Koddan Derleme
 
 ### Gereksinimler
 - **Windows 10 / 11 (64-bit)**

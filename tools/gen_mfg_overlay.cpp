@@ -120,16 +120,20 @@ cbuffer OverlayCB : register(b0) {
     uint  compactMode;
     uint  transferMode;
     uint  numRows;
-    uint  selectedRow;  // 0=MODE, 1=VRR, 2=DFG_TARGET
-    uint  activeMult;   // 2..6 (live scale when DFG active)
-    uint4 textPacked[30]; // 480 bytes = 10 rows x 48 chars
+    uint  selectedRow;      // 0=MODE, 1=VRR, 2=DFG_TARGET, 3=COLLECT_LOG
+    uint  activeMult;       // 2..6 (live scale when DFG active)
+    uint  telemetryEnabled; // 1=enabled, 0=disabled (dims COLLECT LOG row)
+    uint  cbPad0;
+    uint  cbPad1;
+    uint  cbPad2;
+    uint4 textPacked[55];   // 880 bytes = 11 rows x 80 chars
 };
 RWTexture2D<float4> g_patch : register(u0);
 )HLSL";
     hlsl += buildFontTable();
     hlsl += R"HLSL(
 uint getChar(uint row, uint col) {
-    uint idx = row * 48u + col;
+    uint idx = row * 80u + col;
     uint wordIdx = idx >> 2u;
     uint byteShift = (idx & 3u) * 8u;
     uint4 vec = textPacked[wordIdx >> 2u];
@@ -171,7 +175,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
 
     bool isBorder  = (x < 2u || y < 2u || x + 2u >= panelW || y + 2u >= panelH);
     bool isHeader  = (compactMode == 0u && y >= 2u && y < 30u);
-    bool isDivider = (compactMode == 0u && (y == 30u || y == 116u || y == 196u));
+    bool isDivider = (compactMode == 0u && (y == 30u || y == 116u || y == 220u));
 
     float3 accent = (selectedMode == 0u) ? float3(0.76f, 0.40f, 0.98f)
                   : ((selectedMode == 2u) ? float3(0.20f, 0.72f, 0.98f)
@@ -190,13 +194,23 @@ void main(uint3 tid : SV_DispatchThreadID) {
         cardAlpha = 0.85f;
     }
 
-    // Highlight currently focused interactive row (selectedRow: 0=MODE, 1=VRR, 2=DFG_TARGET)
+    // Highlight currently focused interactive row (selectedRow: 0=MODE, 1=VRR, 2=DFG_TARGET, 3=bottom-right COLLECT LOG)
     if (compactMode == 0u && !isBorder) {
-        uint hlY0 = (selectedRow == 0u) ? 34u : ((selectedRow == 1u) ? 62u : 88u);
-        uint hlY1 = hlY0 + 24u;
-        if (y >= hlY0 && y < hlY1 && x >= 4u && x + 4u < panelW) {
-            if (x < 8u) {
-                cardCol = accent;
+        if (selectedRow < 3u) {
+            uint hlY0 = (selectedRow == 0u) ? 34u : ((selectedRow == 1u) ? 62u : 88u);
+            uint hlY1 = hlY0 + 24u;
+            if (y >= hlY0 && y < hlY1 && x >= 4u && x + 4u < panelW) {
+                if (x < 8u) {
+                    cardCol = accent;
+                    cardAlpha = 0.96f;
+                } else {
+                    cardCol = float3(0.09f, 0.15f, 0.22f);
+                    cardAlpha = 0.90f;
+                }
+            }
+        } else if (y >= 253u && y < 266u && x >= 374u && x < 500u) {
+            if (x < 377u) {
+                cardCol = (telemetryEnabled != 0u) ? accent : float3(0.38f, 0.42f, 0.48f);
                 cardAlpha = 0.96f;
             } else {
                 cardCol = float3(0.09f, 0.15f, 0.22f);
@@ -241,13 +255,14 @@ void main(uint3 tid : SV_DispatchThreadID) {
         if      (y >=   9u && y <  23u) { rowIdx = 0u; rowY0 =   9u; charScale = 2u; }
         else if (y >=  39u && y <  53u) { rowIdx = 1u; rowY0 =  39u; charScale = 2u; }
         else if (y >=  67u && y <  81u) { rowIdx = 2u; rowY0 =  67u; charScale = 2u; }
-        else if (y >=  93u && y < 107u) { rowIdx = 3u; rowY0 =  93u; charScale = 2u; }
-        else if (y >= 124u && y < 138u) { rowIdx = 4u; rowY0 = 124u; charScale = 2u; }
-        else if (y >= 148u && y < 162u) { rowIdx = 5u; rowY0 = 148u; charScale = 2u; }
-        else if (y >= 172u && y < 186u) { rowIdx = 6u; rowY0 = 172u; charScale = 2u; }
-        else if (y >= 204u && y < 211u) { rowIdx = 7u; rowY0 = 204u; charScale = 1u; }
-        else if (y >= 218u && y < 225u) { rowIdx = 8u; rowY0 = 218u; charScale = 1u; }
-        else if (y >= 232u && y < 239u) { rowIdx = 9u; rowY0 = 232u; charScale = 1u; }
+        else if (y >=  93u && y < 107u) { rowIdx =  3u; rowY0 =  93u; charScale = 2u; }
+        else if (y >= 124u && y < 138u) { rowIdx =  4u; rowY0 = 124u; charScale = 2u; }
+        else if (y >= 148u && y < 162u) { rowIdx =  5u; rowY0 = 148u; charScale = 2u; }
+        else if (y >= 172u && y < 186u) { rowIdx =  6u; rowY0 = 172u; charScale = 2u; }
+        else if (y >= 196u && y < 210u) { rowIdx =  7u; rowY0 = 196u; charScale = 2u; }
+        else if (y >= 228u && y < 235u) { rowIdx =  8u; rowY0 = 228u; charScale = 1u; }
+        else if (y >= 242u && y < 249u) { rowIdx =  9u; rowY0 = 242u; charScale = 1u; }
+        else if (y >= 256u && y < 263u) { rowIdx = 10u; rowY0 = 256u; charScale = 1u; }
     }
 
     if (rowIdx < numRows && x >= startX) {
@@ -256,12 +271,13 @@ void main(uint3 tid : SV_DispatchThreadID) {
         uint col = relX / pitch;
         uint subX = (relX % pitch) / charScale;
         uint subY = (y - rowY0) / charScale;
-        if (col < 48u && subX < 5u && subY < 7u) {
+        if (col < 80u && subX < 5u && subY < 7u) {
             uint ch = getChar(rowIdx, col);
             if (sampleGlyph(ch, subX, subY)) {
                 float3 textCol = float3(0.96f, 0.98f, 1.0f);
                 if (compactMode == 0u && rowIdx == 0u) textCol = (col >= 16u) ? float3(0.58f, 0.68f, 0.78f) : accent;
-                else if (compactMode == 0u && rowIdx >= 7u) textCol = float3(0.72f, 0.80f, 0.88f);
+                else if (compactMode == 0u && rowIdx == 10u && col >= 50u) textCol = (telemetryEnabled == 0u) ? float3(0.38f, 0.42f, 0.48f) : ((selectedRow == 3u) ? float3(0.96f, 0.98f, 1.0f) : float3(0.72f, 0.80f, 0.88f));
+                else if (compactMode == 0u && rowIdx >= 8u) textCol = float3(0.72f, 0.80f, 0.88f);
                 outRgb = encodeOutput(textCol);
             }
         }

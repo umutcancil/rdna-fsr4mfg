@@ -1,0 +1,60 @@
+name: Bug Report
+description: Report a bug, crash, pacing issue, or compatibility problem (attach Home -> COLLECT LOG file)
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting an issue!
+        Please press **Home -> COLLECT LOG [ENTER]** in-game (saved next to the game `.exe` as `mlfg_log_YYYYMMDD_HHMMSS.txt`) and attach that file below. User profile paths inside it are automatically replaced with `%USERPROFILE%`.
+  - type: input
+    id: gpu
+    attributes:
+      label: GPU Model
+      description: e.g. Radeon RX 7800 XT / RX 6800 / RX 9070 XT / ROG Ally Z1E
+      placeholder: Radeon RX 7800 XT
+    validations:
+      required: true
+  - type: input
+    id: driver
+    attributes:
+      label: AMD Adrenalin Driver Version & Windows Version
+      description: e.g. Adrenalin 26.11.2, Windows 11 24H2
+      placeholder: Adrenalin 26.11.2 / Windows 11
+    validations:
+      required: true
+  - type: input
+    id: game
+    attributes:
+      label: Game Name & Storefront
+      description: e.g. Cyberpunk 2077 (Steam) / Crimson Desert (Steam)
+      placeholder: Cyberpunk 2077 (Steam)
+    validations:
+      required: true
+  - type: dropdown
+    id: backend
+    attributes:
+      label: Active Overlay Backend Mode & Multiplier
+      options:
+        - RDNA4 MODE (NATIVE FP8)
+        - RDNA3 MODE (FP16)
+        - RDNA2 MODE (SW-WMMA)
+        - Unknown / Not displayed
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear description of the bug, pacing issue, crash, or visual artifact (and steps to reproduce).
+    validations:
+      required: true
+  - type: textarea
+    id: log_file
+    attributes:
+      label: Attached Log File (mlfg_log_YYYYMMDD_HHMMSS.txt or rdna_mlfg.log)
+      description: Drag & drop `mlfg_log_YYYYMMDD_HHMMSS.txt` (generated via `Home -> COLLECT LOG`) here, or paste its header and summary sections.
+      placeholder: Drag & drop mlfg_log_YYYYMMDD_HHMMSS.txt here...
+    validations:
+      required: true

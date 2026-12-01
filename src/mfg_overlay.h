@@ -18,7 +18,7 @@
 namespace mfg {
 
 static constexpr UINT OVERLAY_MAX_W = 512;
-static constexpr UINT OVERLAY_MAX_H = 256;
+static constexpr UINT OVERLAY_MAX_H = 280;
 static constexpr UINT OVERLAY_POS_X = 24;
 static constexpr UINT OVERLAY_POS_Y = 24;
 
@@ -45,9 +45,13 @@ struct OverlayCB {
     uint32_t compactMode;
     uint32_t transferMode;
     uint32_t numRows;
-    uint32_t selectedRow;  // 0=MODE, 1=VRR, 2=DFG_TARGET
-    uint32_t activeMult;   // 2..6
-    uint32_t textPacked[120]; // 30 x uint4 = 480 bytes (10 rows x 48 chars)
+    uint32_t selectedRow;      // 0=MODE, 1=VRR, 2=DFG_TARGET, 3=COLLECT_LOG
+    uint32_t activeMult;       // 2..6
+    uint32_t telemetryEnabled; // 1=enabled, 0=disabled
+    uint32_t cbPad0;
+    uint32_t cbPad1;
+    uint32_t cbPad2;
+    uint32_t textPacked[220];  // 55 x uint4 = 880 bytes (11 rows x 80 chars)
 };
 
 class OverlayRenderer {
@@ -68,6 +72,24 @@ public:
     bool m_prevF7 = false, m_prevF8 = false, m_prevF9 = false, m_prevF10 = false, m_prevF11 = false, m_prevF12 = false;
     bool m_prevDigit[10] = {};
     bool m_benchRecVisual = false;
+    uint32_t m_lastSeenLogSeq = 0;
+    uint64_t m_logFeedUntilTick = 0;
+    int      m_logFeedResult = 0; // 2=saved, 3=failed
+    char     m_logFeedFolder[32] = {};
+
+    void notifyLogResult(uint32_t seq, int state, const char* folder) {
+        if ((state == 2 || state == 3) && seq != m_lastSeenLogSeq) {
+            m_lastSeenLogSeq = seq;
+            m_logFeedResult = state;
+            m_logFeedUntilTick = GetTickCount64() + 3500ULL;
+            m_toastUntilTick = std::max(m_toastUntilTick, m_logFeedUntilTick);
+            if (folder && folder[0]) {
+                snprintf(m_logFeedFolder, sizeof(m_logFeedFolder), "%s", folder);
+            } else {
+                m_logFeedFolder[0] = '\0';
+            }
+        }
+    }
 
     void releaseGpu() {
         if (m_patchTex)  { m_patchTex->Release();  m_patchTex = nullptr; }
@@ -81,8 +103,12 @@ public:
 
     // Poll hotkeys once per base frame (only when this game process owns the foreground window).
     // Returns true if any setting in `cfg` changed (caller should apply & save to INI).
-    bool pollInput(HWND gameHwnd, OverlaySettings& cfg, int detectedMonHz, bool* outToggleBench = nullptr) {
+    bool pollInput(
+        HWND gameHwnd, OverlaySettings& cfg, int detectedMonHz,
+        bool* outToggleBench = nullptr, bool telemetryEnabled = true, bool* outCollectLog = nullptr)
+    {
         if (outToggleBench) *outToggleBench = false;
+        if (outCollectLog)  *outCollectLog = false;
         HWND fg = GetForegroundWindow();
         if (fg) {
             DWORD fgPid = 0;
@@ -145,11 +171,11 @@ public:
         if (m_menuOpen) {
             if (rising(VK_UP, m_prevUp)) {
                 commitTyping(changed);
-                m_selectedRow = (m_selectedRow + 2) % 3;
+                m_selectedRow = (m_selectedRow + 3) % 4;
             }
             if (rising(VK_DOWN, m_prevDown)) {
                 commitTyping(changed);
-                m_selectedRow = (m_selectedRow + 1) % 3;
+                m_selectedRow = (m_selectedRow + 1) % 4;
             }
 
             bool trigLeft  = rising(VK_LEFT,   m_prevLeft);
@@ -268,6 +294,11 @@ public:
                         }
                     }
                 }
+            } else if (m_selectedRow == 3) {
+                // Row 3: COLLECT LOG [ENTER] (no-op when Telemetry=0)
+                if (telemetryEnabled && (trigEnter || trigSpace)) {
+                    if (outCollectLog) *outCollectLog = true;
+                }
             }
         } else {
             // Keep edge trackers synced while menu closed so opening menu never fires stale presses
@@ -313,7 +344,9 @@ public:
         float gpuUtilPct = 0.0f,
         bool benchRec = false,
         double benchSec = 0.0,
-        int backendArchGen = 0)
+        int backendArchGen = 0,
+        bool telemetryEnabled = true,
+        int collectLogState = 0)
     {
         m_benchRecVisual = benchRec;
         if (!dev || !cl || !backBuffer || !shouldDraw()) return;
@@ -326,9 +359,10 @@ public:
 
         if (!ensureResources(dev, uavFmt)) return;
 
+        const bool showLogToast = (GetTickCount64() < m_logFeedUntilTick) && (m_logFeedResult == 2 || m_logFeedResult == 3);
         const bool compact = !m_menuOpen;
-        const UINT pw = compact ? 368u : OVERLAY_MAX_W;
-        const UINT ph = compact ? 32u  : OVERLAY_MAX_H;
+        const UINT pw = compact ? (showLogToast ? 448u : 368u) : OVERLAY_MAX_W;
+        const UINT ph = compact ? 32u : OVERLAY_MAX_H;
 
         const int effHz = (cfg.vrrMode == VRR_AUTO) ? (detectedMonHz > 0 ? detectedMonHz : 144) : cfg.vrrManualHz;
         const int vrrOutInt = (cfg.vrrMode == VRR_OFF) ? 0 : (int)std::lround((double)effHz * 0.965);
@@ -339,14 +373,21 @@ public:
         cb.selectedMode = (uint32_t)cfg.selectedMode;
         cb.compactMode = compact ? 1u : 0u;
         cb.transferMode = detectTransferMode(bbDesc.Format);
-        cb.numRows = compact ? 1u : 10u;
+        cb.numRows = compact ? 1u : 11u;
         cb.selectedRow = (uint32_t)m_selectedRow;
         cb.activeMult = (uint32_t)activeMult;
+        cb.telemetryEnabled = telemetryEnabled ? 1u : 0u;
         memset(cb.textPacked, ' ', sizeof(cb.textPacked));
 
-        char line[64];
+        char line[96];
         if (compact) {
-            if (benchRec) {
+            if (showLogToast) {
+                if (m_logFeedResult == 2) {
+                    snprintf(line, sizeof(line), "LOG SAVED: %.24s", m_logFeedFolder[0] ? m_logFeedFolder : "GAME DIR");
+                } else {
+                    snprintf(line, sizeof(line), "LOG FAILED");
+                }
+            } else if (benchRec) {
                 int sec = (int)benchSec;
                 if (fgActive) {
                     snprintf(line, sizeof(line), "REC %02d:%02d | %dX %3.0f->%3.0f", sec / 60, sec % 60, activeMult, baseFps, outFps);
@@ -400,36 +441,69 @@ public:
             }
             writeRow(cb, 3, line);
 
+            const int dispMonHz = detectedMonHz > 0 ? detectedMonHz : effHz;
             if (fgActive) {
-                snprintf(line, sizeof(line), "BASE: %5.1f FPS (%5.1f MS)", baseFps, baseMs);
+                snprintf(line, sizeof(line), "BASE: %5.1f FPS   |  %5.1f MS", baseFps, baseMs);
                 writeRow(cb, 4, line);
-                snprintf(line, sizeof(line), "OUT : %5.1f FPS (%5.1f MS) [%dX]", outFps, outMs, activeMult);
+                snprintf(line, sizeof(line), "OUT : %5.1f FPS   |  %5.1f MS  [%dX]", outFps, outMs, activeMult);
                 writeRow(cb, 5, line);
-                if (mlfgGpuMs > 0.05f) {
-                    snprintf(line, sizeof(line), "JIT:%4.2fMS GPU:%3.0f%% MLFG:%4.2fMS", jitterMs, gpuUtilPct, mlfgGpuMs);
-                } else {
-                    snprintf(line, sizeof(line), "JIT:%4.2fMS GPU:%3.0f%% MON:%3dHZ", jitterMs, gpuUtilPct, detectedMonHz > 0 ? detectedMonHz : effHz);
-                }
+                snprintf(line, sizeof(line), "JIT : %5.2f MS    |  GPU : %3.0f%%", jitterMs, gpuUtilPct);
                 writeRow(cb, 6, line);
+                if (mlfgGpuMs > 0.05f) {
+                    snprintf(line, sizeof(line), "MLFG: %5.2f MS    |  MON : %3d HZ", mlfgGpuMs, dispMonHz);
+                } else {
+                    snprintf(line, sizeof(line), "MLFG:   --  MS    |  MON : %3d HZ", dispMonHz);
+                }
+                writeRow(cb, 7, line);
             } else {
-                snprintf(line, sizeof(line), "STATUS: FG OFF (%5.1f FPS)", baseFps);
+                snprintf(line, sizeof(line), "STAT: FG OFF      |  %5.1f FPS", baseFps);
                 writeRow(cb, 4, line);
                 if (cfg.selectedMode == MODE_DFG) {
-                    snprintf(line, sizeof(line), "NEXT: DFG TARGET %d FPS", cfg.dfgAuto ? vrrOutInt : cfg.dfgTargetFps);
+                    snprintf(line, sizeof(line), "NEXT: DFG AUTO    |  %3d FPS", cfg.dfgAuto ? vrrOutInt : cfg.dfgTargetFps);
                 } else {
-                    snprintf(line, sizeof(line), "NEXT: FIXED %dX FRAME GEN", cfg.selectedMode);
+                    snprintf(line, sizeof(line), "NEXT: FIXED %dX    |  FRAME GEN", cfg.selectedMode);
                 }
                 writeRow(cb, 5, line);
-                snprintf(line, sizeof(line), "GPU :%3.0f%%  MON:%3dHZ  [F7] BENCH", gpuUtilPct, detectedMonHz > 0 ? detectedMonHz : effHz);
+                snprintf(line, sizeof(line), "GPU : %3.0f%%        |  MON : %3d HZ", gpuUtilPct, dispMonHz);
                 writeRow(cb, 6, line);
+                if (benchRec) {
+                    int sec = (int)benchSec;
+                    snprintf(line, sizeof(line), "REC : %02d:%02d LIVE  |  [F7] SAVE", sec / 60, sec % 60);
+                } else {
+                    snprintf(line, sizeof(line), "REC : [F7] BENCH  |  CSV EXPORT");
+                }
+                writeRow(cb, 7, line);
             }
 
-            writeRow(cb, 7, "[UP/DN] ROW  [SPACE] AUTO/OFF/MAN  [L/R] ADJUST");
-            writeRow(cb, 8, "[1-6] MODE   [F7] BENCH REC/CSV   [SHIFT] STEP");
-            writeRow(cb, 9, "[F12]DFG [F9-11]2-4X [SH+F10/11]5/6X [HOME]HIDE");
+            writeRow(cb, 8, "[UP/DN] ROW  [SPACE] AUTO/OFF/MAN  [L/R] ADJUST");
+            writeRow(cb, 9, "[1-6] MODE   [F7] BENCH REC/CSV   [SHIFT] STEP");
+            {
+                char bot[96];
+                memset(bot, ' ', 80);
+                bot[80] = '\0';
+                const char* leftTxt = "[F12]DFG [F9-11]2-4X [SH+F10/11]5/6X [HOME]HIDE";
+                memcpy(bot, leftTxt, strlen(leftTxt));
+                char rightBuf[32];
+                if (showLogToast) {
+                    if (m_logFeedResult == 2) {
+                        snprintf(rightBuf, sizeof(rightBuf), "LOG SAVED: %.18s", m_logFeedFolder[0] ? m_logFeedFolder : "GAME DIR");
+                    } else {
+                        snprintf(rightBuf, sizeof(rightBuf), "LOG FAILED");
+                    }
+                } else if (collectLogState == 1) {
+                    snprintf(rightBuf, sizeof(rightBuf), "COLLECT LOG [SAVING]");
+                } else {
+                    snprintf(rightBuf, sizeof(rightBuf), "COLLECT LOG [ENTER]");
+                }
+                size_t rlen = strlen(rightBuf);
+                size_t rcol = (rlen < 80u && (80u - rlen) >= 50u) ? (80u - rlen) : 50u;
+                size_t cpy  = std::min<size_t>(rlen, 80u - rcol);
+                memcpy(bot + rcol, rightBuf, cpy);
+                writeRow(cb, 10, bot);
+            }
         }
 
-        static constexpr UINT CB_STRIDE = 512u;
+        static constexpr UINT CB_STRIDE = 1024u;
         static constexpr UINT CB_SLOTS  = 16u;
         UINT cbSlot = (m_cbSlotIdx++) % CB_SLOTS;
         UINT cbOffset = cbSlot * CB_STRIDE;
@@ -512,9 +586,9 @@ private:
         return 0u;
     }
     static void writeRow(OverlayCB& cb, uint32_t row, const char* s) {
-        if (row >= 10u || !s) return;
-        uint8_t* dst = (uint8_t*)cb.textPacked + row * 48u;
-        for (uint32_t i = 0; i < 48u && s[i] != '\0'; i++) {
+        if (row >= 11u || !s) return;
+        uint8_t* dst = (uint8_t*)cb.textPacked + row * 80u;
+        for (uint32_t i = 0; i < 80u && s[i] != '\0'; i++) {
             char c = s[i];
             if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
             if ((uint8_t)c < 32u || (uint8_t)c >= 128u) c = ' ';
@@ -594,7 +668,7 @@ private:
         D3D12_HEAP_PROPERTIES hpUp = {}; hpUp.Type = D3D12_HEAP_TYPE_UPLOAD;
         D3D12_RESOURCE_DESC bd = {};
         bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        bd.Width = 512 * 16; // 16-slot x 512 B CB ring (512B fits 32B header + 480B text exact!)
+        bd.Width = 1024 * 16; // 16-slot x 1024 B CB ring (fits 48B header + 880B 11-row x 80-char text)
         bd.Height = 1; bd.DepthOrArraySize = 1; bd.MipLevels = 1;
         bd.SampleDesc.Count = 1; bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
         if (FAILED(dev->CreateCommittedResource(&hpUp, D3D12_HEAP_FLAG_NONE, &bd,

@@ -685,7 +685,8 @@ static void notifyAmdAntiLag2Interpolated(IDXGISwapChain* sc) {
 
 static void initEngine(
     LogFn logFn, const std::string& iniPath, const OverlaySettings& initialCfg,
-    const std::string& dllDir = "", const std::string& localDir = "", const std::string& exePath = "")
+    const std::string& dllDir = "", const std::string& localDir = "", const std::string& exePath = "",
+    const char* version = "1.5.1", bool enableTelemetry = true, bool enableGpuTimestamps = true)
 {
     g_mfg.log = logFn;
     g_mfg.iniPath = iniPath;
@@ -705,12 +706,12 @@ static void initEngine(
     QueryPerformanceFrequency(&g_mfg.qpcFreq);
     refreshMonitorHz(nullptr, true);
     if (!exePath.empty()) {
-        g_mfg.tele.init(logFn, dllDir, localDir, exePath);
+        g_mfg.tele.init(logFn, dllDir, localDir, exePath, version, enableTelemetry, enableGpuTimestamps, iniPath);
     }
 }
 
-static void setTeleBackendPath(const char* p) {
-    g_mfg.tele.setBackendPath(p);
+static void setTeleBackendPath(const char* p, const char* fbReason = nullptr) {
+    g_mfg.tele.setBackendPath(p, fbReason);
     int gen = 0;
     if (p) {
         if (strstr(p, "RDNA4"))      gen = 4;
@@ -1177,7 +1178,9 @@ static void submitSubFrameBlitAsync(
             g_mfg.liveGpuUtilPct.load(std::memory_order_relaxed),
             g_mfg.tele.benchRecording.load(std::memory_order_relaxed),
             g_mfg.tele.getBenchElapsedSec(),
-            g_mfg.backendArchGen.load(std::memory_order_relaxed));
+            g_mfg.backendArchGen.load(std::memory_order_relaxed),
+            g_mfg.tele.telemetryEnabled.load(std::memory_order_relaxed),
+            g_mfg.tele.collectLogState.load(std::memory_order_relaxed));
     }
 
     submitPresentCmdAsync(slot);
@@ -1410,11 +1413,19 @@ static HRESULT handleProxyPresent(
     const int monHz = g_mfg.cachedMonitorHz.load(std::memory_order_relaxed);
 
     // 2. Poll Home / Arrows / Space / Digits / F7-F12 hotkeys FIRST so changes apply immediately!
+    const bool teleOn = g_mfg.tele.telemetryEnabled.load(std::memory_order_relaxed);
+    const uint32_t lSeq = g_mfg.tele.collectLogSeq.load(std::memory_order_acquire);
+    const int      lSt  = g_mfg.tele.collectLogState.load(std::memory_order_acquire);
+    if (lSt == 2 || lSt == 3) {
+        g_mfg.overlay.notifyLogResult(lSeq, lSt, g_mfg.tele.collectFolderName);
+    }
+
     int curMult = g_mfg.multiplier.load(std::memory_order_acquire);
     OverlaySettings cfg{};
     { std::lock_guard<std::mutex> lk(g_mfg.cfgMtx); cfg = g_mfg.uiCfg; }
     bool toggleBench = false;
-    if (g_mfg.overlay.pollInput(g_mfg.gameHwnd, cfg, monHz, &toggleBench)) {
+    bool collectLog  = false;
+    if (g_mfg.overlay.pollInput(g_mfg.gameHwnd, cfg, monHz, &toggleBench, teleOn, &collectLog)) {
         bool multChanged = false;
         if (cfg.selectedMode != MODE_DFG && curMult != cfg.selectedMode) {
             curMult = cfg.selectedMode;
@@ -1440,6 +1451,11 @@ static HRESULT handleProxyPresent(
 
     // 3. Compute effective VRR ceiling & target output FPS (0.0 = UNCAPPED when VRR_OFF!)
     const int effHz = (cfg.vrrMode == VRR_AUTO) ? (monHz >= 30 ? monHz : 144) : cfg.vrrManualHz;
+    if (collectLog) {
+        g_mfg.tele.triggerCollectLogSnapshot(
+            cfg.selectedMode, curMult, fgOn,
+            cfg.vrrMode, effHz, cfg.vrrManualHz, cfg.dfgAuto, cfg.dfgTargetFps);
+    }
     const double vrrMaxOutFps = (cfg.vrrMode == VRR_OFF) ? 0.0 : ((double)effHz * 0.965); // e.g. 231.6 FPS @ 240Hz, 139.0 FPS @ 144Hz
     const double targetOutFps = (cfg.selectedMode == MODE_DFG)
         ? (cfg.dfgAuto ? vrrMaxOutFps : (double)cfg.dfgTargetFps)

@@ -21,6 +21,7 @@
 #include <atomic>
 #include <string>
 #include <vector>
+#include <deque>
 #include <algorithm>
 
 namespace mfg {
@@ -144,8 +145,26 @@ struct CsvBenchRow {
     uint32_t displayH;
 };
 
+struct RecentBaseSample {
+    uint64_t tickMs;
+    int      bucket;
+    int      mult;
+    float    baseDtMs;
+    float    cpuMs;
+    float    mlfgGpuMs;
+    float    gpuUtilPct;
+    uint32_t vramUsedMB;
+};
+
+struct RecentOutSample {
+    uint64_t tickMs;
+    float    outDtMs;
+    float    jitterMs;
+};
+
 struct GraphicsProfile {
     // System info
+    std::string versionStr = "1.5.1";
     std::string exeName;
     std::string exePath;
     std::string gameDir;
@@ -163,6 +182,7 @@ struct GraphicsProfile {
     std::string umdDriverVer;
     std::string adrenalinVer;
     std::string backendPath = "UNKNOWN";
+    std::string fallbackReason = "none";
 
     // Display & Render info (updated dynamically from DX12 + FFX API)
     uint32_t    displayW = 0, displayH = 0;
@@ -191,6 +211,7 @@ struct GraphicsProfile {
 // Hardware DX12 GPU Timestamp Ring for exact MLFG + pass190 GPU execution duration (zero CPU stall!)
 struct GpuTimestampProfiler {
     static constexpr UINT SLOTS = 16;
+    std::atomic<bool>  enabled{true};
     std::mutex         tsMtx;
     ID3D12Device*      dev = nullptr;
     ID3D12QueryHeap*   heap = nullptr;
@@ -268,6 +289,7 @@ struct GpuTimestampProfiler {
 
     // Begin GPU timestamp on `cl` right before AMD MLFG dispatch; returns slot index or -1 if skipped
     int beginMlfg(ID3D12Device* d, ID3D12CommandQueue* freqQueue, ID3D12GraphicsCommandList* cl) {
+        if (!enabled.load(std::memory_order_relaxed)) return -1;
         if (!cl) return -1;
         D3D12_COMMAND_LIST_TYPE clType = cl->GetType();
         if (clType != D3D12_COMMAND_LIST_TYPE_DIRECT && clType != D3D12_COMMAND_LIST_TYPE_COMPUTE) return -1;
@@ -300,7 +322,7 @@ struct GpuTimestampProfiler {
     }
 
     void endMlfg(ID3D12GraphicsCommandList* cl, int slot) {
-        if (slot < 0 || !cl) return;
+        if (!enabled.load(std::memory_order_relaxed) || slot < 0 || !cl) return;
         std::lock_guard<std::mutex> lk(tsMtx);
         if (!heap || !readback) return;
         UINT s = (UINT)slot;
@@ -317,9 +339,11 @@ public:
     GraphicsProfile prof{};
     GpuTimestampProfiler gpuTs{};
 
+    std::atomic<bool> telemetryEnabled{true};
+
     // Real-time VRAM probe via IDXGIAdapter3
     IDXGIAdapter3* adapter3 = nullptr;
-    uint64_t lastVramPollTick = 0;
+    std::atomic<uint64_t> lastVramPollTick{0};
     std::atomic<uint32_t> liveVramUsedMB{0};
     std::atomic<uint32_t> liveVramBudgetMB{0};
     std::atomic<uint32_t> liveSharedUsedMB{0};
@@ -330,6 +354,7 @@ public:
     bool      sessionReportFlushed = false;
     bool      sysProfileLogged = false;
     bool      gfxProfileLogged = false;
+    bool      headerMetadataLogged = false;
 
     // Live [F7] Manual Benchmark Recorder
     std::atomic<bool> benchRecording{false};
@@ -338,9 +363,28 @@ public:
     ModeStats manualBuckets[BUCKET_COUNT];
     std::vector<CsvBenchRow> manualRows;
 
-    void init(TeleLogFn logFn, const std::string& dllDir, const std::string& localDir, const std::string& exePath) {
+    // Rolling 10-30s frametime/jitter sample ring & async [COLLECT LOG] writer
+    std::deque<RecentBaseSample> recentBase;
+    std::deque<RecentOutSample>  recentOut;
+    float    recentPrevOutDtMs = 0.0f;
+    std::string iniPath;
+    std::atomic<bool>     collectInFlight{false};
+    std::atomic<int>      collectLogState{0}; // 0=idle, 1=saving, 2=saved, 3=failed
+    std::atomic<uint32_t> collectLogSeq{0};
+    char                  collectFolderName[32] = {};
+
+    void init(
+        TeleLogFn logFn, const std::string& dllDir, const std::string& localDir, const std::string& exePath,
+        const char* version = "1.5.1", bool enableTele = true, bool enableGpuTs = true,
+        const std::string& cfgIniPath = "")
+    {
+        telemetryEnabled.store(enableTele, std::memory_order_release);
+        gpuTs.enabled.store(enableGpuTs, std::memory_order_release);
+
         std::lock_guard<std::mutex> lk(mtx);
         log = logFn;
+        iniPath = cfgIniPath;
+        if (version && version[0]) prof.versionStr = version;
         LARGE_INTEGER f{};
         QueryPerformanceFrequency(&f);
         qpcFreq = f.QuadPart;
@@ -351,21 +395,37 @@ public:
         size_t sl = exePath.find_last_of("\\/");
         prof.exeName = (sl != std::string::npos) ? exePath.substr(sl + 1) : exePath;
 
-        querySystemInfo();
-        parseKnownGameConfigs();
-        logSystemProfileLocked();
+        if (enableTele) {
+            querySystemInfo();
+            parseKnownGameConfigs();
+            logSystemProfileLocked();
+        }
     }
 
-    void setBackendPath(const char* pathStr) {
-        std::lock_guard<std::mutex> lk(mtx);
-        if (pathStr) prof.backendPath = pathStr;
+    void setBackendPath(const char* pathStr, const char* fbReason = nullptr) {
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            if (pathStr) prof.backendPath = pathStr;
+            if (fbReason && fbReason[0]) prof.fallbackReason = fbReason;
+            else if (pathStr && pathStr[0]) prof.fallbackReason = "none";
+        }
+        maybeLogSessionHeader();
     }
 
     void bindAdapterFromDevice(ID3D12Device* dev) {
         if (!dev) return;
-        std::lock_guard<std::mutex> lk(mtx);
-        if (adapter3) return;
+        bool needQuery = false;
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            needQuery = (adapter3 == nullptr);
+        }
+        if (!needQuery) return;
+
         LUID luid = dev->GetAdapterLuid();
+        std::string gName, umdVer, adrVer;
+        uint32_t vId = 0, dId = 0, vramTot = 0;
+        IDXGIAdapter3* newAd3 = nullptr;
+
         IDXGIFactory4* fac = nullptr;
         if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&fac))) && fac) {
             IDXGIAdapter1* ad1 = nullptr;
@@ -374,46 +434,74 @@ public:
                 if (SUCCEEDED(ad1->GetDesc1(&desc))) {
                     char nameBuf[256] = {};
                     WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, nameBuf, sizeof(nameBuf), nullptr, nullptr);
-                    prof.gpuName = nameBuf;
-                    prof.gpuVendorId = desc.VendorId;
-                    prof.gpuDeviceId = desc.DeviceId;
-                    prof.gpuVramTotalMB = (uint32_t)(desc.DedicatedVideoMemory / (1024ULL * 1024ULL));
+                    gName = nameBuf;
+                    vId = desc.VendorId;
+                    dId = desc.DeviceId;
+                    vramTot = (uint32_t)(desc.DedicatedVideoMemory / (1024ULL * 1024ULL));
                 }
-                LARGE_INTEGER umdVer{};
-                if (SUCCEEDED(ad1->CheckInterfaceSupport(__uuidof(IDXGIDevice), &umdVer))) {
-                    uint16_t a = (uint16_t)((umdVer.QuadPart >> 48) & 0xFFFF);
-                    uint16_t b = (uint16_t)((umdVer.QuadPart >> 32) & 0xFFFF);
-                    uint16_t c = (uint16_t)((umdVer.QuadPart >> 16) & 0xFFFF);
-                    uint16_t d = (uint16_t)(umdVer.QuadPart & 0xFFFF);
+                LARGE_INTEGER uVer{};
+                if (SUCCEEDED(ad1->CheckInterfaceSupport(__uuidof(IDXGIDevice), &uVer))) {
+                    uint16_t a = (uint16_t)((uVer.QuadPart >> 48) & 0xFFFF);
+                    uint16_t b = (uint16_t)((uVer.QuadPart >> 32) & 0xFFFF);
+                    uint16_t c = (uint16_t)((uVer.QuadPart >> 16) & 0xFFFF);
+                    uint16_t d = (uint16_t)(uVer.QuadPart & 0xFFFF);
                     char vb[64];
                     snprintf(vb, sizeof(vb), "%u.%u.%u.%u", a, b, c, d);
-                    prof.umdDriverVer = vb;
+                    umdVer = vb;
                 }
-                prof.adrenalinVer = queryAmdAdrenalinVersion();
-                ad1->QueryInterface(IID_PPV_ARGS(&adapter3));
+                adrVer = queryAmdAdrenalinVersion();
+                ad1->QueryInterface(IID_PPV_ARGS(&newAd3));
                 ad1->Release();
             }
             fac->Release();
         }
-        pollVramLocked(GetTickCount64(), true);
-        if (log && !prof.gpuName.empty()) {
-            std::string pathPart = (prof.backendPath != "UNKNOWN" && !prof.backendPath.empty())
-                ? (std::string(" | Path=") + prof.backendPath) : std::string();
-            log("[RDNA-MLFG] [SYS-GPU] %s (0x%04X:0x%04X, %u MB VRAM) | UMD=%s%s%s | VRAM=%u/%u MB\n",
-                prof.gpuName.c_str(), prof.gpuVendorId, prof.gpuDeviceId, prof.gpuVramTotalMB,
-                prof.umdDriverVer.empty() ? "N/A" : prof.umdDriverVer.c_str(),
-                prof.adrenalinVer.empty() ? "" : (std::string(" Adrenalin=") + prof.adrenalinVer).c_str(),
+
+        std::string bPathSnap;
+        TeleLogFn logFn = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            if (!adapter3 && newAd3) {
+                adapter3 = newAd3;
+                newAd3 = nullptr;
+            }
+            if (prof.gpuName.empty() && !gName.empty()) {
+                prof.gpuName = gName;
+                prof.gpuVendorId = vId;
+                prof.gpuDeviceId = dId;
+                prof.gpuVramTotalMB = vramTot;
+                prof.umdDriverVer = umdVer;
+                prof.adrenalinVer = adrVer;
+            }
+            bPathSnap = prof.backendPath;
+            logFn = log;
+        }
+        if (newAd3) newAd3->Release();
+
+        if (telemetryEnabled.load(std::memory_order_relaxed)) {
+            pollVram(GetTickCount64(), true);
+        }
+        if (logFn && !gName.empty()) {
+            std::string pathPart = (bPathSnap != "UNKNOWN" && !bPathSnap.empty())
+                ? (std::string(" | Backend=") + bPathSnap) : std::string();
+            logFn("[RDNA-MLFG] [SYS-GPU] %s (0x%04X:0x%04X, %u MB VRAM) | UMD=%s%s%s | VRAM=%u/%u MB\n",
+                gName.c_str(), vId, dId, vramTot,
+                umdVer.empty() ? "N/A" : umdVer.c_str(),
+                adrVer.empty() ? "" : (std::string(" Adrenalin=") + adrVer).c_str(),
                 pathPart.c_str(),
                 liveVramUsedMB.load(), liveVramBudgetMB.load());
         }
+        maybeLogSessionHeader();
     }
 
     void onFgCreate(uint32_t dispW, uint32_t dispH, uint32_t maxRendW, uint32_t maxRendH) {
-        std::lock_guard<std::mutex> lk(mtx);
-        if (dispW > 0 && dispH > 0) { prof.displayW = dispW; prof.displayH = dispH; }
-        if (maxRendW > 0 && maxRendH > 0 && prof.renderW == 0) {
-            prof.renderW = maxRendW; prof.renderH = maxRendH;
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            if (dispW > 0 && dispH > 0) { prof.displayW = dispW; prof.displayH = dispH; }
+            if (maxRendW > 0 && maxRendH > 0 && prof.renderW == 0) {
+                prof.renderW = maxRendW; prof.renderH = maxRendH;
+            }
         }
+        maybeLogSessionHeader();
     }
 
     void onFgConfigure(bool allowAsync, bool hudless) {
@@ -433,12 +521,13 @@ public:
             if (prof.minRenderW == 0 || rendW < prof.minRenderW) { prof.minRenderW = rendW; prof.minRenderH = rendH; }
             if (rendW > prof.maxRenderW) { prof.maxRenderW = rendW; prof.maxRenderH = rendH; }
             if (fovRad > 0.1f && fovRad < 3.1f) prof.fovDeg = fovRad * (180.0f / 3.14159265f);
-            if (!gfxProfileLogged || (changed && prof.displayW > 0)) {
+            if (telemetryEnabled.load(std::memory_order_relaxed) && (!gfxProfileLogged || (changed && prof.displayW > 0))) {
                 gfxProfileLogged = true;
                 logNow = true;
             }
         }
         if (logNow) logGraphicsProfile();
+        maybeLogSessionHeader();
     }
 
     void onFgDispatchMeta(uint32_t transferFunc, float minLum, float maxLum) {
@@ -449,13 +538,16 @@ public:
     }
 
     void onSwapChainInfo(uint32_t w, uint32_t h, DXGI_FORMAT fmt, UINT bufCount, UINT flags, int monHz, bool isFs) {
-        std::lock_guard<std::mutex> lk(mtx);
-        if (w > 0 && h > 0) { prof.displayW = w; prof.displayH = h; }
-        if (fmt != DXGI_FORMAT_UNKNOWN) prof.backBufferFmt = fmt;
-        if (bufCount > 0) prof.swapChainBufs = bufCount;
-        prof.swapChainFlags = flags;
-        if (monHz > 0) prof.monitorHz = monHz;
-        prof.fullscreen = isFs;
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            if (w > 0 && h > 0) { prof.displayW = w; prof.displayH = h; }
+            if (fmt != DXGI_FORMAT_UNKNOWN) prof.backBufferFmt = fmt;
+            if (bufCount > 0) prof.swapChainBufs = bufCount;
+            prof.swapChainFlags = flags;
+            if (monHz > 0) prof.monitorHz = monHz;
+            prof.fullscreen = isFs;
+        }
+        maybeLogSessionHeader();
     }
 
     void onAntiLag2Detected() {
@@ -463,18 +555,49 @@ public:
         prof.antiLag2Active = true;
     }
 
-    void pollVram(uint64_t nowTick) {
-        if (nowTick - lastVramPollTick < 500ULL) return;
-        std::lock_guard<std::mutex> lk(mtx);
-        pollVramLocked(nowTick, false);
+    void pollVram(uint64_t nowTick, bool force = false) {
+        if (!telemetryEnabled.load(std::memory_order_relaxed) && !force) return;
+        uint64_t prev = lastVramPollTick.load(std::memory_order_relaxed);
+        if (!force && (nowTick - prev < 500ULL)) return;
+        if (!force && !lastVramPollTick.compare_exchange_strong(prev, nowTick, std::memory_order_acq_rel)) return;
+        if (force) lastVramPollTick.store(nowTick, std::memory_order_release);
+
+        IDXGIAdapter3* ad3 = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            ad3 = adapter3;
+            if (ad3) ad3->AddRef();
+        }
+        if (!ad3) return;
+
+        // Read DXGI VRAM statistics into local stack variables strictly OUTSIDE mtx!
+        DXGI_QUERY_VIDEO_MEMORY_INFO localInfo{}, nonLocalInfo{};
+        const bool gotLocal  = SUCCEEDED(ad3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &localInfo));
+        const bool gotShared = SUCCEEDED(ad3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &nonLocalInfo));
+        ad3->Release();
+
+        if (gotLocal || gotShared) {
+            const uint32_t usedMB   = gotLocal  ? (uint32_t)(localInfo.CurrentUsage    / (1024ULL * 1024ULL)) : 0u;
+            const uint32_t budgetMB = gotLocal  ? (uint32_t)(localInfo.Budget          / (1024ULL * 1024ULL)) : 0u;
+            const uint32_t sharedMB = gotShared ? (uint32_t)(nonLocalInfo.CurrentUsage / (1024ULL * 1024ULL)) : 0u;
+            std::lock_guard<std::mutex> lk(mtx);
+            if (gotLocal) {
+                liveVramUsedMB.store(usedMB, std::memory_order_relaxed);
+                liveVramBudgetMB.store(budgetMB, std::memory_order_relaxed);
+            }
+            if (gotShared) {
+                liveSharedUsedMB.store(sharedMB, std::memory_order_relaxed);
+            }
+        }
     }
 
     void recordBaseFrame(
         bool fgOn, int selectedMode, int activeMult,
         float baseDtMs, float cpuMs, float gpuUtilPct, float vrrWaitMs, UINT syncInterval)
     {
+        if (!telemetryEnabled.load(std::memory_order_relaxed)) return;
         const uint64_t nowTick = GetTickCount64();
-        pollVram(nowTick);
+        pollVram(nowTick, false);
 
         const int bucket = resolveBucket(fgOn, selectedMode, activeMult);
         const float mlfgMs = fgOn ? gpuTs.liveMlfgGpuMs.load(std::memory_order_relaxed) : 0.0f;
@@ -489,6 +612,13 @@ public:
             prof.lastSyncInterval = syncInterval;
             sessionReportFlushed = false;
             sessionBuckets[bucket].addBase(baseDtMs, cpuMs, gpuUtilPct, mlfgMs, vrrWaitMs, vramMB, sharedMB);
+
+            if (baseDtMs > 0.5f && baseDtMs < 500.0f) {
+                recentBase.push_back({ nowTick, bucket, fgOn ? activeMult : 1, baseDtMs, cpuMs, mlfgMs, gpuUtilPct, vramMB });
+                while (recentBase.size() > 3600 || (!recentBase.empty() && (nowTick - recentBase.front().tickMs) > 30000ULL)) {
+                    recentBase.pop_front();
+                }
+            }
 
             if (benchRecording.load(std::memory_order_relaxed)) {
                 manualBuckets[bucket].addBase(baseDtMs, cpuMs, gpuUtilPct, mlfgMs, vrrWaitMs, vramMB, sharedMB);
@@ -527,16 +657,27 @@ public:
     }
 
     void recordOutputPresent(bool fgOn, int selectedMode, int activeMult, float outDtMs) {
+        if (!telemetryEnabled.load(std::memory_order_relaxed)) return;
         const int bucket = resolveBucket(fgOn, selectedMode, activeMult);
+        const uint64_t nowTick = GetTickCount64();
         std::lock_guard<std::mutex> lk(mtx);
         sessionBuckets[bucket].addOut(outDtMs);
         if (benchRecording.load(std::memory_order_relaxed)) {
             manualBuckets[bucket].addOut(outDtMs);
         }
+        if (outDtMs > 0.25f && outDtMs < 250.0f) {
+            float jit = (recentPrevOutDtMs > 0.25f) ? fabsf(outDtMs - recentPrevOutDtMs) : 0.0f;
+            recentPrevOutDtMs = outDtMs;
+            recentOut.push_back({ nowTick, outDtMs, jit });
+            while (recentOut.size() > 12000 || (!recentOut.empty() && (nowTick - recentOut.front().tickMs) > 30000ULL)) {
+                recentOut.pop_front();
+            }
+        }
     }
 
     // Live [F7] benchmark toggle -> returns true if now recording, false if just stopped & exported!
     bool toggleManualBenchmark() {
+        if (!telemetryEnabled.load(std::memory_order_relaxed)) return false;
         if (!benchRecording.load(std::memory_order_acquire)) {
             std::lock_guard<std::mutex> lk(mtx);
             for (int i = 0; i < BUCKET_COUNT; ++i) manualBuckets[i].clear();
@@ -565,6 +706,7 @@ public:
     }
 
     void flushSessionReport(const char* reason) {
+        if (!telemetryEnabled.load(std::memory_order_relaxed)) return;
         std::lock_guard<std::mutex> lk(mtx);
         if (sessionReportFlushed) return;
         uint64_t totalF = 0;
@@ -581,10 +723,270 @@ public:
         }
     }
 
+    // Snapshot last 10-30s of telemetry under mtx and write single .txt asynchronously on a background thread.
+    // Ignores rapid duplicate requests while a write is already in flight.
+    bool triggerCollectLogSnapshot(
+        int selectedMode, int activeMult, bool fgActive,
+        int vrrMode, int effHz, int manualHz, bool dfgAuto, int dfgTargetFps)
+    {
+        if (!telemetryEnabled.load(std::memory_order_relaxed)) return false;
+        bool expected = false;
+        if (!collectInFlight.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+            return false;
+        }
+
+        struct CollectPayload {
+            TelemetryEngine* engine = nullptr;
+            GraphicsProfile  prof{};
+            std::string      outDir;
+            std::string      iniFilePath;
+            int              selectedMode = 2;
+            int              activeMult = 2;
+            bool             fgActive = false;
+            int              vrrMode = 1;
+            int              effHz = 144;
+            int              manualHz = 144;
+            bool             dfgAuto = true;
+            int              dfgTargetFps = 180;
+            uint64_t         snapTick = 0;
+            std::vector<RecentBaseSample> baseSamples;
+            std::vector<RecentOutSample>  outSamples;
+        };
+
+        CollectPayload* pl = new CollectPayload();
+        pl->engine       = this;
+        pl->selectedMode = selectedMode;
+        pl->activeMult   = activeMult;
+        pl->fgActive     = fgActive;
+        pl->vrrMode      = vrrMode;
+        pl->effHz        = effHz;
+        pl->manualHz     = manualHz;
+        pl->dfgAuto      = dfgAuto;
+        pl->dfgTargetFps = dfgTargetFps;
+        pl->snapTick     = GetTickCount64();
+
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            pl->prof        = prof;
+            pl->outDir      = prof.gameDir;
+            pl->iniFilePath = iniPath;
+            pl->baseSamples.assign(recentBase.begin(), recentBase.end());
+            pl->outSamples.assign(recentOut.begin(), recentOut.end());
+        }
+
+        std::string folder = extractFolderBasename(pl->outDir);
+        snprintf(collectFolderName, sizeof(collectFolderName), "%s", folder.c_str());
+        collectLogState.store(1, std::memory_order_release);
+
+        auto worker = [](LPVOID rawArg) -> DWORD {
+            CollectPayload* p = (CollectPayload*)rawArg;
+            if (!p || !p->engine) { delete p; return 1; }
+
+            SYSTEMTIME st{};
+            GetLocalTime(&st);
+            char stamp[32], isoTime[32];
+            snprintf(stamp, sizeof(stamp), "%04u%02u%02u_%02u%02u%02u",
+                st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+            snprintf(isoTime, sizeof(isoTime), "%04u-%02u-%02u %02u:%02u:%02u",
+                st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+
+            std::string fileName = std::string("mlfg_log_") + stamp + ".txt";
+            std::string outPath  = p->outDir + fileName;
+
+            std::string iniContent;
+            if (!p->iniFilePath.empty()) {
+                FILE* fp = fopen(p->iniFilePath.c_str(), "rb");
+                if (fp) {
+                    fseek(fp, 0, SEEK_END);
+                    long sz = ftell(fp);
+                    fseek(fp, 0, SEEK_SET);
+                    if (sz > 0) {
+                        size_t n = std::min<size_t>((size_t)sz, 65536u);
+                        iniContent.resize(n, '\0');
+                        size_t got = fread(&iniContent[0], 1, n, fp);
+                        iniContent.resize(got);
+                    }
+                    fclose(fp);
+                }
+            }
+
+            const char* modeLabel = (p->selectedMode == 0) ? "DFG"
+                : (p->selectedMode == 2 ? "2X" : (p->selectedMode == 3 ? "3X" : (p->selectedMode == 4 ? "4X" : (p->selectedMode == 5 ? "5X" : "6X"))));
+            const char* vrrLabel = (p->vrrMode == 2) ? "OFF (UNCAPPED MAX)"
+                : (p->vrrMode == 0 ? "MANUAL" : "AUTO");
+            const double vrrCeil = (p->vrrMode == 2) ? 0.0 : ((double)p->effHz * 0.965);
+            const char* hdrStr = (p->prof.transferFunc == 1u) ? "HDR10-PQ" : (p->prof.transferFunc == 2u ? "scRGB-HDR" : "SDR");
+
+            // Compute min / avg / max / 1% low on last 10-30s samples
+            struct Summary1D {
+                double mn = 0.0, avg = 0.0, mx = 0.0, p99 = 0.0, low1Fps = 0.0;
+                size_t cnt = 0;
+            };
+            auto calcStats = [](std::vector<float>& vals, bool computeFps) -> Summary1D {
+                Summary1D r{};
+                r.cnt = vals.size();
+                if (vals.empty()) return r;
+                double sum = 0.0;
+                float mn = vals[0], mx = vals[0];
+                for (float v : vals) {
+                    if (v < mn) mn = v;
+                    if (v > mx) mx = v;
+                    sum += v;
+                }
+                std::sort(vals.begin(), vals.end());
+                r.mn  = mn;
+                r.avg = sum / (double)vals.size();
+                r.mx  = mx;
+                r.p99 = percentileSorted(vals, 0.99);
+                if (computeFps && r.p99 > 0.01) r.low1Fps = 1000.0 / r.p99;
+                return r;
+            };
+
+            std::vector<float> bVec, oVec, jVec;
+            bVec.reserve(p->baseSamples.size());
+            oVec.reserve(p->outSamples.size());
+            jVec.reserve(p->outSamples.size());
+            uint64_t minT = UINT64_MAX, maxT = 0;
+            for (const auto& s : p->baseSamples) {
+                bVec.push_back(s.baseDtMs);
+                if (s.tickMs < minT) minT = s.tickMs;
+                if (s.tickMs > maxT) maxT = s.tickMs;
+            }
+            for (const auto& s : p->outSamples) {
+                oVec.push_back(s.outDtMs);
+                jVec.push_back(s.jitterMs);
+                if (s.tickMs < minT) minT = s.tickMs;
+                if (s.tickMs > maxT) maxT = s.tickMs;
+            }
+            double winSec = (minT != UINT64_MAX && maxT >= minT) ? (double(maxT - minT) / 1000.0) : 0.0;
+
+            Summary1D bStat = calcStats(bVec, true);
+            Summary1D oStat = calcStats(oVec, true);
+            Summary1D jStat = calcStats(jVec, false);
+
+            char buf[512];
+            std::string doc;
+            doc.reserve(p->baseSamples.size() * 64 + p->outSamples.size() * 32 + 4096);
+            doc += "================================================================================\n";
+            doc += "  RDNA MLFG + MFG DIAGNOSTIC LOG SNAPSHOT (Home -> COLLECT LOG)\n";
+            doc += "================================================================================\n";
+            snprintf(buf, sizeof(buf), "  Version         : %s\n", p->prof.versionStr.c_str()); doc += buf;
+            snprintf(buf, sizeof(buf), "  Timestamp       : %s\n", isoTime); doc += buf;
+            snprintf(buf, sizeof(buf), "  Game Executable : %s\n", p->prof.exeName.empty() ? "Unknown" : p->prof.exeName.c_str()); doc += buf;
+            snprintf(buf, sizeof(buf), "  GPU             : %s\n", p->prof.gpuName.empty() ? "Unknown" : p->prof.gpuName.c_str()); doc += buf;
+            snprintf(buf, sizeof(buf), "  Vendor/DeviceID : 0x%04X:0x%04X (%u MB VRAM)\n",
+                p->prof.gpuVendorId, p->prof.gpuDeviceId, p->prof.gpuVramTotalMB); doc += buf;
+            snprintf(buf, sizeof(buf), "  Driver Version  : UMD=%s%s\n",
+                p->prof.umdDriverVer.empty() ? "N/A" : p->prof.umdDriverVer.c_str(),
+                p->prof.adrenalinVer.empty() ? "" : (std::string(" | Adrenalin=") + p->prof.adrenalinVer).c_str()); doc += buf;
+            snprintf(buf, sizeof(buf), "  Selected Backend: %s\n", p->prof.backendPath.c_str()); doc += buf;
+            snprintf(buf, sizeof(buf), "  Fallback Reason : %s\n", p->prof.fallbackReason.empty() ? "none" : p->prof.fallbackReason.c_str()); doc += buf;
+            snprintf(buf, sizeof(buf), "  System          : %s (%uT) | RAM %.1f GB | %s\n",
+                p->prof.cpuName.empty() ? "Unknown" : p->prof.cpuName.c_str(),
+                p->prof.cpuThreads, (double)p->prof.ramTotalMB / 1024.0, p->prof.osVersion.c_str()); doc += buf;
+            snprintf(buf, sizeof(buf), "  Active Mode     : %s (liveMult=%dx, fgActive=%s)\n",
+                modeLabel, p->activeMult, p->fgActive ? "ON" : "OFF"); doc += buf;
+            snprintf(buf, sizeof(buf), "  VRR / DFG Config: VRR=%s (eff=%dHz, man=%dHz, cap=%.1f FPS) | DfgAuto=%d DfgTarget=%d\n",
+                vrrLabel, p->effHz, p->manualHz, vrrCeil, p->dfgAuto ? 1 : 0, p->dfgTargetFps); doc += buf;
+            snprintf(buf, sizeof(buf), "  Resolution      : Render=%ux%u -> Display=%ux%u @ %dHz (%s, %s)\n",
+                p->prof.renderW, p->prof.renderH, p->prof.displayW, p->prof.displayH, p->prof.monitorHz,
+                formatName(p->prof.backBufferFmt), hdrStr); doc += buf;
+            snprintf(buf, sizeof(buf), "  Pipeline Flags  : Async=%s | HUDLess=%s | Anti-Lag 2=%s\n",
+                p->prof.allowAsync ? "ON" : "OFF", p->prof.hudlessAttached ? "YES" : "NO",
+                p->prof.antiLag2Active ? "ACTIVE(0x0C)" : "OFF"); doc += buf;
+            if (!p->prof.gameConfigSummary.empty()) {
+                snprintf(buf, sizeof(buf), "  Game Settings   : [%s] %s\n",
+                    p->prof.gameConfigSource.c_str(), p->prof.gameConfigSummary.c_str()); doc += buf;
+            }
+            doc += "\n--- ACTIVE INI SETTINGS (rdna3_mlfg.ini) -------------------------------------\n";
+            doc += iniContent.empty() ? "(rdna3_mlfg.ini not found — using built-in defaults)\n" : iniContent;
+            if (!doc.empty() && doc.back() != '\n') doc += "\n";
+
+            doc += "\n--- LAST 10-30s FRAMETIME & JITTER SUMMARY -------------------------------------\n";
+            snprintf(buf, sizeof(buf), "  Window Covered  : %.2f s (BaseSamples=%zu, OutSamples=%zu)\n",
+                winSec, bStat.cnt, oStat.cnt); doc += buf;
+            if (bStat.cnt > 0) {
+                snprintf(buf, sizeof(buf), "  Base Frametime  : min=%.2f ms | avg=%.2f ms (%.1f FPS) | max=%.2f ms | 1%%Low=%.2f ms (%.1f FPS)\n",
+                    bStat.mn, bStat.avg, (bStat.avg > 0.01 ? 1000.0 / bStat.avg : 0.0), bStat.mx, bStat.p99, bStat.low1Fps);
+                doc += buf;
+            } else {
+                doc += "  Base Frametime  : no samples captured yet\n";
+            }
+            if (oStat.cnt > 0) {
+                snprintf(buf, sizeof(buf), "  Out Frametime   : min=%.2f ms | avg=%.2f ms (%.1f FPS) | max=%.2f ms | 1%%Low=%.2f ms (%.1f FPS)\n",
+                    oStat.mn, oStat.avg, (oStat.avg > 0.01 ? 1000.0 / oStat.avg : 0.0), oStat.mx, oStat.p99, oStat.low1Fps);
+                doc += buf;
+                snprintf(buf, sizeof(buf), "  Out Jitter      : min=%.2f ms | avg=%.2f ms | max=%.2f ms | 1%%Low(P99)=%.2f ms\n",
+                    jStat.mn, jStat.avg, jStat.mx, jStat.p99);
+                doc += buf;
+            } else {
+                doc += "  Out Frametime   : no samples captured yet\n";
+            }
+
+            doc += "\n--- RAW BASE SAMPLES (rel_ms,mode,mult,base_dt_ms,cpu_ms,mlfg_gpu_ms,gpu_pct,vram_mb) ---\n";
+            const uint64_t tOrigin = (minT != UINT64_MAX) ? minT : p->snapTick;
+            for (const auto& s : p->baseSamples) {
+                snprintf(buf, sizeof(buf), "%llu,%s,%d,%.3f,%.2f,%.3f,%.1f,%u\n",
+                    (unsigned long long)(s.tickMs >= tOrigin ? (s.tickMs - tOrigin) : 0ULL),
+                    bucketName(s.bucket), s.mult, s.baseDtMs, s.cpuMs, s.mlfgGpuMs, s.gpuUtilPct, s.vramUsedMB);
+                doc += buf;
+            }
+
+            doc += "\n--- RAW OUTPUT SAMPLES (rel_ms,out_dt_ms,jitter_ms) ---\n";
+            for (const auto& s : p->outSamples) {
+                snprintf(buf, sizeof(buf), "%llu,%.3f,%.3f\n",
+                    (unsigned long long)(s.tickMs >= tOrigin ? (s.tickMs - tOrigin) : 0ULL),
+                    s.outDtMs, s.jitterMs);
+                doc += buf;
+            }
+
+            sanitizeUserPaths(doc);
+
+            bool writeOk = false;
+            if (!outPath.empty()) {
+                FILE* f = fopen(outPath.c_str(), "wb");
+                if (f) {
+                    size_t wr = fwrite(doc.data(), 1, doc.size(), f);
+                    int cr = fclose(f);
+                    writeOk = (wr == doc.size() && cr == 0);
+                }
+            }
+
+            TelemetryEngine* eng = p->engine;
+            if (eng->log) {
+                std::string safeName = fileName;
+                eng->log("[RDNA-MLFG] [COLLECT-LOG] %s: %s (baseSamples=%zu, outSamples=%zu)\n",
+                    writeOk ? "SAVED" : "FAILED", safeName.c_str(),
+                    p->baseSamples.size(), p->outSamples.size());
+            }
+            eng->collectLogState.store(writeOk ? 2 : 3, std::memory_order_release);
+            eng->collectLogSeq.fetch_add(1, std::memory_order_release);
+            eng->collectInFlight.store(false, std::memory_order_release);
+            delete p;
+            return 0;
+        };
+
+        HANDLE hTh = CreateThread(nullptr, 0, worker, pl, 0, nullptr);
+        if (!hTh) {
+            collectLogState.store(3, std::memory_order_release);
+            collectLogSeq.fetch_add(1, std::memory_order_release);
+            collectInFlight.store(false, std::memory_order_release);
+            delete pl;
+            return false;
+        }
+        CloseHandle(hTh);
+        return true;
+    }
+
     void releaseGpu() {
         gpuTs.release();
-        std::lock_guard<std::mutex> lk(mtx);
-        if (adapter3) { adapter3->Release(); adapter3 = nullptr; }
+        IDXGIAdapter3* toRel = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            toRel = adapter3;
+            adapter3 = nullptr;
+        }
+        if (toRel) toRel->Release();
     }
 
 private:
@@ -632,6 +1034,55 @@ private:
         return sorted[lo] * (1.0 - frac) + sorted[hi] * frac;
     }
 
+    static void replaceCaseInsensitive(std::string& s, const std::string& pat, const std::string& rep) {
+        if (pat.empty() || s.size() < pat.size()) return;
+        std::string sLow = s, pLow = pat;
+        for (char& c : sLow) if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+        for (char& c : pLow) if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+        size_t pos = 0;
+        std::string out;
+        out.reserve(s.size());
+        while (pos < s.size()) {
+            size_t hit = sLow.find(pLow, pos);
+            if (hit == std::string::npos) {
+                out.append(s, pos, s.size() - pos);
+                break;
+            }
+            out.append(s, pos, hit - pos);
+            out.append(rep);
+            pos = hit + pat.size();
+        }
+        s.swap(out);
+    }
+
+    static void sanitizeUserPaths(std::string& s) {
+        char up[MAX_PATH] = {};
+        if (GetEnvironmentVariableA("USERPROFILE", up, MAX_PATH) > 0 && up[0]) {
+            std::string upBs(up);
+            std::string upFs(up);
+            for (char& c : upFs) if (c == '\\') c = '/';
+            replaceCaseInsensitive(s, upBs, "%USERPROFILE%");
+            replaceCaseInsensitive(s, upFs, "%USERPROFILE%");
+        }
+        char un[128] = {};
+        if (GetEnvironmentVariableA("USERNAME", un, sizeof(un)) > 0 && strlen(un) >= 2) {
+            std::string uname(un);
+            replaceCaseInsensitive(s, std::string("\\") + uname + "\\", "\\%USERNAME%\\");
+            replaceCaseInsensitive(s, std::string("/") + uname + "/", "/%USERNAME%/");
+            replaceCaseInsensitive(s, std::string("\\") + uname, "\\%USERNAME%");
+        }
+    }
+
+    static std::string extractFolderBasename(const std::string& dir) {
+        std::string d = dir;
+        while (!d.empty() && (d.back() == '\\' || d.back() == '/')) d.pop_back();
+        size_t sl = d.find_last_of("\\/");
+        std::string base = (sl != std::string::npos) ? d.substr(sl + 1) : d;
+        sanitizeUserPaths(base);
+        if (base.empty()) return "GAME DIR";
+        return base;
+    }
+
     static void writeTextFile(const std::string& path, const std::string& text) {
         if (path.empty()) return;
         FILE* f = fopen(path.c_str(), "wb");
@@ -641,18 +1092,26 @@ private:
         }
     }
 
-    void pollVramLocked(uint64_t nowTick, bool force) {
-        if (!adapter3) return;
-        if (!force && (nowTick - lastVramPollTick < 500ULL)) return;
-        lastVramPollTick = nowTick;
-        DXGI_QUERY_VIDEO_MEMORY_INFO localInfo{}, nonLocalInfo{};
-        if (SUCCEEDED(adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &localInfo))) {
-            liveVramUsedMB.store((uint32_t)(localInfo.CurrentUsage / (1024ULL * 1024ULL)), std::memory_order_relaxed);
-            liveVramBudgetMB.store((uint32_t)(localInfo.Budget / (1024ULL * 1024ULL)), std::memory_order_relaxed);
+    void maybeLogSessionHeader() {
+        TeleLogFn logFn = nullptr;
+        GraphicsProfile snap;
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            if (headerMetadataLogged || !log) return;
+            if (prof.gpuName.empty() || prof.backendPath == "UNKNOWN" || prof.backendPath.empty() || prof.displayW == 0) return;
+            headerMetadataLogged = true;
+            logFn = log;
+            snap = prof;
         }
-        if (SUCCEEDED(adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &nonLocalInfo))) {
-            liveSharedUsedMB.store((uint32_t)(nonLocalInfo.CurrentUsage / (1024ULL * 1024ULL)), std::memory_order_relaxed);
+        char resBuf[64];
+        if (snap.renderW > 0 && snap.renderH > 0) {
+            snprintf(resBuf, sizeof(resBuf), "%ux%u->%ux%u", snap.renderW, snap.renderH, snap.displayW, snap.displayH);
+        } else {
+            snprintf(resBuf, sizeof(resBuf), "%ux%u", snap.displayW, snap.displayH);
         }
+        logFn("[RDNA-MLFG] [SESSION-HDR] Version=%s | GPU=%s (0x%04X:0x%04X) | Backend=%s | Resolution=%s\n",
+            snap.versionStr.c_str(), snap.gpuName.c_str(), snap.gpuVendorId, snap.gpuDeviceId,
+            snap.backendPath.c_str(), resBuf);
     }
 
     void querySystemInfo() {
@@ -894,10 +1353,13 @@ private:
         snprintf(buf, sizeof(buf), "  RDNA MLFG + MFG BENCHMARK REPORT - %s (%s)\n", title, reason ? reason : "auto");
         out += buf;
         out += "========================================================================================================================================\n";
+        snprintf(buf, sizeof(buf), "  Version : %s\n", prof.versionStr.c_str());
+        out += buf;
         snprintf(buf, sizeof(buf), "  Game    : %s\n", prof.exeName.c_str());
         out += buf;
-        snprintf(buf, sizeof(buf), "  GPU     : %s (%u MB VRAM) | UMD=%s%s | Backend=%s\n",
-            prof.gpuName.empty() ? "Unknown" : prof.gpuName.c_str(), prof.gpuVramTotalMB,
+        snprintf(buf, sizeof(buf), "  GPU     : %s (0x%04X:0x%04X, %u MB VRAM) | UMD=%s%s | Backend=%s\n",
+            prof.gpuName.empty() ? "Unknown" : prof.gpuName.c_str(),
+            prof.gpuVendorId, prof.gpuDeviceId, prof.gpuVramTotalMB,
             prof.umdDriverVer.empty() ? "N/A" : prof.umdDriverVer.c_str(),
             prof.adrenalinVer.empty() ? "" : (std::string(" Adrenalin=") + prof.adrenalinVer).c_str(),
             prof.backendPath.c_str());
@@ -979,12 +1441,14 @@ private:
         std::string report;
         std::vector<CsvBenchRow> rowsCopy;
         std::string gDir, lDir;
+        GraphicsProfile snapProf;
         {
             std::lock_guard<std::mutex> lk(mtx);
             report = buildReportText("F7 MANUAL BENCHMARK", "user-F7", manualBuckets);
             rowsCopy = manualRows;
             gDir = prof.gameDir;
             lDir = prof.localDir;
+            snapProf = prof;
         }
         if (log) log("%s", report.c_str());
 
@@ -1000,7 +1464,20 @@ private:
         writeTextFile(gDir + repName, report);
         if (!lDir.empty()) writeTextFile(lDir + "\\" + repName, report);
 
-        std::string csv = "elapsed_ms,mode,mult,base_dt_ms,out_dt_ms,cpu_ms,gpu_est_ms,mlfg_gpu_ms,gpu_util_pct,vram_used_mb,vram_budget_mb,render_w,render_h,display_w,display_h\n";
+        char csvHdr[512];
+        snprintf(csvHdr, sizeof(csvHdr),
+            "# version=%s\n"
+            "# gpu=%s (0x%04X:0x%04X)\n"
+            "# backend=%s\n"
+            "# resolution=%ux%u (render %ux%u)\n",
+            snapProf.versionStr.c_str(),
+            snapProf.gpuName.empty() ? "Unknown" : snapProf.gpuName.c_str(),
+            snapProf.gpuVendorId, snapProf.gpuDeviceId,
+            snapProf.backendPath.c_str(),
+            snapProf.displayW, snapProf.displayH, snapProf.renderW, snapProf.renderH);
+
+        std::string csv(csvHdr);
+        csv += "elapsed_ms,mode,mult,base_dt_ms,out_dt_ms,cpu_ms,gpu_est_ms,mlfg_gpu_ms,gpu_util_pct,vram_used_mb,vram_budget_mb,render_w,render_h,display_w,display_h\n";
         csv.reserve(rowsCopy.size() * 96 + 256);
         char line[256];
         for (const auto& r : rowsCopy) {
