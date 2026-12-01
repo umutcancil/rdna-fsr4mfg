@@ -399,7 +399,7 @@ public:
         if (log && !prof.gpuName.empty()) {
             std::string pathPart = (prof.backendPath != "UNKNOWN" && !prof.backendPath.empty())
                 ? (std::string(" | Path=") + prof.backendPath) : std::string();
-            log("[RDNA3-MLFG] [SYS-GPU] %s (0x%04X:0x%04X, %u MB VRAM) | UMD=%s%s%s | VRAM=%u/%u MB\n",
+            log("[RDNA-MLFG] [SYS-GPU] %s (0x%04X:0x%04X, %u MB VRAM) | UMD=%s%s%s | VRAM=%u/%u MB\n",
                 prof.gpuName.c_str(), prof.gpuVendorId, prof.gpuDeviceId, prof.gpuVramTotalMB,
                 prof.umdDriverVer.empty() ? "N/A" : prof.umdDriverVer.c_str(),
                 prof.adrenalinVer.empty() ? "" : (std::string(" Adrenalin=") + prof.adrenalinVer).c_str(),
@@ -518,7 +518,7 @@ public:
         if (emitFgOffLog && log) {
             float fps = (baseDtMs > 0.5f) ? (1000.0f / baseDtMs) : 0.0f;
             float gpuEstMs = (gpuUtilPct > 1.0f) ? (baseDtMs * gpuUtilPct * 0.01f) : 0.0f;
-            log("[RDNA3-MLFG] LIVE [FG=OFF]: frame#%llu | Base=%.1f FPS (%.2f ms) | CPU=%.1f ms | GPU=%.0f%% (~%.1f ms) | VRAM=%u/%u MB%s | Res=%ux%u->%ux%u\n",
+            log("[RDNA-MLFG] LIVE [FG=OFF]: frame#%llu | Base=%.1f FPS (%.2f ms) | CPU=%.1f ms | GPU=%.0f%% (~%.1f ms) | VRAM=%u/%u MB%s | Res=%ux%u->%ux%u\n",
                 (unsigned long long)offCnt, fps, baseDtMs, cpuMs, gpuUtilPct, gpuEstMs, vramMB, budgetMB,
                 (sharedMB > 128) ? " (+SHARED)" : "",
                 prof.renderW ? prof.renderW : prof.displayW, prof.renderH ? prof.renderH : prof.displayH,
@@ -547,7 +547,7 @@ public:
             benchStartQpc = nowQ.QuadPart;
             benchRecording.store(true, std::memory_order_release);
             if (log) {
-                log("[RDNA3-MLFG] [BENCH] Live F7 benchmark recording STARTED! Switch modes freely (FG OFF / 2X-6X / DFG) and press [F7] again to save report + CSV.\n");
+                log("[RDNA-MLFG] [BENCH] Live F7 benchmark recording STARTED! Switch modes freely (FG OFF / 2X-6X / DFG) and press [F7] again to save report + CSV.\n");
             }
             return true;
         } else {
@@ -575,7 +575,7 @@ public:
         std::string report = buildReportText("SESSION AUTO-BENCHMARK SUMMARY", reason, sessionBuckets);
         if (log) log("%s", report.c_str());
 
-        writeTextFile(prof.gameDir + "rdna3_mlfg_benchmark_report.txt", report);
+        writeTextFile(prof.gameDir + "rdna_mlfg_benchmark_report.txt", report);
         if (!prof.localDir.empty()) {
             writeTextFile(prof.localDir + "\\last_benchmark_report.txt", report);
         }
@@ -863,14 +863,14 @@ private:
     void logSystemProfileLocked() {
         if (!log || sysProfileLogged) return;
         sysProfileLogged = true;
-        log("[RDNA3-MLFG] [SYS-HOST] Game=%s | CPU=%s (%u threads) | RAM=%.1f GB | OS=%s\n",
+        log("[RDNA-MLFG] [SYS-HOST] Game=%s | CPU=%s (%u threads) | RAM=%.1f GB | OS=%s\n",
             prof.exeName.c_str(),
             prof.cpuName.empty() ? "Unknown CPU" : prof.cpuName.c_str(),
             prof.cpuThreads,
             (double)prof.ramTotalMB / 1024.0,
             prof.osVersion.empty() ? "Windows" : prof.osVersion.c_str());
         if (!prof.gameConfigSummary.empty()) {
-            log("[RDNA3-MLFG] [GFX-CONFIG] (%s): %s\n", prof.gameConfigSource.c_str(), prof.gameConfigSummary.c_str());
+            log("[RDNA-MLFG] [GFX-CONFIG] (%s): %s\n", prof.gameConfigSource.c_str(), prof.gameConfigSummary.c_str());
         }
     }
 
@@ -880,7 +880,7 @@ private:
         if (!log) return;
         std::string upStr = describeUpscaleRatio(snap.renderW, snap.renderH, snap.displayW, snap.displayH);
         const char* hdrStr = (snap.transferFunc == 1u) ? "HDR10-PQ" : (snap.transferFunc == 2u ? "scRGB-HDR" : "SDR");
-        log("[RDNA3-MLFG] [GFX-LIVE] Display=%ux%u @ %dHz (%s) | Render=%ux%u [%s] | Format=%s (%s max=%.0f nits) | Async=%d HUDLess=%d AntiLag2=%d FOV=%.1fdeg\n",
+        log("[RDNA-MLFG] [GFX-LIVE] Display=%ux%u @ %dHz (%s) | Render=%ux%u [%s] | Format=%s (%s max=%.0f nits) | Async=%d HUDLess=%d AntiLag2=%d FOV=%.1fdeg\n",
             snap.displayW, snap.displayH, snap.monitorHz, snap.fullscreen ? "Fullscreen" : "Borderless/Windowed",
             snap.renderW, snap.renderH, upStr.c_str(),
             formatName(snap.backBufferFmt), hdrStr, snap.maxLumNits,
@@ -994,8 +994,8 @@ private:
         snprintf(stamp, sizeof(stamp), "%04u%02u%02u_%02u%02u%02u",
             st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
 
-        std::string repName = std::string("rdna3_mlfg_bench_") + stamp + "_report.txt";
-        std::string csvName = std::string("rdna3_mlfg_bench_") + stamp + ".csv";
+        std::string repName = std::string("rdna_mlfg_bench_") + stamp + "_report.txt";
+        std::string csvName = std::string("rdna_mlfg_bench_") + stamp + ".csv";
 
         writeTextFile(gDir + repName, report);
         if (!lDir.empty()) writeTextFile(lDir + "\\" + repName, report);
@@ -1014,7 +1014,7 @@ private:
         if (!lDir.empty()) writeTextFile(lDir + "\\" + csvName, csv);
 
         if (log) {
-            log("[RDNA3-MLFG] [BENCH] Saved %zu frames -> %s%s & %s%s\n",
+            log("[RDNA-MLFG] [BENCH] Saved %zu frames -> %s%s & %s%s\n",
                 rowsCopy.size(), gDir.c_str(), repName.c_str(), gDir.c_str(), csvName.c_str());
         }
     }

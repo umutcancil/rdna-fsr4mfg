@@ -258,7 +258,7 @@ if ($RunTests) {
                 Set-Content "rdna3_mlfg.ini" "[Settings]`r`nFrameGenMultiplier=$mult`r`nAutoVrrCap=1`r`n"
                 & $TestExe
                 if ($LASTEXITCODE -ne 0) { throw "test_mfg_swapchain.exe failed for ${mult}x (exit=$LASTEXITCODE)" }
-                $summary = Select-String -Path "rdna3_mlfg.log" -Pattern "Using external|Loaded RDNA3|SwapChain copies|Destroying SwapChain" | Select-Object -Last 4
+                $summary = Select-String -Path "rdna_mlfg.log" -Pattern "Using external|Loaded RDNA3|SwapChain copies|Destroying SwapChain" | Select-Object -Last 4
                 Write-Host "  [${mult}x PASS]" -ForegroundColor Green
                 $summary | ForEach-Object { Write-Host "    $($_.Line)" }
             }

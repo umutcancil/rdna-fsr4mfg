@@ -309,11 +309,11 @@ static void refreshMonitorHz(HWND hwnd, bool forceLog = false) {
         OverlaySettings snap{};
         { std::lock_guard<std::mutex> lk(g_mfg.cfgMtx); snap = g_mfg.uiCfg; }
         if (snap.vrrMode == VRR_OFF) {
-            g_mfg.log("[RDNA3-MLFG] MFG: Active display refresh=%d Hz (mode=OFF / UNCAPPED MAX FPS)\n", hz);
+            g_mfg.log("[RDNA-MLFG] MFG: Active display refresh=%d Hz (mode=OFF / UNCAPPED MAX FPS)\n", hz);
         } else {
             int effHz = (snap.vrrMode == VRR_AUTO) ? hz : snap.vrrManualHz;
             double vrrCeil = (double)effHz * 0.965;
-            g_mfg.log("[RDNA3-MLFG] MFG: Active display refresh=%d Hz (mode=%s, effHz=%d Hz -> VRR ceiling=%.1f FPS, maxBase: 3x=%.1f 4x=%.1f 5x=%.1f 6x=%.1f)\n",
+            g_mfg.log("[RDNA-MLFG] MFG: Active display refresh=%d Hz (mode=%s, effHz=%d Hz -> VRR ceiling=%.1f FPS, maxBase: 3x=%.1f 4x=%.1f 5x=%.1f 6x=%.1f)\n",
                 hz, (snap.vrrMode == VRR_AUTO) ? "AUTO" : "MANUAL", effHz, vrrCeil, vrrCeil / 3.0, vrrCeil / 4.0, vrrCeil / 5.0, vrrCeil / 6.0);
         }
     }
@@ -402,7 +402,7 @@ static void pollGpuUtil(int64_t nowQpc) {
         g_mfg.gpuProbeReady = true;
         g_mfg.gpuProbeSamples = 0;
         if (g_mfg.log) {
-            g_mfg.log("[RDNA3-MLFG] DFG: GPU utilization probe ACTIVE (D3DKMT nodes=%u, nodeOff=0x%X)\n",
+            g_mfg.log("[RDNA-MLFG] DFG: GPU utilization probe ACTIVE (D3DKMT nodes=%u, nodeOff=0x%X)\n",
                 nodeCnt, foundOff);
         }
         return;
@@ -477,7 +477,7 @@ static uint32_t handleAmdPacerHookImpl(
 {
     uint64_t hits = g_mfg.pacerHookHits.fetch_add(1, std::memory_order_relaxed) + 1;
     if (hits == 1 && g_mfg.log) {
-        g_mfg.log("[RDNA3-MLFG] MFG: Uniform 1/N AMD pacer hook ACTIVE (first hit, halfDelta=%lld)\n", (long long)halfDelta);
+        g_mfg.log("[RDNA-MLFG] MFG: Uniform 1/N AMD pacer hook ACTIVE (first hit, halfDelta=%lld)\n", (long long)halfDelta);
     }
 
     const int req = g_mfg.requestPacerReset.exchange(0, std::memory_order_acq_rel);
@@ -623,7 +623,7 @@ static bool installAmdPacerHook(HMODULE origDll) {
 
     g_mfg.pacerHookActive = (patchedCount > 0);
     if (g_mfg.log) {
-        g_mfg.log("[RDNA3-MLFG] Patched MLFG 4.0.2 uniform 1/N pacer & zero-stall reset hook (%d/5 SwapChain copies) -> %s\n",
+        g_mfg.log("[RDNA-MLFG] Patched MLFG 4.0.2 uniform 1/N pacer & zero-stall reset hook (%d/5 SwapChain copies) -> %s\n",
             patchedCount, g_mfg.pacerHookActive ? "OK" : "FALLBACK");
     }
     return g_mfg.pacerHookActive;
@@ -664,7 +664,7 @@ static void notifyAmdAntiLag2(IDXGISwapChain* sc, bool isInterpolated) {
                 if (cnt == 1) {
                     g_mfg.tele.onAntiLag2Detected();
                     if (g_mfg.log) {
-                        g_mfg.log("[RDNA3-MLFG] MFG: Detected AMD Anti-Lag 2 on SwapChain (ext=%p hr=0x%08lX) -> tagging G1..G4 INTERPOLATED (0x0C) & R_n REAL (0x04)!\n", pExt, hr);
+                        g_mfg.log("[RDNA-MLFG] MFG: Detected AMD Anti-Lag 2 on SwapChain (ext=%p hr=0x%08lX) -> tagging G1..G4 INTERPOLATED (0x0C) & R_n REAL (0x04)!\n", pExt, hr);
                     }
                 }
             }
@@ -672,7 +672,7 @@ static void notifyAmdAntiLag2(IDXGISwapChain* sc, bool isInterpolated) {
     } else {
         static std::atomic<bool> sLoggedMiss{false};
         if (!sLoggedMiss.exchange(true, std::memory_order_relaxed) && g_mfg.log) {
-            g_mfg.log("[RDNA3-MLFG] MFG: Anti-Lag 2 PrivateData not active on SwapChain (hr=0x%08lX sz=%u en=%u ctx=%p)\n",
+            g_mfg.log("[RDNA-MLFG] MFG: Anti-Lag 2 PrivateData not active on SwapChain (hr=0x%08lX sz=%u en=%u ctx=%p)\n",
                 hrPd, sz, (unsigned)data.enabled, data.pCtx);
         }
     }
@@ -777,7 +777,7 @@ static void saveSettingsToIni(const OverlaySettings& cfg, int activeMult, bool m
         char modeStr[16];
         if (cfg.selectedMode == MODE_DFG) snprintf(modeStr, sizeof(modeStr), "DFG");
         else snprintf(modeStr, sizeof(modeStr), "%dX", cfg.selectedMode);
-        g_mfg.log("[RDNA3-MLFG] MFG: Settings saved -> Mode=%s (active=%dx) VrrMode=%s(%d) ManualHz=%d DfgAuto=%d DfgTarget=%d\n",
+        g_mfg.log("[RDNA-MLFG] MFG: Settings saved -> Mode=%s (active=%dx) VrrMode=%s(%d) ManualHz=%d DfgAuto=%d DfgTarget=%d\n",
             modeStr, activeMult, vrrStr, cfg.vrrMode, cfg.vrrManualHz, cfg.dfgAuto ? 1 : 0, cfg.dfgTargetFps);
     }
 }
@@ -928,7 +928,7 @@ static void beginDestroyContext(void* ctx) {
         g_mfg.tele.flushSessionReport("swapchain-destroy");
         std::lock_guard<std::mutex> lk(g_mfg.mtx);
         if (g_mfg.log) {
-            g_mfg.log("[RDNA3-MLFG] MFG: Destroying SwapChain ctx=%p (totalRealPresents=%llu, totalMfgBursts=%llu, pacerHits=%llu, pacerResets=%llu, al2Tags=%llu)\n",
+            g_mfg.log("[RDNA-MLFG] MFG: Destroying SwapChain ctx=%p (totalRealPresents=%llu, totalMfgBursts=%llu, pacerHits=%llu, pacerResets=%llu, al2Tags=%llu)\n",
                 ctx, (unsigned long long)g_mfg.totalRealPresents.load(), (unsigned long long)g_mfg.totalMfgBursts.load(),
                 (unsigned long long)g_mfg.pacerHookHits.load(), (unsigned long long)g_mfg.pacerResetCount.load(),
                 (unsigned long long)g_mfg.antiLag2TagCount.load());
@@ -965,7 +965,7 @@ static void onPass190Created(
         ID3D12PipelineState* p = nullptr;
         HRESULT hr = origCreateComputePSO(dev, &d, IID_PPV_ARGS(&p));
         if (FAILED(hr) && g_mfg.log) {
-            g_mfg.log("[RDNA3-MLFG] MFG ERROR: clone pass190_%s failed hr=0x%08lX\n", tag, hr);
+            g_mfg.log("[RDNA-MLFG] MFG ERROR: clone pass190_%s failed hr=0x%08lX\n", tag, hr);
         }
         return p;
     };
@@ -981,7 +981,7 @@ static void onPass190Created(
     g_mfg.pendingCreatePsos.psoT80 = clone(k_mfg_pass190_t80, sizeof(k_mfg_pass190_t80), "t80");
     g_mfg.pendingCreatePsos.psoT83 = clone(k_mfg_pass190_t83, sizeof(k_mfg_pass190_t83), "t83");
     if (g_mfg.log) {
-        g_mfg.log("[RDNA3-MLFG] MFG: Cloned 10 pass190_t PSOs for 2x-6x (stock=%p t17=%p t20=%p t25=%p t33=%p t40=%p t60=%p t67=%p t75=%p t80=%p t83=%p)\n",
+        g_mfg.log("[RDNA-MLFG] MFG: Cloned 10 pass190_t PSOs for 2x-6x (stock=%p t17=%p t20=%p t25=%p t33=%p t40=%p t60=%p t67=%p t75=%p t80=%p t83=%p)\n",
             stockPso, g_mfg.pendingCreatePsos.psoT17, g_mfg.pendingCreatePsos.psoT20,
             g_mfg.pendingCreatePsos.psoT25, g_mfg.pendingCreatePsos.psoT33,
             g_mfg.pendingCreatePsos.psoT40, g_mfg.pendingCreatePsos.psoT60,
@@ -1023,7 +1023,7 @@ static bool ensureExtraTextures(ID3D12Device* dev, ID3D12Resource* refOut, int n
     g_mfg.extraH = rd.Height;
     g_mfg.extraFmt = rd.Format;
     if (g_mfg.log) {
-        g_mfg.log("[RDNA3-MLFG] MFG: Allocated %dx%d ring buffers lazily (%ux%u fmt=%d)\n",
+        g_mfg.log("[RDNA-MLFG] MFG: Allocated %dx%d ring buffers lazily (%ux%u fmt=%d)\n",
             RING_SLOTS, g_mfg.extraLayersAlloc, g_mfg.extraW, g_mfg.extraH, (int)g_mfg.extraFmt);
     }
     return true;
@@ -1195,7 +1195,7 @@ static bool ensureSavedRealTex(ID3D12Device* dev, ID3D12Resource* bb) {
     g_mfg.savedRealH = rd.Height;
     g_mfg.savedRealFmt = rd.Format;
     if (g_mfg.log) {
-        g_mfg.log("[RDNA3-MLFG] MFG: Allocated lazy savedRealTex (%ux%u fmt=%d)\n",
+        g_mfg.log("[RDNA-MLFG] MFG: Allocated lazy savedRealTex (%ux%u fmt=%d)\n",
             g_mfg.savedRealW, g_mfg.savedRealH, (int)g_mfg.savedRealFmt);
     }
     return true;
@@ -1351,7 +1351,7 @@ static bool ensureClVtableHookedLocked(ID3D12GraphicsCommandList* cl) {
     InterlockedExchangePointer(&clvt[25], (void*)hook_MfgSetPSO);
     VirtualProtect(&clvt[14], 16 * sizeof(void*), oldP, &oldP);
     if (g_mfg.log) {
-        g_mfg.log("[RDNA3-MLFG] MFG: Installed thread-safe CL hook #%d (vt=%p, filtered by curDispatchCl)\n", n + 1, clvt);
+        g_mfg.log("[RDNA-MLFG] MFG: Installed thread-safe CL hook #%d (vt=%p, filtered by curDispatchCl)\n", n + 1, clvt);
     }
     return true;
 }
@@ -1504,7 +1504,7 @@ static HRESULT handleProxyPresent(
                 int wantMult = (int)std::ceil((targetOutFps * 0.92) / std::max(1.0, rawBaseFps));
                 int newMult = std::clamp(wantMult, curMult + 1, std::min(curMult + 2, 6));
                 if (g_mfg.log) {
-                    g_mfg.log("[RDNA3-MLFG] DFG: Step UP %dx -> %dx (estBase=%.1f FPS, curBase=%.1f, gpu=%.0f%%, cpu=%.1f, targetOut=%.1f FPS, backoff=%llums)\n",
+                    g_mfg.log("[RDNA-MLFG] DFG: Step UP %dx -> %dx (estBase=%.1f FPS, curBase=%.1f, gpu=%.0f%%, cpu=%.1f, targetOut=%.1f FPS, backoff=%llums)\n",
                         curMult, newMult, rawBaseFps, curBaseFps, haveGpu ? (gpuUtilNow * 100.0) : -1.0,
                         cpuUncappedFps, targetOutFps, (unsigned long long)g_mfg.dfgDownBackoffMs);
                 }
@@ -1525,7 +1525,7 @@ static HRESULT handleProxyPresent(
             if (fireDirect || probeDownReady) {
                 int newMult = curMult - 1;
                 if (g_mfg.log) {
-                    g_mfg.log("[RDNA3-MLFG] DFG: Step DOWN (%s) %dx -> %dx (estBase=%.1f FPS, curBase=%.1f, vrrWait=%.1fms, gpu=%.0f%%, cpu=%.1f, targetOut=%.1f FPS)\n",
+                    g_mfg.log("[RDNA-MLFG] DFG: Step DOWN (%s) %dx -> %dx (estBase=%.1f FPS, curBase=%.1f, vrrWait=%.1fms, gpu=%.0f%%, cpu=%.1f, targetOut=%.1f FPS)\n",
                         fireDirect ? "direct" : "dvfs-probe", curMult, newMult, rawBaseFps, curBaseFps,
                         g_mfg.emaVrrWaitMs, haveGpu ? (gpuUtilNow * 100.0) : -1.0, cpuUncappedFps, targetOutFps);
                 }
@@ -1644,7 +1644,7 @@ static HRESULT handleProxyPresent(
         double blitWait = g_mfg.maxBlitWaitMs.exchange(0.0, std::memory_order_relaxed);
         double dispMs   = g_mfg.lastDispatchMs.load(std::memory_order_relaxed);
         if (g_mfg.log) {
-            g_mfg.log("[RDNA3-MLFG] MFG-STALL(%dx): dt=%.1fms | gameMs=%.1fms vrrMs=%.1fms origProxyMs=%.1fms dispMs=%.2fms | pqLag=%llu blitWait=%.1fms\n",
+            g_mfg.log("[RDNA-MLFG] MFG-STALL(%dx): dt=%.1fms | gameMs=%.1fms vrrMs=%.1fms origProxyMs=%.1fms dispMs=%.2fms | pqLag=%llu blitWait=%.1fms\n",
                 curMult, dtMs, gameEngineMs, vrrWaitMs, origProxyMs, dispMs, (unsigned long long)pqLag, blitWait);
         }
     }
@@ -1804,7 +1804,7 @@ static HRESULT handleRealPresent(
             if (doDiag && g_mfg.log) {
                 double d0Ms   = (qpcMs > 0.0) ? ((double)d0Ticks / qpcMs) : 0.0;
                 double baseMs = (qpcMs > 0.0) ? ((double)baseTicks / qpcMs) : 0.0;
-                g_mfg.log("[RDNA3-MLFG] MFG-DIAG G0 %dx: fifo=%zu bb0=%u dtR2G0=%.2fms d0=%.2fms base=%.2fms callMs=%.2fms\n",
+                g_mfg.log("[RDNA-MLFG] MFG-DIAG G0 %dx: fifo=%zu bb0=%u dtR2G0=%.2fms d0=%.2fms base=%.2fms callMs=%.2fms\n",
                     mult, fifoLeft, idx0, dtSincePrevRealMs, d0Ms, baseMs, call0Ms);
             }
 
@@ -1892,14 +1892,14 @@ static HRESULT handleRealPresent(
 
             if (doDiag && g_mfg.log) {
                 double remMs = (qpcMs > 0.0) ? ((double)remTicks / qpcMs) : 0.0;
-                g_mfg.log("[RDNA3-MLFG] MFG-DIAG BURST %dx: fifo=%zu bbR=%u dtR2R=%.2fms rem=%.2fms subDt=%.2fms callMs=(mid=%.2f,lastG=%.2f,R=%.2f)\n",
+                g_mfg.log("[RDNA-MLFG] MFG-DIAG BURST %dx: fifo=%zu bbR=%u dtR2R=%.2fms rem=%.2fms subDt=%.2fms callMs=(mid=%.2f,lastG=%.2f,R=%.2f)\n",
                     b.mult, fifoLeft, idxR, dtR2RMs, remMs, subDtMs, origMidMaxMs, origLMs, origRMs);
             }
 
             uint64_t burst = g_mfg.totalMfgBursts.fetch_add(1, std::memory_order_relaxed) + 1;
             if (burst == 1 || burst == 10 || (burst % 300) == 0) {
                 if (g_mfg.log) {
-                    g_mfg.log("[RDNA3-MLFG] MFG LIVE %dx: burst#%llu | realPresents=%llu | Base=%.1f FPS -> Out=%.1f FPS (subDt=%.2f ms, mlfgGpu=%.2f ms, gpu=%.0f%%, VRAM=%u/%u MB)\n",
+                    g_mfg.log("[RDNA-MLFG] MFG LIVE %dx: burst#%llu | realPresents=%llu | Base=%.1f FPS -> Out=%.1f FPS (subDt=%.2f ms, mlfgGpu=%.2f ms, gpu=%.0f%%, VRAM=%u/%u MB)\n",
                         b.mult, (unsigned long long)burst, (unsigned long long)g_mfg.totalRealPresents.load(),
                         g_mfg.liveBaseFps.load(), g_mfg.liveOutFps.load(), subDtMs,
                         g_mfg.tele.gpuTs.liveMlfgGpuMs.load(std::memory_order_relaxed),
@@ -1938,7 +1938,7 @@ static HRESULT handleRealPresent(
         double rMs = 1000.0 * double(r1.QuadPart - r0.QuadPart) / double(g_mfg.qpcFreq.QuadPart);
         double gapLastToRealMs = (!ent.isGenerated && g_mfg.lastGenLastPresentQpc > 0 && g_mfg.qpcFreq.QuadPart > 0)
             ? (1000.0 * double(enterQpc.QuadPart - g_mfg.lastGenLastPresentQpc) / double(g_mfg.qpcFreq.QuadPart)) : 0.0;
-        g_mfg.log("[RDNA3-MLFG] MFG-DIAG REAL: isGen=%d mult=%d fifo=%zu si=%u fl=0x%X dtPrev=%.2fms gapG2R=%.2fms callMs=%.2fms\n",
+        g_mfg.log("[RDNA-MLFG] MFG-DIAG REAL: isGen=%d mult=%d fifo=%zu si=%u fl=0x%X dtPrev=%.2fms gapG2R=%.2fms callMs=%.2fms\n",
             ent.isGenerated ? 1 : 0, ent.mult, fifoLeft, syncInterval, flags, dtSincePrevRealMs, gapLastToRealMs, rMs);
     }
     g_mfg.inRealPresent = false;
@@ -1966,7 +1966,7 @@ static HRESULT STDMETHODCALLTYPE hook_RealResizeBuffers(
     {
         std::lock_guard<std::mutex> lk(g_mfg.mtx);
         releasePresentGpuResources();
-        if (g_mfg.log) g_mfg.log("[RDNA3-MLFG] MFG: ResizeBuffers(%u->%u, %ux%u, fmt=%d)\n", bufCount, adjBufCount, w, h, (int)fmt);
+        if (g_mfg.log) g_mfg.log("[RDNA-MLFG] MFG: ResizeBuffers(%u->%u, %ux%u, fmt=%d)\n", bufCount, adjBufCount, w, h, (int)fmt);
         hr = g_mfg.origResizeBuffers(sc, adjBufCount, w, h, fmt, flags);
     }
     g_mfg.scResizing.store(false, std::memory_order_release);
@@ -2002,7 +2002,7 @@ static HRESULT STDMETHODCALLTYPE hook_RealResizeBuffers1(
     {
         std::lock_guard<std::mutex> lk(g_mfg.mtx);
         releasePresentGpuResources();
-        if (g_mfg.log) g_mfg.log("[RDNA3-MLFG] MFG: ResizeBuffers1(%u->%u, %ux%u, fmt=%d)\n", bufCount, adjBufCount, w, h, (int)fmt);
+        if (g_mfg.log) g_mfg.log("[RDNA-MLFG] MFG: ResizeBuffers1(%u->%u, %ux%u, fmt=%d)\n", bufCount, adjBufCount, w, h, (int)fmt);
         hr = g_mfg.origResizeBuffers1(sc, adjBufCount, w, h, fmt, flags, passMasks, passQueues);
     }
     g_mfg.scResizing.store(false, std::memory_order_release);
@@ -2031,7 +2031,7 @@ static void hookProxySwapChain(IDXGISwapChain4* proxySC) {
         VirtualProtect(vt, 24 * sizeof(void*), oldP, &oldP);
         g_mfg.hookedProxyVt = vt;
         if (g_mfg.log) {
-            g_mfg.log("[RDNA3-MLFG] MFG: Hooked FFX proxy SwapChain=%p (lock-step FIFO phase active!)\n", proxySC);
+            g_mfg.log("[RDNA-MLFG] MFG: Hooked FFX proxy SwapChain=%p (lock-step FIFO phase active!)\n", proxySC);
         }
     }
 }
@@ -2095,7 +2095,7 @@ static void hookRealSwapChain(IDXGISwapChain4* realSC, ID3D12CommandQueue* prese
         VirtualProtect(vt, 42 * sizeof(void*), oldP, &oldP);
         g_mfg.hookedRealVt = vt;
         if (g_mfg.log) {
-            g_mfg.log("[RDNA3-MLFG] MFG: Hooked real DXGI SwapChain=%p queue=%p hwnd=%p realBufs=%u maxLat=%u->%u (hr=0x%08lX)\n",
+            g_mfg.log("[RDNA-MLFG] MFG: Hooked real DXGI SwapChain=%p queue=%p hwnd=%p realBufs=%u maxLat=%u->%u (hr=0x%08lX)\n",
                 realSC, presentQueue, hwnd, sd1.BufferCount, prevLat, newLat, hrLat);
         }
     }
@@ -2125,14 +2125,14 @@ static HRESULT STDMETHODCALLTYPE hook_CreateSwapChainForHwnd(
         passDesc = &modDesc;
     }
     if (passDesc && g_mfg.log) {
-        g_mfg.log("[RDNA3-MLFG] MFG: CreateSwapChainForHwnd %ux%u fmt=%d bufCount=%u->%u swapEffect=%u flags=0x%X\n",
+        g_mfg.log("[RDNA-MLFG] MFG: CreateSwapChainForHwnd %ux%u fmt=%d bufCount=%u->%u swapEffect=%u flags=0x%X\n",
             passDesc->Width, passDesc->Height, (int)passDesc->Format, origBufs, passDesc->BufferCount,
             (unsigned)passDesc->SwapEffect, passDesc->Flags);
     }
     HRESULT hr = g_mfg.origCreateScForHwnd(fac, pDevice, hWnd, passDesc, pFsDesc, pRestrict, ppSc);
     if (FAILED(hr) && passDesc != pDesc && pDesc && modDesc.BufferCount > 8) {
         if (g_mfg.log) {
-            g_mfg.log("[RDNA3-MLFG] MFG: CreateSwapChainForHwnd with bufCount=%u failed (hr=0x%08lX), retrying with bufCount=8\n",
+            g_mfg.log("[RDNA-MLFG] MFG: CreateSwapChainForHwnd with bufCount=%u failed (hr=0x%08lX), retrying with bufCount=8\n",
                 modDesc.BufferCount, hr);
         }
         modDesc.BufferCount = 8;
@@ -2140,7 +2140,7 @@ static HRESULT STDMETHODCALLTYPE hook_CreateSwapChainForHwnd(
     }
     if (FAILED(hr) && passDesc != pDesc && pDesc) {
         if (g_mfg.log) {
-            g_mfg.log("[RDNA3-MLFG] MFG: CreateSwapChainForHwnd with bufCount=%u failed (hr=0x%08lX), retrying with original bufCount=%u\n",
+            g_mfg.log("[RDNA-MLFG] MFG: CreateSwapChainForHwnd with bufCount=%u failed (hr=0x%08lX), retrying with original bufCount=%u\n",
                 modDesc.BufferCount, hr, pDesc->BufferCount);
         }
         hr = g_mfg.origCreateScForHwnd(fac, pDevice, hWnd, pDesc, pFsDesc, pRestrict, ppSc);

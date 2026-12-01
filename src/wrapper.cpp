@@ -324,12 +324,12 @@ static void flushPacingReport(const char* reason, bool writeCsv) {
     const double p95Jit = deltas.empty() ? 0.0 : deltas[(size_t)(0.95 * (deltas.size() - 1))];
     const double avgBaseFps = (avgMs > 0.0) ? (1000.0 / avgMs) : 0.0;
 
-    logMsg("[RDNA3-MLFG] === PACING REPORT (%s, %zu frames) ===\n", reason, n);
-    logMsg("[RDNA3-MLFG]   Base FPS : Avg=%.1f | 1%%Low=%.1f | 0.1%%Low=%.1f  (Output 2x FG ~%.1f FPS)\n",
+    logMsg("[RDNA-MLFG] === PACING REPORT (%s, %zu frames) ===\n", reason, n);
+    logMsg("[RDNA-MLFG]   Base FPS : Avg=%.1f | 1%%Low=%.1f | 0.1%%Low=%.1f  (Output 2x FG ~%.1f FPS)\n",
         avgBaseFps, low1Fps, low01Fps, avgBaseFps * 2.0);
-    logMsg("[RDNA3-MLFG]   Frametime: Avg=%.2f ms | Med=%.2f | P95=%.2f | P99=%.2f | Max=%.2f ms\n",
+    logMsg("[RDNA-MLFG]   Frametime: Avg=%.2f ms | Med=%.2f | P95=%.2f | P99=%.2f | Max=%.2f ms\n",
         avgMs, medMs, p95Ms, p99Ms, maxMs);
-    logMsg("[RDNA3-MLFG]   Jitter   : Avg|dDT|=%.2f ms | P95|dDT|=%.2f ms | Stutter(>1.5x=%zu, >2.0x=%zu)\n",
+    logMsg("[RDNA-MLFG]   Jitter   : Avg|dDT|=%.2f ms | P95|dDT|=%.2f ms | Stutter(>1.5x=%zu, >2.0x=%zu)\n",
         avgJit, p95Jit, stut15, stut20);
 
     if (writeCsv) {
@@ -526,7 +526,7 @@ static void ensureLoaded() {
             CreateDirectoryA(g_localDir.c_str(), nullptr);
         }
         if (!g_cfgDisableLog) {
-            std::string logPath = dir + "rdna3_mlfg.log";
+            std::string logPath = dir + "rdna_mlfg.log";
             g_log = fopen(logPath.c_str(), "w");
             if (!g_localDir.empty()) {
                 std::string localLog = g_localDir + "\\last_run.log";
@@ -536,11 +536,11 @@ static void ensureLoaded() {
         char exePath[MAX_PATH] = {};
         GetModuleFileNameA(nullptr, exePath, MAX_PATH);
         const char* kBanner = "v1.5.0-RDNA-MLFG-MFG-6X-Telemetry";
-        logMsg("[RDNA3-MLFG] %s Initializing (mode=%s self=%s pid=%lu exe=%s dir=%s scratchTarget=%llu B)\n",
+        logMsg("[RDNA-MLFG] %s Initializing (mode=%s self=%s pid=%lu exe=%s dir=%s scratchTarget=%llu B)\n",
             kBanner, g_monolithicMode ? "MONOLITHIC(amd_fidelityfx_dx12)" : "MODULAR(framegeneration)",
             selfFileName.c_str(), (unsigned long)GetCurrentProcessId(), exePath, dir.c_str(), (unsigned long long)NEW_SCRATCH_SIZE);
         mfg::initEngine(logMsg, iniPath, initOverlayCfg, dir, g_localDir, exePath);
-        logMsg("[RDNA3-MLFG] Config: FrameGenMultiplier=%dx AutoVrrCap=%d ForceSyncPacing=%d TargetBaseFps=%d EnablePacingStats=%d DebugPacingLines=%d ForceRDNA2=%d AllowAbove4K=%d DisableLog=%d (ini=%s)\n",
+        logMsg("[RDNA-MLFG] Config: FrameGenMultiplier=%dx AutoVrrCap=%d ForceSyncPacing=%d TargetBaseFps=%d EnablePacingStats=%d DebugPacingLines=%d ForceRDNA2=%d AllowAbove4K=%d DisableLog=%d (ini=%s)\n",
             g_cfgFrameGenMultiplier, (int)g_cfgAutoVrrCap, (int)g_cfgForceSync, g_cfgTargetBaseFps, (int)g_cfgEnablePacingStats, (int)g_cfgDebugPacingLines,
             (int)g_cfgForceRdna2, (int)g_cfgAllowAbove4K, (int)g_cfgDisableLog, iniPath.c_str());
 
@@ -560,14 +560,14 @@ static void ensureLoaded() {
                     g_hostConfigure      = (PFN_ffxConfigure)     GetProcAddress(hHost, "ffxConfigure");
                     g_hostQuery          = (PFN_ffxQuery)         GetProcAddress(hHost, "ffxQuery");
                     g_hostDispatch       = (PFN_ffxDispatch)      GetProcAddress(hHost, "ffxDispatch");
-                    logMsg("[RDNA3-MLFG] Monolithic host DLL loaded '%s' -> %p (exports=%d)\n",
+                    logMsg("[RDNA-MLFG] Monolithic host DLL loaded '%s' -> %p (exports=%d)\n",
                         hname, g_hostDll,
                         (g_hostCreateContext && g_hostDestroyContext && g_hostConfigure && g_hostQuery && g_hostDispatch) ? 1 : 0);
                     break;
                 }
             }
             if (!g_hostDll) {
-                logMsg("[RDNA3-MLFG] WARNING: Monolithic mode active but 'amd_fidelityfx_dx12.dll.old' not found in %s! Upscaler calls will fail unless original DLL is backed up as .dll.old.\n", dir.c_str());
+                logMsg("[RDNA-MLFG] WARNING: Monolithic mode active but 'amd_fidelityfx_dx12.dll.old' not found in %s! Upscaler calls will fail unless original DLL is backed up as .dll.old.\n", dir.c_str());
             }
         }
 
@@ -591,7 +591,7 @@ static void ensureLoaded() {
             char shaHex[65] = {};
             if (computeFileSha256Hex(origPath, shaHex)) {
                 bool hashMatch = (_stricmp(shaHex, kExpectedOrigSha256) == 0);
-                logMsg("[RDNA3-MLFG] Candidate '%s' SHA-256: %s (%s)\n",
+                logMsg("[RDNA-MLFG] Candidate '%s' SHA-256: %s (%s)\n",
                     origPath.c_str(), shaHex, hashMatch ? "VERIFIED Official AMD FSR 4.0.2" : "UNVERIFIED hash - checking gate bytes");
             }
             size_t imgSz = getModuleImageSize(extOrig);
@@ -605,10 +605,10 @@ static void ensureLoaded() {
             if (is402) {
                 g_origDll = extOrig;
                 g_isFsr402Core = true;
-                logMsg("[RDNA3-MLFG] Using official FSR 4.0.2 core '%s' -> %p\n", origPath.c_str(), g_origDll);
+                logMsg("[RDNA-MLFG] Using official FSR 4.0.2 core '%s' -> %p\n", origPath.c_str(), g_origDll);
                 break;
             } else {
-                logMsg("[RDNA3-MLFG] NOTE: '%s' is NOT AMD FSR 4.0.2 (imgSz=0x%zX, likely FSR 4.0.1/3.1.x) — continuing search for FSR 4.0.2 core...\n", origPath.c_str(), imgSz);
+                logMsg("[RDNA-MLFG] NOTE: '%s' is NOT AMD FSR 4.0.2 (imgSz=0x%zX, likely FSR 4.0.1/3.1.x) — continuing search for FSR 4.0.2 core...\n", origPath.c_str(), imgSz);
                 if (!fallbackOrig && GetProcAddress(extOrig, "ffxCreateContext")) {
                     fallbackOrig = extOrig;
                     fallbackName = origPath;
@@ -620,18 +620,18 @@ static void ensureLoaded() {
         if (!g_origDll && fallbackOrig) {
             g_origDll = fallbackOrig;
             g_isFsr402Core = false;
-            logMsg("[RDNA3-MLFG] SAFE PASSTHROUGH MODE: No FSR 4.0.2 core found; forwarding FG to '%s'. Run setup_shaders.bat once with official AMD FSR 4.0.2 (4.0.2.4555) to cache fsr402_core.dll globally!\n", fallbackName.c_str());
+            logMsg("[RDNA-MLFG] SAFE PASSTHROUGH MODE: No FSR 4.0.2 core found; forwarding FG to '%s'. Run setup_shaders.bat once with official AMD FSR 4.0.2 (4.0.2.4555) to cache fsr402_core.dll globally!\n", fallbackName.c_str());
         } else if (fallbackOrig) {
             FreeLibrary(fallbackOrig);
         }
         if (!g_origDll && g_monolithicMode && g_hostDll) {
             g_origDll = g_hostDll;
             g_isFsr402Core = false;
-            logMsg("[RDNA3-MLFG] SAFE PASSTHROUGH MODE (Monolithic): No FSR 4.0.2 core found; forwarding ALL calls to '%s'. Run setup_shaders.bat once with FSR 4.0.2 to enable MLFG + MFG!\n", "amd_fidelityfx_dx12.dll.old");
+            logMsg("[RDNA-MLFG] SAFE PASSTHROUGH MODE (Monolithic): No FSR 4.0.2 core found; forwarding ALL calls to '%s'. Run setup_shaders.bat once with FSR 4.0.2 to enable MLFG + MFG!\n", "amd_fidelityfx_dx12.dll.old");
         }
         if (!g_origDll) {
-            logMsg("[RDNA3-MLFG] ERROR: Missing official AMD FSR 4.0.2 core DLL!\n");
-            logMsg("[RDNA3-MLFG] Run setup_shaders.bat once with official AMD FSR 4.0.2 (4.0.2.4555) to cache it in %%LOCALAPPDATA%%\\RDNA3-MLFG\\fsr402_core.dll, or place it as 'fsr402_core.dll' / '.dll.old' in: %s\n", dir.c_str());
+            logMsg("[RDNA-MLFG] ERROR: Missing official AMD FSR 4.0.2 core DLL!\n");
+            logMsg("[RDNA-MLFG] Run setup_shaders.bat once with official AMD FSR 4.0.2 (4.0.2.4555) to cache it in %%LOCALAPPDATA%%\\RDNA3-MLFG\\fsr402_core.dll, or place it as 'fsr402_core.dll' / '.dll.old' in: %s\n", dir.c_str());
             return;
         }
 
@@ -646,10 +646,10 @@ static void ensureLoaded() {
                     memcpy(gate, patch, 6);
                     VirtualProtect(gate, 16, oldP, &oldP);
                     FlushInstructionCache(GetCurrentProcess(), gate, 16);
-                    logMsg("[RDNA3-MLFG] Patched MLFG 4.0.2 RDNA4 gate at RVA 0x1060B0 -> OK\n");
+                    logMsg("[RDNA-MLFG] Patched MLFG 4.0.2 RDNA4 gate at RVA 0x1060B0 -> OK\n");
                 }
             } else {
-                logMsg("[RDNA3-MLFG] WARNING: Unexpected bytes at RVA 0x1060B0: %02X %02X %02X %02X %02X %02X\n",
+                logMsg("[RDNA-MLFG] WARNING: Unexpected bytes at RVA 0x1060B0: %02X %02X %02X %02X %02X %02X\n",
                     gate[0], gate[1], gate[2], gate[3], gate[4], gate[5]);
             }
 
@@ -663,7 +663,7 @@ static void ensureLoaded() {
                     win11Gate[9] = 0x90; // nop
                     VirtualProtect(win11Gate + 8, 4, oldP, &oldP);
                     FlushInstructionCache(GetCurrentProcess(), win11Gate + 8, 4);
-                    logMsg("[RDNA3-MLFG] Patched MLFG 4.0.2 Win11-only gate at RVA 0xF3059 -> OK (Win10 unlocked)\n");
+                    logMsg("[RDNA-MLFG] Patched MLFG 4.0.2 Win11-only gate at RVA 0xF3059 -> OK (Win10 unlocked)\n");
                 }
             }
 
@@ -676,7 +676,7 @@ static void ensureLoaded() {
         g_origConfigure      = (PFN_ffxConfigure)     GetProcAddress(g_origDll, "ffxConfigure");
         g_origQuery          = (PFN_ffxQuery)         GetProcAddress(g_origDll, "ffxQuery");
         g_origDispatch       = (PFN_ffxDispatch)      GetProcAddress(g_origDll, "ffxDispatch");
-        logMsg("[RDNA3-MLFG] Loaded original DLL=%p, all 5 exports resolved=%d\n",
+        logMsg("[RDNA-MLFG] Loaded original DLL=%p, all 5 exports resolved=%d\n",
             g_origDll, (g_origCreateContext && g_origDestroyContext && g_origConfigure && g_origQuery && g_origDispatch) ? 1 : 0);
     });
 }
@@ -724,21 +724,21 @@ static bool loadExternalShaderPack(
         fclose(f);
     }
     if (foundPath.empty()) {
-        logMsg("[RDNA3-MLFG] ERROR: Local shader pack '%s' not found! Run setup_shaders.bat once on your PC to generate it from your official AMD FSR 4.0.2 DLL.\n", fileName);
+        logMsg("[RDNA-MLFG] ERROR: Local shader pack '%s' not found! Run setup_shaders.bat once on your PC to generate it from your official AMD FSR 4.0.2 DLL.\n", fileName);
         return false;
     }
 
     ShaderPackHeader hdr{};
     memcpy(&hdr, fileBytes.data(), sizeof(hdr));
     if (hdr.magic != expectedMagic || sizeof(hdr) + hdr.compSize > fileBytes.size() || hdr.rawSize == 0) {
-        logMsg("[RDNA3-MLFG] ERROR: Corrupt %s header in %s (magic=0x%08X)\n", label, foundPath.c_str(), hdr.magic);
+        logMsg("[RDNA-MLFG] ERROR: Corrupt %s header in %s (magic=0x%08X)\n", label, foundPath.c_str(), hdr.magic);
         return false;
     }
 
     HMODULE ntdll = GetModuleHandleA("ntdll.dll");
     auto pWork = (PFN_RtlGetCompressionWorkSpaceSize)GetProcAddress(ntdll, "RtlGetCompressionWorkSpaceSize");
     auto pDec  = (PFN_RtlDecompressBufferEx)GetProcAddress(ntdll, "RtlDecompressBufferEx");
-    if (!pWork || !pDec) { logMsg("[RDNA3-MLFG] ERROR: ntdll decompression unavailable\n"); return false; }
+    if (!pWork || !pDec) { logMsg("[RDNA-MLFG] ERROR: ntdll decompression unavailable\n"); return false; }
     ULONG wsComp = 0, wsFrag = 0;
     pWork(FMT_XPRESS_HUFF_DECOMP, &wsComp, &wsFrag);
     std::vector<uint8_t> ws(wsFrag);
@@ -747,7 +747,7 @@ static bool loadExternalShaderPack(
     LONG st = pDec(FMT_XPRESS_HUFF_DECOMP, outBuf.data(), hdr.rawSize,
                    (PUCHAR)(fileBytes.data() + sizeof(hdr)), hdr.compSize, &outSz, ws.data());
     if (st != 0 || outSz != hdr.rawSize) {
-        logMsg("[RDNA3-MLFG] ERROR: RtlDecompressBufferEx failed for %s st=0x%08lX\n", label, st);
+        logMsg("[RDNA-MLFG] ERROR: RtlDecompressBufferEx failed for %s st=0x%08lX\n", label, st);
         outBuf.clear();
         return false;
     }
@@ -756,7 +756,7 @@ static bool loadExternalShaderPack(
     for (uint32_t i = 0; i < hdr.count; i++) {
         outMap[(int)ents[i].passId] = { payload + ents[i].offset, (size_t)ents[i].size };
     }
-    logMsg("[RDNA3-MLFG] Loaded %s from '%s': %u shaders (%u B -> %u B)\n",
+    logMsg("[RDNA-MLFG] Loaded %s from '%s': %u shaders (%u B -> %u B)\n",
         label, foundPath.c_str(), hdr.count, hdr.compSize, hdr.rawSize);
     return true;
 }
@@ -819,7 +819,7 @@ static HRESULT STDMETHODCALLTYPE hook_CreateComputePSO(ID3D12Device* dev, const 
             static int s_8kWarn = 0;
             if (s_8kWarn < 3) {
                 s_8kWarn++;
-                logMsg("[RDNA3-MLFG] WARNING: Unpatched mlfi_8k_pass%d shader encountered (>4K not supported on RDNA 3 FP16 path)\n", pn);
+                logMsg("[RDNA-MLFG] WARNING: Unpatched mlfi_8k_pass%d shader encountered (>4K not supported on RDNA 3 FP16 path)\n", pn);
             }
             return g_origCreateComputePSO(dev, desc, riid, pp);
         }
@@ -832,7 +832,7 @@ static HRESULT STDMETHODCALLTYPE hook_CreateComputePSO(ID3D12Device* dev, const 
                 HRESULT hr = g_origCreateComputePSO(dev, &mod, riid, pp);
                 g_replacedPsoCount++;
                 if (FAILED(hr)) {
-                    logMsg("[RDNA3-MLFG] ERROR: RDNA2 PSO mlfi_4k_pass%d FAILED hr=0x%08lX\n", pn, hr);
+                    logMsg("[RDNA-MLFG] ERROR: RDNA2 PSO mlfi_4k_pass%d FAILED hr=0x%08lX\n", pn, hr);
                 }
                 return hr;
             }
@@ -845,7 +845,7 @@ static HRESULT STDMETHODCALLTYPE hook_CreateComputePSO(ID3D12Device* dev, const 
                     HRESULT hr = g_origCreateComputePSO(dev, &mod, riid, pp);
                     g_replacedPsoCount++;
                     if (FAILED(hr)) {
-                        logMsg("[RDNA3-MLFG] ERROR: R3Opt PSO mlfi_4k_pass%d FAILED hr=0x%08lX\n", pn, hr);
+                        logMsg("[RDNA-MLFG] ERROR: R3Opt PSO mlfi_4k_pass%d FAILED hr=0x%08lX\n", pn, hr);
                     }
                     return hr;
                 }
@@ -859,7 +859,7 @@ static HRESULT STDMETHODCALLTYPE hook_CreateComputePSO(ID3D12Device* dev, const 
                     HRESULT hr = g_origCreateComputePSO(dev, &mod, riid, pp);
                     g_replacedPsoCount++;
                     if (FAILED(hr)) {
-                        logMsg("[RDNA3-MLFG] ERROR: Replacement PSO mlfi_4k_pass%d FAILED hr=0x%08lX\n", pn, hr);
+                        logMsg("[RDNA-MLFG] ERROR: Replacement PSO mlfi_4k_pass%d FAILED hr=0x%08lX\n", pn, hr);
                     }
                     return hr;
                 }
@@ -870,7 +870,7 @@ static HRESULT STDMETHODCALLTYPE hook_CreateComputePSO(ID3D12Device* dev, const 
         if (SUCCEEDED(hr) && pn == 190 && pp && *pp) {
             mfg::onPass190Created(dev, desc, (ID3D12PipelineState*)(*pp), g_origCreateComputePSO);
         } else if (FAILED(hr)) {
-            logMsg("[RDNA3-MLFG] ERROR: Unreplaced PSO pass=%d (len=%zu) FAILED hr=0x%08lX\n",
+            logMsg("[RDNA-MLFG] ERROR: Unreplaced PSO pass=%d (len=%zu) FAILED hr=0x%08lX\n",
                 pn, desc->CS.BytecodeLength, hr);
         }
         return hr;
@@ -890,7 +890,7 @@ static HRESULT STDMETHODCALLTYPE hook_CreateCommittedResource(
             HRESULT hr = g_origCreateCommittedResource(dev, hp, fl, &mod, st, cv, riid, pp);
             if (SUCCEEDED(hr) && pp && *pp) {
                 g_lastScratchRes = (ID3D12Resource*)(*pp);
-                logMsg("[RDNA3-MLFG] Expanded ScratchBuffer %p: %llu -> %llu B\n",
+                logMsg("[RDNA-MLFG] Expanded ScratchBuffer %p: %llu -> %llu B\n",
                     g_lastScratchRes, (unsigned long long)ORIG_SCRATCH_SIZE, (unsigned long long)NEW_SCRATCH_SIZE);
             }
             return hr;
@@ -902,11 +902,11 @@ static HRESULT STDMETHODCALLTYPE hook_CreateCommittedResource(
             if (SUCCEEDED(hr) && pp && *pp) {
                 if (hp->Type == D3D12_HEAP_TYPE_DEFAULT) {
                     g_lastInitDefRes = (ID3D12Resource*)(*pp);
-                    logMsg("[RDNA3-MLFG] Expanded InitializerBuffer DEFAULT %p: %llu -> %llu B\n",
+                    logMsg("[RDNA-MLFG] Expanded InitializerBuffer DEFAULT %p: %llu -> %llu B\n",
                         g_lastInitDefRes, (unsigned long long)ORIG_INIT_SIZE, (unsigned long long)NEW_INIT_SIZE);
                 } else if (hp->Type == D3D12_HEAP_TYPE_UPLOAD) {
                     g_lastInitUpRes = (ID3D12Resource*)(*pp);
-                    logMsg("[RDNA3-MLFG] Expanded InitializerBuffer UPLOAD  %p: %llu -> %llu B\n",
+                    logMsg("[RDNA-MLFG] Expanded InitializerBuffer UPLOAD  %p: %llu -> %llu B\n",
                         g_lastInitUpRes, (unsigned long long)ORIG_INIT_SIZE, (unsigned long long)NEW_INIT_SIZE);
                 }
             }
@@ -962,7 +962,7 @@ static void STDMETHODCALLTYPE hook_CopyBufferRegion(
 {
     if (cl == g_activeCopyCl.load(std::memory_order_acquire) &&
         dst == g_activeCopyDst && src == g_activeCopySrc && dstOff == 0 && srcOff == 0 && numBytes == ORIG_INIT_SIZE) {
-        logMsg("[RDNA3-MLFG] Expanded CopyBufferRegion InitializerBuffer: %llu -> %llu B\n",
+        logMsg("[RDNA-MLFG] Expanded CopyBufferRegion InitializerBuffer: %llu -> %llu B\n",
             (unsigned long long)numBytes, (unsigned long long)NEW_INIT_SIZE);
         numBytes = NEW_INIT_SIZE;
         g_didExpandCopy = true;
@@ -988,7 +988,7 @@ static bool isRdna3PciDevice(uint32_t vendorId, uint32_t deviceId) {
 
 static GpuPath detectGpuPath(ID3D12Device* dev) {
     if (g_cfgForceRdna2) {
-        logMsg("[RDNA3-MLFG] ForceRDNA2 enabled -> forcing RDNA 2 Pure-SM6.6 Software-WMMA path (ZERO AmdExt)\n");
+        logMsg("[RDNA-MLFG] ForceRDNA2 enabled -> forcing RDNA 2 Pure-SM6.6 Software-WMMA path (ZERO AmdExt)\n");
         return GpuPath::RDNA2_SWM;
     }
     if (!dev) return GpuPath::RDNA2_SWM;
@@ -1029,11 +1029,11 @@ static GpuPath detectGpuPath(ID3D12Device* dev) {
                     }
                     dev8->Release();
                 } else {
-                    logMsg("[RDNA3-MLFG] IAmdExtD3DDevice8 unavailable hr=0x%08lX\n", hrDev8);
+                    logMsg("[RDNA-MLFG] IAmdExtD3DDevice8 unavailable hr=0x%08lX\n", hrDev8);
                 }
                 fac->Release();
             } else {
-                logMsg("[RDNA3-MLFG] AmdExtD3DCreateInterface(dev) failed hr=0x%08lX (wrapped ID3D12Device or non-AMD)\n", hrFac);
+                logMsg("[RDNA-MLFG] AmdExtD3DCreateInterface(dev) failed hr=0x%08lX (wrapped ID3D12Device or non-AMD)\n", hrFac);
             }
         }
     }
@@ -1055,7 +1055,7 @@ static GpuPath detectGpuPath(ID3D12Device* dev) {
                     if (isRdna4PciDevice(ad.VendorId, ad.DeviceId))      path = GpuPath::RDNA4_NATIVE;
                     else if (isRdna3PciDevice(ad.VendorId, ad.DeviceId)) path = GpuPath::RDNA3_FP16;
                     else                                                 path = GpuPath::RDNA2_SWM;
-                    logMsg("[RDNA3-MLFG] DXGI LUID fallback: Vendor=0x%04X Device=0x%04X -> %s\n",
+                    logMsg("[RDNA-MLFG] DXGI LUID fallback: Vendor=0x%04X Device=0x%04X -> %s\n",
                         ad.VendorId, ad.DeviceId,
                         path == GpuPath::RDNA4_NATIVE ? "RDNA4 NATIVE FP8 (MFG-only)" :
                         (path == GpuPath::RDNA3_FP16 ? "RDNA3/3.5 HW-WMMA" : "RDNA2/Generic Pure-SM6.6"));
@@ -1067,11 +1067,11 @@ static GpuPath detectGpuPath(ID3D12Device* dev) {
     }
 
     if (path == GpuPath::RDNA4_NATIVE) {
-        logMsg("[RDNA3-MLFG] Hardware FP8 WMMA probe: SUPPORTED (RDNA 4 NATIVE FP8 path — ZERO emulation, MFG-only!)\n");
+        logMsg("[RDNA-MLFG] Hardware FP8 WMMA probe: SUPPORTED (RDNA 4 NATIVE FP8 path — ZERO emulation, MFG-only!)\n");
     } else if (path == GpuPath::RDNA3_FP16) {
-        logMsg("[RDNA3-MLFG] Hardware FP16 WMMA probe: SUPPORTED (RDNA 3 / 3.5 HW-WMMA FP16 island path)\n");
+        logMsg("[RDNA-MLFG] Hardware FP16 WMMA probe: SUPPORTED (RDNA 3 / 3.5 HW-WMMA FP16 island path)\n");
     } else {
-        logMsg("[RDNA3-MLFG] Hardware WMMA probe: NOT SUPPORTED (RDNA 2 Pure-SM6.6 Software-WMMA path)\n");
+        logMsg("[RDNA-MLFG] Hardware WMMA probe: NOT SUPPORTED (RDNA 2 Pure-SM6.6 Software-WMMA path)\n");
     }
     return path;
 }
@@ -1088,7 +1088,7 @@ static void enableAmdExtIntrinsics(ID3D12Device* dev) {
         IAmdExtD3DShaderIntrinsics* intr = nullptr;
         if (SUCCEEDED(fac->CreateInterface(dev, IID_IAmdExtD3DShaderIntrinsics, (void**)&intr)) && intr) {
             HRESULT hr = intr->Enable();
-            logMsg("[RDNA3-MLFG] IAmdExtD3DShaderIntrinsics::Enable() hr=0x%08lX\n", hr);
+            logMsg("[RDNA-MLFG] IAmdExtD3DShaderIntrinsics::Enable() hr=0x%08lX\n", hr);
             if (SUCCEEDED(hr)) g_lastAmdExtEnabledDev = dev;
             intr->Release();
         }
@@ -1109,7 +1109,7 @@ static void logAdapterIdentityOnce(ID3D12Device* dev) {
             if (SUCCEEDED(adp->GetDesc1(&ad))) {
                 char nameUtf8[256] = {};
                 WideCharToMultiByte(CP_UTF8, 0, ad.Description, -1, nameUtf8, sizeof(nameUtf8), nullptr, nullptr);
-                logMsg("[RDNA3-MLFG] Adapter: %s (Vendor=0x%04X Device=0x%04X VRAM=%llu MB)\n",
+                logMsg("[RDNA-MLFG] Adapter: %s (Vendor=0x%04X Device=0x%04X VRAM=%llu MB)\n",
                     nameUtf8, ad.VendorId, ad.DeviceId, (unsigned long long)(ad.DedicatedVideoMemory / (1024ULL * 1024ULL)));
             }
             adp->Release();
@@ -1162,7 +1162,7 @@ static void logDescChain(const char* apiName, const ffxApiHeader* head) {
         snprintf(buf, sizeof(buf), "%s0x%08llX", n ? "->" : "", (unsigned long long)p->type);
         s += buf;
     }
-    logMsg("[RDNA3-MLFG] %s desc=[%s]\n", apiName, s.c_str());
+    logMsg("[RDNA-MLFG] %s desc=[%s]\n", apiName, s.c_str());
 }
 
 static ffxReturnCode_t callOrigCreateContextUpgrade(ffxContext* context, ffxApiHeader* desc, const void* memCb) {
@@ -1186,7 +1186,7 @@ static ffxReturnCode_t callOrigCreateContextUpgrade(ffxContext* context, ffxApiH
     else      retryHead   = cur->pNext;
 
     if (retryHead) {
-        logMsg("[RDNA3-MLFG] Legacy versionId=0x%016llX returned NO_PROVIDER -> auto-upgrading to FSR 4.0.2 MLFG!\n",
+        logMsg("[RDNA-MLFG] Legacy versionId=0x%016llX returned NO_PROVIDER -> auto-upgrading to FSR 4.0.2 MLFG!\n",
             (unsigned long long)oldVer);
         rc = g_origCreateContext(context, retryHead, memCb);
     }
@@ -1204,7 +1204,7 @@ ffxReturnCode_t ffxCreateContext(ffxContext* context, ffxApiHeader* desc, const 
     if (g_monolithicMode && !isFgOrSwapChainChain(desc)) {
         if (!g_hostCreateContext) return 1;
         ffxReturnCode_t rc = g_hostCreateContext(context, desc, memCb);
-        logMsg("[RDNA3-MLFG] ffxCreateContext (Monolithic Host passthrough) rc=%u ctx=%p\n",
+        logMsg("[RDNA-MLFG] ffxCreateContext (Monolithic Host passthrough) rc=%u ctx=%p\n",
             rc, context ? *context : nullptr);
         return rc;
     }
@@ -1225,13 +1225,13 @@ ffxReturnCode_t ffxCreateContext(ffxContext* context, ffxApiHeader* desc, const 
         if (mfg::tryHandleSwapChainCreate(context, desc, memCb,
                 (uint32_t(*)(void*, void*, const void*))callOrigCreateContextUpgrade, scRc)) {
             if (scRc == 0 && g_monolithicMode && context && *context) registerFgContext(*context);
-            logMsg("[RDNA3-MLFG] ffxCreateContext (SwapChain MFG hook) rc=%u ctx=%p\n",
+            logMsg("[RDNA-MLFG] ffxCreateContext (SwapChain MFG hook) rc=%u ctx=%p\n",
                 scRc, context ? *context : nullptr);
             return scRc;
         }
         ffxReturnCode_t rc = callOrigCreateContextUpgrade(context, desc, memCb);
         if (rc == 0 && g_monolithicMode && context && *context) registerFgContext(*context);
-        logMsg("[RDNA3-MLFG] ffxCreateContext (passthrough, dev=%p) rc=%u ctx=%p\n",
+        logMsg("[RDNA-MLFG] ffxCreateContext (passthrough, dev=%p) rc=%u ctx=%p\n",
             dev, rc, context ? *context : nullptr);
         return rc;
     }
@@ -1250,7 +1250,7 @@ ffxReturnCode_t ffxCreateContext(ffxContext* context, ffxApiHeader* desc, const 
         // Explicit FSR 3.1.6 request needs zero MLFG shader hooks
         ffxReturnCode_t rc = g_origCreateContext(context, desc, memCb);
         if (rc == 0 && g_monolithicMode && context && *context) registerFgContext(*context);
-        logMsg("[RDNA3-MLFG] ffxCreateContext (explicit FSR 3.1.6 passthrough, %ux%u) rc=%u ctx=%p\n",
+        logMsg("[RDNA-MLFG] ffxCreateContext (explicit FSR 3.1.6 passthrough, %ux%u) rc=%u ctx=%p\n",
             dispW, dispH, rc, context ? *context : nullptr);
         return rc;
     }
@@ -1265,7 +1265,7 @@ ffxReturnCode_t ffxCreateContext(ffxContext* context, ffxApiHeader* desc, const 
             smData.HighestShaderModel = (D3D_SHADER_MODEL)0x66;
             hrSm = dev->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &smData, sizeof(smData));
         }
-        logMsg("[RDNA3-MLFG] Device ShaderModel probe: hr=0x%08lX HighestSM=0x%X display=%ux%u\n",
+        logMsg("[RDNA-MLFG] Device ShaderModel probe: hr=0x%08lX HighestSM=0x%X display=%ux%u\n",
             hrSm, (unsigned)smData.HighestShaderModel, dispW, dispH);
     }
     g_gpuPath = detectGpuPath(dev);
@@ -1273,7 +1273,7 @@ ffxReturnCode_t ffxCreateContext(ffxContext* context, ffxApiHeader* desc, const 
     // 4K+ (>3840x2160) Safe Fallback Guard: only needed on RDNA 3/2 (mlfi_8k FP8 runs natively on RDNA 4!).
     if (g_gpuPath != GpuPath::RDNA4_NATIVE && (dispW > 3840u || dispH > 2160u) && !g_cfgAllowAbove4K) {
         if (reqVer == 0ULL) {
-            logMsg("[RDNA3-MLFG] Resolution %ux%u exceeds 4K (3840x2160); auto-falling back to FSR 3.1.6 for stability\n", dispW, dispH);
+            logMsg("[RDNA-MLFG] Resolution %ux%u exceeds 4K (3840x2160); auto-falling back to FSR 3.1.6 for stability\n", dispW, dispH);
             ffxApiHeader* tail = desc;
             while (tail->pNext) tail = tail->pNext;
             FfxOverrideVersionDesc fbOv = { { 5ULL, nullptr }, 0xF600000000C01006ULL };
@@ -1281,27 +1281,27 @@ ffxReturnCode_t ffxCreateContext(ffxContext* context, ffxApiHeader* desc, const 
             ffxReturnCode_t rc = g_origCreateContext(context, desc, memCb);
             tail->pNext = nullptr;
             if (rc == 0 && g_monolithicMode && context && *context) registerFgContext(*context);
-            logMsg("[RDNA3-MLFG] >4K FSR 3.1.6 auto-fallback rc=%u ctx=%p\n", rc, context ? *context : nullptr);
+            logMsg("[RDNA-MLFG] >4K FSR 3.1.6 auto-fallback rc=%u ctx=%p\n", rc, context ? *context : nullptr);
             return rc;
         }
-        logMsg("[RDNA3-MLFG] Resolution %ux%u exceeds 4K (3840x2160); declining explicit MLFG 4.0.2 (rc=4 NO_PROVIDER -> fallback to FSR 3.1.6)\n", dispW, dispH);
+        logMsg("[RDNA-MLFG] Resolution %ux%u exceeds 4K (3840x2160); declining explicit MLFG 4.0.2 (rc=4 NO_PROVIDER -> fallback to FSR 3.1.6)\n", dispW, dispH);
         return 4; // FFX_API_RETURN_NO_PROVIDER
     }
 
     if (g_gpuPath == GpuPath::RDNA2_SWM) {
         if (!loadR2ShaderPack()) {
-            logMsg("[RDNA3-MLFG] ERROR: RDNA 2 GPU detected but local 'rdna2_shaders.bin' not found; declining MLFG 4.0.2 (fallback to FSR 3.1.6)\n");
+            logMsg("[RDNA-MLFG] ERROR: RDNA 2 GPU detected but local 'rdna2_shaders.bin' not found; declining MLFG 4.0.2 (fallback to FSR 3.1.6)\n");
             return 4; // FFX_API_RETURN_NO_PROVIDER -> graceful fallback to FSR 3.1.6!
         }
     } else if (g_gpuPath == GpuPath::RDNA3_FP16) {
         if (!loadR3IslandPack()) {
-            logMsg("[RDNA3-MLFG] ERROR: RDNA 3 GPU detected but local 'rdna3_island.bin' not found; declining MLFG 4.0.2 (fallback to FSR 3.1.6)\n");
+            logMsg("[RDNA-MLFG] ERROR: RDNA 3 GPU detected but local 'rdna3_island.bin' not found; declining MLFG 4.0.2 (fallback to FSR 3.1.6)\n");
             return 4; // FFX_API_RETURN_NO_PROVIDER -> graceful fallback to FSR 3.1.6!
         }
         enableAmdExtIntrinsics(dev);
     } else {
         enableAmdExtIntrinsics(dev);
-        logMsg("[RDNA3-MLFG] RDNA 4 NATIVE mode: zero shader emulation, zero buffer expansion -> pure MFG (DFG/2x/3x/4x) layer active!\n");
+        logMsg("[RDNA-MLFG] RDNA 4 NATIVE mode: zero shader emulation, zero buffer expansion -> pure MFG (DFG/2x/3x/4x) layer active!\n");
     }
 
     g_lastScratchRes = nullptr;
@@ -1350,7 +1350,7 @@ ffxReturnCode_t ffxCreateContext(ffxContext* context, ffxApiHeader* desc, const 
     const char* pathLabel = (g_gpuPath == GpuPath::RDNA4_NATIVE) ? "RDNA4_NATIVE" : (g_gpuPath == GpuPath::RDNA3_FP16 ? "RDNA3_FP16" : "RDNA2_SWM");
     mfg::setTeleBackendPath(pathLabel);
     mfg::onTeleDeviceBound(dev);
-    logMsg("[RDNA3-MLFG] ffxCreateContext rc=%u ctx=%p path=%s replacedPSOs=%d initDef=%p initUp=%p\n",
+    logMsg("[RDNA-MLFG] ffxCreateContext rc=%u ctx=%p path=%s replacedPSOs=%d initDef=%p initUp=%p\n",
         rc, context ? *context : nullptr, pathLabel,
         g_replacedPsoCount, g_lastInitDefRes, g_lastInitUpRes);
 
@@ -1367,10 +1367,10 @@ ffxReturnCode_t ffxCreateContext(ffxContext* context, ffxApiHeader* desc, const 
             // Zero any trailing padding bytes
             memset((uint8_t*)(dstFp16 + INIT_FP8_LEN), 0, (size_t)(EXTRA_INIT_SIZE - INIT_FP8_LEN * 2));
             g_lastInitUpRes->Unmap(0, nullptr);
-            logMsg("[RDNA3-MLFG] Unpacked %llu FP8 E4M3FN weights -> %llu B FP16 at InitializerBuffer+%llu\n",
+            logMsg("[RDNA-MLFG] Unpacked %llu FP8 E4M3FN weights -> %llu B FP16 at InitializerBuffer+%llu\n",
                 (unsigned long long)INIT_FP8_LEN, (unsigned long long)(INIT_FP8_LEN * 2), (unsigned long long)ORIG_INIT_SIZE);
         } else {
-            logMsg("[RDNA3-MLFG] ERROR: Failed to Map InitializerBuffer upload staging hr=0x%08lX\n", hr);
+            logMsg("[RDNA-MLFG] ERROR: Failed to Map InitializerBuffer upload staging hr=0x%08lX\n", hr);
         }
         ContextState cs;
         cs.initDef = g_lastInitDefRes;
@@ -1456,7 +1456,7 @@ ffxReturnCode_t ffxConfigure(ffxContext* context, const ffxApiHeader* desc) {
         uint32_t origFlags = *(const uint32_t*)(raw + 112);
         if (g_cfgLogCount < 8) {
             g_cfgLogCount++;
-            logMsg("[RDNA3-MLFG] ffxConfigure FG: enabled=%d allowAsync=%d flags=0x%X presentCb=%p hudless=%p onlyGen=%d forceSync=%d\n",
+            logMsg("[RDNA-MLFG] ffxConfigure FG: enabled=%d allowAsync=%d flags=0x%X presentCb=%p hudless=%p onlyGen=%d forceSync=%d\n",
                 fgEn ? 1 : 0, asyncW ? 1 : 0, origFlags, pCb, hudRes, onlyGen ? 1 : 0, forceSync);
         }
         bool modAsync = (forceSync == 1 && asyncW);
@@ -1505,15 +1505,15 @@ ffxReturnCode_t ffxQuery(ffxContext* context, ffxApiHeader* desc) {
             uint64_t* pCount = *(uint64_t* const*)((const uint8_t*)desc + 32);
             const uint64_t* pIds = *(const uint64_t* const*)((const uint8_t*)desc + 40);
             uint64_t cnt = pCount ? *pCount : 0;
-            logMsg("[RDNA3-MLFG] ffxQuery GetVersions: createType=0x%llX dev=%p rc=%u count=%llu\n",
+            logMsg("[RDNA-MLFG] ffxQuery GetVersions: createType=0x%llX dev=%p rc=%u count=%llu\n",
                 (unsigned long long)createType, qDev, rc, (unsigned long long)cnt);
             if (pIds && cnt > 0 && cnt <= 8) {
                 for (uint64_t i = 0; i < cnt; ++i) {
-                    logMsg("[RDNA3-MLFG]   version[%llu] = 0x%016llX\n", (unsigned long long)i, (unsigned long long)pIds[i]);
+                    logMsg("[RDNA-MLFG]   version[%llu] = 0x%016llX\n", (unsigned long long)i, (unsigned long long)pIds[i]);
                 }
             }
         } else {
-            logMsg("[RDNA3-MLFG] ffxQuery rc=%u\n", rc);
+            logMsg("[RDNA-MLFG] ffxQuery rc=%u\n", rc);
         }
     }
     return rc;
@@ -1601,7 +1601,7 @@ ffxReturnCode_t ffxDispatch(ffxContext* context, const ffxApiHeader* desc) {
                         int prev = g_pendingTailUploads.fetch_sub(1, std::memory_order_acq_rel);
                         if (prev <= 0) g_pendingTailUploads.store(0, std::memory_order_release);
                         if (!g_didExpandCopy) {
-                            logMsg("[RDNA3-MLFG] WARNING: CopyBufferRegion not observed after 16 dispatches; disabling hook for zero-overhead pacing\n");
+                            logMsg("[RDNA-MLFG] WARNING: CopyBufferRegion not observed after 16 dispatches; disabling hook for zero-overhead pacing\n");
                         }
                     }
                 }
