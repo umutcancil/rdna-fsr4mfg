@@ -1,0 +1,74 @@
+name: CI Build & Audit
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build-and-audit:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Locate MinGW-w64 (g++ / windres) & download Microsoft DXC
+        shell: pwsh
+        run: |
+          $mingwCandidates = @(
+            "C:\mingw64\bin",
+            "C:\msys64\mingw64\bin",
+            "C:\ProgramData\mingw64\mingw64\bin",
+            "C:\Strawberry\c\bin"
+          )
+          $mingwBin = ""
+          foreach ($dir in $mingwCandidates) {
+            if ((Test-Path "$dir\g++.exe") -and (Test-Path "$dir\windres.exe")) {
+              $mingwBin = $dir
+              break
+            }
+          }
+          if (!$mingwBin) {
+            $g = Get-Command g++.exe -ErrorAction SilentlyContinue
+            if ($g) { $mingwBin = Split-Path $g.Source -Parent }
+          }
+          if (!$mingwBin) { throw "MinGW-w64 g++/windres not found on runner." }
+          Write-Host "Using MinGW-w64: $mingwBin"
+          "MINGW_BIN=$mingwBin" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+          $dxcDir = "$env:RUNNER_TEMP\dxc"
+          $dxcZip = "$env:RUNNER_TEMP\dxc.zip"
+          Invoke-WebRequest -Uri "https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.8.2502/dxc_2025_02_20.zip" -OutFile $dxcZip -UseBasicParsing
+          Expand-Archive -Path $dxcZip -DestinationPath $dxcDir -Force
+          $dxcExe = "$dxcDir\bin\x64\dxc.exe"
+          if (!(Test-Path $dxcExe)) { throw "dxc.exe not found in downloaded archive." }
+          Write-Host "Using DXC: $dxcExe"
+          "DXC_PATH=$dxcExe" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Build zero-derived-shader wrapper DLL & local setup tools
+        shell: pwsh
+        run: |
+          .\scripts\build.ps1 -DxcPath "$env:DXC_PATH" -MingwBin "$env:MINGW_BIN"
+
+      - name: Compile DX12 SwapChain verification harness
+        shell: pwsh
+        run: |
+          $env:PATH = "$env:MINGW_BIN;" + $env:PATH
+          g++ -O2 -std=c++17 -Isrc -Ibuild\generated -Ithird_party\ffx_sdk tests\test_mfg_swapchain.cpp -ld3d12 -ldxgi -luser32 -lgdi32 -ladvapi32 -static -static-libgcc -static-libstdc++ -o build\test_mfg_swapchain.exe
+
+      - name: Audit binary DLL imports (zero MinGW/pthread runtime dependencies)
+        shell: pwsh
+        run: |
+          $objdump = Join-Path $env:MINGW_BIN "objdump.exe"
+          $bins = @((Get-Item "dist\amd_fidelityfx_framegeneration_dx12.dll")) + @(Get-ChildItem "dist\tools_bin\*.exe") + @((Get-Item "build\test_mfg_swapchain.exe"))
+          foreach ($b in $bins) {
+            $deps = (& $objdump -p $b.FullName | Select-String "DLL Name:") -replace '^\s*DLL Name:\s*', '' | ForEach-Object { $_.Trim() }
+            Write-Host ("{0,-42} -> {1}" -f $b.Name, ($deps -join ", "))
+            foreach ($d in $deps) {
+              if ($d -match "(?i)winpthread|libstdc|libgcc|msys-|cygwin") {
+                throw "Forbidden MinGW runtime DLL dependency in $($b.Name): $d"
+              }
+            }
+          }

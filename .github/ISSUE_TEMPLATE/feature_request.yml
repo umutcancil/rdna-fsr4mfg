@@ -1,0 +1,28 @@
+name: Feature Request
+description: Suggest an improvement, new capability, or documentation update
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Feature Summary
+      description: A clear and concise description of what you would like to add or improve.
+    validations:
+      required: true
+
+  - type: textarea
+    id: use_case
+    attributes:
+      label: Use Case & Benefit
+      description: Why is this useful (e.g., specific GPU architecture, DX12 game path, overlay UX, or pacer behavior)?
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Policy Alignment
+      options:
+        - label: This feature does not require redistributing proprietary AMD binaries or derived DXIL shader blobs.
+          required: true

@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Installation Guide (English)
+    url: https://github.com/umutcancil/rdna-fsr4mfg/blob/main/README.md#quick-installation-players--no-compiler-required
+    about: Step-by-step setup for RDNA 4, RDNA 3/3.5, and RDNA 2.
+  - name: Kurulum Rehberi (Türkçe)
+    url: https://github.com/umutcancil/rdna-fsr4mfg/blob/main/docs/INSTALL_TR.md
+    about: Türkçe kurulum, RDNA2/RDNA3/RDNA4 kullanım ve sorun giderme rehberi.

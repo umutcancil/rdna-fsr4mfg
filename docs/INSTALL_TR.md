@@ -82,7 +82,7 @@ Dağıtılabilir ince DLL'i ve `tools_bin\` araçlarını derlemek için **hiçb
 powershell -ExecutionPolicy Bypass -File .\scripts\build.ps1
 ```
 
-Canlı `720p` DX12 SwapChain (`2× / 3× / 4×`) testlerini de çalıştırmak için kendi resmi AMD FSR 4.0.2 DLL yolunuzu ekleyebilirsiniz:
+Canlı `720p` DX12 SwapChain (`DFG / 2×–6×`) testlerini de çalıştırmak için kendi resmi AMD FSR 4.0.2 DLL yolunuzu ekleyebilirsiniz:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\scripts\build.ps1 `

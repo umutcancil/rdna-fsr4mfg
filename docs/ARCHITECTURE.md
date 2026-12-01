@@ -11,7 +11,7 @@ AMD RDNA 4 (`RX 9060 / 9070 / 9070 XT`) natively supports `16×16×16` OCP FP8 E
 - When **`GpuPath::RDNA4_NATIVE`** is detected:
   - **Zero Emulation & Zero Shader Packs**: Skips `rdna3_island.bin` / `rdna2_shaders.bin` loading, skips `ScratchBuffer` / `InitializerBuffer` expansion, skips FP8→FP16 weight conversion and `CopyBufferRegion` hooking, and runs **100% unmodified native AMD FP8 shaders** (`replacedPSOs = 0`), including native `>4K` (`mlfi_8k`)!
   - **Intrinsics Preservation**: Explicitly invokes `IAmdExtD3DShaderIntrinsics::Enable()` so AMD's native FP8 WMMA PSOs compile identically to stock FSR 4.0.2.
-  - **MFG-Only Hook**: Hooks only `ID3D12Device::CreateComputePipelineState` (`vt[11]`) to clone `mlfi_4k_pass190` into the 4 parametric `t ∈ {0.25, 0.333, 0.667, 0.75}` blend PSOs (which read only the native 5-channel FP16 blend mask inside the first `6.2 MB` of `ScratchBuffer`), enabling full `DFG / 2× / 3× / 4×`, uniform `1/N` pacing, Anti-Lag 2 interop, and the `[Home]` overlay on RDNA 4 with zero MLFG overhead.
+  - **MFG-Only Hook**: Hooks only `ID3D12Device::CreateComputePipelineState` (`vt[11]`) to clone `mlfi_4k_pass190` into the **11 parametric `t ∈ {1/6, 1/5, 1/4, 1/3, 2/5, 1/2, 3/5, 2/3, 3/4, 4/5, 5/6}`** blend PSOs (which read only the native 5-channel FP16 blend mask inside the first `6.2 MB` of `ScratchBuffer`), enabling full `DFG / 2× / 3× / 4× / 5× / 6×`, uniform `1/N` pacing, Anti-Lag 2 interop, and the `[Home]` overlay on RDNA 4 with zero MLFG overhead.
 
 ---
 
@@ -45,26 +45,26 @@ RDNA 2 (RX 6000) lacks hardware WMMA instructions altogether.
 
 ---
 
-## 3. Multi-Frame Generation (`2× / 3× / 4×`) Engine (`src/mfg_swapchain.h`)
+## 3. Multi-Frame Generation (`DFG / 2×–6×`) Engine (`src/mfg_swapchain.h`)
 
 ### Parametric `pass190(t)` Optical-Flow Synthesis
 FSR 4.0.2 computes dense bidirectional optical flow (`rw_output_flow_0to05`, `rw_output_flow_1to05`), game motion-vector splats, and 5-channel occlusion/blending masks once per base frame (`pass0..189`), then synthesizes the midpoint frame in `pass190`.
 
-- `tools/gen_mfg_pass190.cpp` compiles 5 parametric HLSL variants of `pass190` parameterized by `TARGET_T ∈ {0.25, 0.333, 0.50, 0.667, 0.75}`:
+- `tools/gen_mfg_pass190.cpp` compiles **11 parametric HLSL variants** of `pass190` (`t ∈ {1/6, 1/5, 1/4, 1/3, 2/5, 1/2, 3/5, 2/3, 3/4, 4/5, 5/6}`) covering fixed `2×..6×` and **Dynamic MFG (`DFG`)**:
   - **`2×`**: Native AMD `pass190` (`t = 0.50`) — zero extra dispatches.
-  - **`3×`**: Dispatches `t = 0.333` (`G0`) and `t = 0.667` (`G1`).
-  - **`4×`**: Dispatches `t = 0.25` (`G0`), `t = 0.50` (`G1`), and `t = 0.75` (`G2`).
+  - **`3×`**: Dispatches `t = 1/3` (`G0`) and `t = 2/3` (`G1`).
+  - **`4×`**: Dispatches `t = 1/4` (`G0`), `t = 1/2` (`G1`), and `t = 3/4` (`G2`).
+  - **`5×`**: Dispatches `t = 1/5` (`G0`), `2/5` (`G1`), `3/5` (`G2`), and `4/5` (`G3`).
+  - **`6×`**: Dispatches `t = 1/6` (`G0`), `1/3` (`G1`), `1/2` (`G2`), `2/3` (`G3`), and `5/6` (`G4`).
 - Uses wave-friendly 4-tap discontinuity detection: >95% of pixels execute a 5-sample fast path (`~0.20 ms` @ 1440p), while motion boundaries execute fixed-point photometric occlusion resolution.
 
-### Uniform `1/N` AMD Pacer Hook Across All 5 SwapChain Copies
+### Uniform `1/N` Early-G0 + Absolute-Deadline Pacer Across All 5 SwapChain Copies
 Binary analysis of FSR 4.0.2 revealed **5 compiled copies** of `FrameInterpolationSwapChainDX12`'s pacer thread (`RVA 0x00D117`, `0x00F836`, `0x00FE26`, `0x0103D7`, `0x0FF3F6`).
 - `installAmdPacerHook()` patches all 5/5 copies with a shared executable trampoline that:
-  1. Splits `delay[0]` (real → `G0`) and `delay[1]` (`G0` → next real) dynamically according to `N`:
-     - `2×`: `1/2` + `1/2`
-     - `3×`: `1/3` + `2/3` (leaving exact `2/3` budget for `G0 → G1 → R`)
-     - `4×`: `1/4` + `3/4` (leaving exact `3/4` budget for `G0 → G1 → G2 → R`)
-  2. Performs a **zero-stall instant 10-frame ring reset** (`ringIdx=0, sampleCount=0`) whenever the multiplier changes live, eliminating post-switch pacing oscillation.
-- Real SwapChain buffers are upgraded to `MIN_REAL_SWAPCHAIN_BUFFERS = 8` (`MaxFrameLatency = 8`) with a `32`-slot async blit command-allocator ring to guarantee zero GPU queue stalls during `4×` bursts.
+  1. Splits `delay[0]` (real → `G0`) and `delay[1]` (`G0` → next real) dynamically as `1/N` + `(N-1)/N` across `2×–6×` (keeping equal `1/N` spacing between `R → G0 → ... → G_{N-2} → R`).
+  2. Uses **Early-G0 + Absolute-Deadline pacing** so `G0` returns promptly (~0.1 ms), allowing Game Frame `N+1` and AMD's presenter thread to overlap cleanly without GPU utilization drops on RDNA 2 (`3×–6×`), while preserving `~0.00 ms` jitter via lazy `savedRealTex` snapshots.
+  3. Performs a **zero-stall instant 10-frame ring reset** (`ringIdx=0, sampleCount=0`) whenever the multiplier changes live, eliminating post-switch pacing oscillation.
+- Real SwapChain buffers are upgraded to `MIN_REAL_SWAPCHAIN_BUFFERS = 12` (`MaxFrameLatency = 12`) with a `CMD_RING_SLOTS = 48` async blit command-allocator ring to guarantee zero GPU queue stalls during `5×`/`6×` bursts.
 
 ### AMD Anti-Lag 2 `INTERPOLATED (0x0C)` Protocol
 Games integrating AMD Anti-Lag 2 (`amd_ags_x64.dll`) track frame balance on the SwapChain via PrivateData GUID `{5083AE5B-8070-4FCA-8EE5-3582DD367D13}`.

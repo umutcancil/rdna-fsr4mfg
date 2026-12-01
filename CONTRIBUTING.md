@@ -19,5 +19,5 @@ To keep this project legally safe and source-only:
        -RunTests
    ```
    For fast C++-only iterations after shaders are generated, pass `-SkipShaders -RunTests`.
-3. Verify zero compiler errors and clean `2× / 3× / 4×` + `ResizeBuffers` passes (`devRem=0x00000000`).
-4. Ensure `git status` contains no binaries, logs, or personal paths before opening a Pull Request.
+3. Verify zero compiler errors, zero MinGW/pthread runtime DLLs (`objdump -p`), and clean DX12 SwapChain + `ResizeBuffers` passes (`devRem=0x00000000`).
+4. Ensure `git status` contains no binaries, logs, or personal paths before opening a Pull Request using [`.github/PULL_REQUEST_TEMPLATE.md`](.github/PULL_REQUEST_TEMPLATE.md).

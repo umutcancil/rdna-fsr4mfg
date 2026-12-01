@@ -1,0 +1,67 @@
+name: RDNA 4 Native FP8 Test Report
+description: Share test results from an AMD RX 9060 / 9070 / 9070 XT GPU (help verify Native FP8 + MFG!)
+title: "[RDNA 4 Test]: "
+labels: ["rdna4", "community-testing"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for helping test **RDNA 4 Native FP8 (MFG-Only)**! Please run the game with `[Home]` open and attach a **`COLLECT LOG [ENTER]`** snapshot if possible.
+
+  - type: dropdown
+    id: gpu
+    attributes:
+      label: GPU Model
+      options:
+        - Radeon RX 9070 XT
+        - Radeon RX 9070
+        - Radeon RX 9060 XT
+        - Radeon RX 9060
+        - Other RDNA 4 GPU
+    validations:
+      required: true
+
+  - type: input
+    id: driver
+    attributes:
+      label: AMD Adrenalin Driver & Windows Version
+      placeholder: "e.g., Adrenalin 25.x / Windows 11 24H2"
+    validations:
+      required: true
+
+  - type: input
+    id: game
+    attributes:
+      label: Game & Multiplier Tested
+      placeholder: "e.g., Cyberpunk 2077 (DFG / 2x / 3x / 4x / 5x / 6x)"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: overlay_header
+    attributes:
+      label: Top-Right [Home] Overlay Mode Indicator
+      description: What did the top-right header show next to RDNA MLFG 4.0.2?
+      options:
+        - RDNA4 MODE (NATIVE FP8)
+        - RDNA3 MODE (FP16) (wrong path!)
+        - RDNA2 MODE (SW-WMMA) (wrong path!)
+        - Overlay did not appear
+    validations:
+      required: true
+
+  - type: textarea
+    id: results
+    attributes:
+      label: Behavior, Frame Pacing & Observations
+      description: Did 2x-6x and DFG pace smoothly? Any crashes, stutters, or visual artifacts?
+    validations:
+      required: true
+
+  - type: textarea
+    id: log_snapshot
+    attributes:
+      label: Log Snapshot (Home -> COLLECT LOG [ENTER])
+      description: Attach or paste `mlfg_log_YYYYMMDD_HHMMSS.txt` (user paths are automatically sanitized as `%USERPROFILE%`).
+    validations:
+      required: false

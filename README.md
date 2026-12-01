@@ -1,5 +1,10 @@
 # RDNA MLFG + Multi-Frame Generation (FSR 4.0.2 on RDNA 4, RDNA 3/3.5 & RDNA 2)
 
+[![Latest Release](https://img.shields.io/github/v/release/umutcancil/rdna-fsr4mfg?label=Release&color=c266fa)](https://github.com/umutcancil/rdna-fsr4mfg/releases/latest)
+[![CI Build & Audit](https://github.com/umutcancil/rdna-fsr4mfg/actions/workflows/ci.yml/badge.svg)](https://github.com/umutcancil/rdna-fsr4mfg/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20DX12-0078D6)](README.md)
+
 An open-source DirectX 12 runtime wrapper, local shader transpilation pipeline, and **Multi-Frame Generation (`DFG / 2× / 3× / 4× / 5× / 6×`)** engine for **AMD FidelityFX™ FSR 4.0.2 Machine-Learning Frame Generation (MLFG)** across **AMD RDNA 4** (100% Native FP8 WMMA — zero emulation, MFG-only!), **AMD RDNA 3 / 3.5** (Hardware FP16 WMMA — RX 7000, ROG Ally 780M, 890M, 8060S), and **AMD RDNA 2** (Pure SM 6.6 Software-WMMA — RX 6000) — with an in-game DX12 compute overlay (`Home`), uniform `1/N` frame pacing, and **AMD Anti-Lag 2** compatibility, **without requiring OptiScaler**.
 
 > [!CAUTION]
@@ -107,7 +112,7 @@ Building the distributable `amd_fidelityfx_framegeneration_dx12.dll` and `tools_
 powershell -ExecutionPolicy Bypass -File .\scripts\build.ps1
 ```
 
-To also run the end-to-end 720p live DX12 SwapChain verification suite (`2× / 3× / 4×` + `ResizeBuffers`), pass your local official AMD FSR 4.0.2 DLL:
+To also run the end-to-end 720p live DX12 SwapChain verification suite (`DFG / 2×–6×` + `ResizeBuffers`), pass your local official AMD FSR 4.0.2 DLL:
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\scripts\build.ps1 `
     -OrigDll "C:\path\to\official\amd_fidelityfx_framegeneration_dx12.dll" `
