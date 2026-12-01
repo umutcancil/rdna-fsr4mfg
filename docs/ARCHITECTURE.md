@@ -62,7 +62,7 @@ FSR 4.0.2 computes dense bidirectional optical flow (`rw_output_flow_0to05`, `rw
 Binary analysis of FSR 4.0.2 revealed **5 compiled copies** of `FrameInterpolationSwapChainDX12`'s pacer thread (`RVA 0x00D117`, `0x00F836`, `0x00FE26`, `0x0103D7`, `0x0FF3F6`).
 - `installAmdPacerHook()` patches all 5/5 copies with a shared executable trampoline that:
   1. Splits `delay[0]` (real → `G0`) and `delay[1]` (`G0` → next real) dynamically as `1/N` + `(N-1)/N` across `2×–6×` (keeping equal `1/N` spacing between `R → G0 → ... → G_{N-2} → R`).
-  2. Uses **Early-G0 + Absolute-Deadline pacing** so `G0` returns promptly (~0.1 ms), allowing Game Frame `N+1` and AMD's presenter thread to overlap cleanly without GPU utilization drops on RDNA 2 (`3×–6×`), while preserving `~0.00 ms` jitter via lazy `savedRealTex` snapshots.
+  2. Uses **Early-G0 + Absolute-Deadline pacing** so `G0` returns promptly (~0.1 ms), allowing Game Frame `N+1` and AMD's presenter thread to overlap cleanly without GPU utilization drops on RDNA 2 (`3×–6×`), while maintaining low sub-frame jitter (`0.03 ms` measured in VRR-capped `4×` on RX 7800 XT) via lazy `savedRealTex` snapshots.
   3. Performs a **zero-stall instant 10-frame ring reset** (`ringIdx=0, sampleCount=0`) whenever the multiplier changes live, eliminating post-switch pacing oscillation.
 - Real SwapChain buffers are upgraded to `MIN_REAL_SWAPCHAIN_BUFFERS = 12` (`MaxFrameLatency = 12`) with a `CMD_RING_SLOTS = 48` async blit command-allocator ring to guarantee zero GPU queue stalls during `5×`/`6×` bursts.
 
