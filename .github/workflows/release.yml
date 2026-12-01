@@ -136,9 +136,9 @@ jobs:
           $zipHash  $zipName
           $dllHash  amd_fidelityfx_framegeneration_dx12.dll
           ``````
-          - **VirusTotal (`$zipName`)**: https://www.virustotal.com/gui/file/$zipHash
-          - **VirusTotal (`amd_fidelityfx_framegeneration_dx12.dll`)**: https://www.virustotal.com/gui/file/$dllHash
-          *(Note: VirusTotal hash links activate after first submission or automatically when `VT_API_KEY` secret is configured.)*
+          - **VirusTotal (``$zipName``)**: https://www.virustotal.com/gui/file/$zipHash
+          - **VirusTotal (``amd_fidelityfx_framegeneration_dx12.dll``)**: https://www.virustotal.com/gui/file/$dllHash
+          *(Automatically submitted during release build via ``VT_API_KEY``.)*
           "@
           Set-Content "dist\RELEASE_NOTES.md" $notes
           "ZIP_PATH=$zipPath" | Out-File -FilePath $env:GITHUB_ENV -Append
