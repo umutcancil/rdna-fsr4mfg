@@ -103,3 +103,20 @@ Modeled from measured RX 7800 XT 1440p steady-state FG GPU costs (`FSR 3.1.6 ~1.
 1. **Performance Gap Between FSR 4.0.2 and FSR 3.1.6 on RDNA 3 Is Small:** At steady-state 1440p boost on RX 7800 XT, optimized FSR 4.0.2 MLFG (`1.89–2.01 ms`) costs only **`~0.5–0.9 ms` more GPU time** than FSR 3.1.6 Optical Flow (`~8%` lower uncapped peak FPS, `~2 ms` extra latency) while delivering neural ML frame reconstruction.
 2. **Why 99% GPU Load Causes Pacing Jitter (Both FSR 4.0.2 and FSR 3.1.6):** Under 99% GPU saturation, Async Compute FG overlaps with the Direct render queue (`FG Queue Time` stretches from `~2.0 ms` isolated to `10.98 ms` concurrent), causing `8.02 ms` P95 jitter spikes in FSR 4.0.2 and `18.06 ms` spikes in FSR 3.1.6.
 3. **Why `Async=ON` + `TargetBaseFps` Beats `ForceSync`:** Leaving Async Compute enabled while capping base FPS **`~10%` below uncapped average** (`~85–88%` GPU utilization) preserves Async overlap while giving the GPU headroom to absorb scene spikes — boosting FSR 4.0.2 **1% Low by `+26.7%` (`89.8 → 113.8 FPS`)**, reducing average jitter by **`4.2×` (`2.15 → 0.51 ms`)**, and eliminating stutters (`0 / 0`) without the `-20%` peak FPS penalty or `+4 ms` serial latency penalty of `ForceSync`.
+
+---
+
+## 7. Input Latency (Hardware Measurement Template — Anti-Lag 2 ON vs. OFF)
+
+> Real click-to-photon hardware input latency measurements (`2× / 3× / 4×` with Anti-Lag 2 toggled) have **not** yet been formally captured. Rows below are intentionally left blank (`TODO`) until measured with hardware instrumentation (e.g., PresentMon PCL / AMD FLM / LDAT).
+
+| Mode | Anti-Lag 2 | Measurement Method | Tool | Result (ms) |
+| :--- | :---: | :--- | :--- | :---: |
+| `FG OFF` (Baseline) | OFF | `TODO` | `TODO` | `TODO` |
+| `FG OFF` (Baseline) | ON | `TODO` | `TODO` | `TODO` |
+| `2×` | OFF | `TODO` | `TODO` | `TODO` |
+| `2×` | ON | `TODO` | `TODO` | `TODO` |
+| `3×` | OFF | `TODO` | `TODO` | `TODO` |
+| `3×` | ON | `TODO` | `TODO` | `TODO` |
+| `4×` | OFF | `TODO` | `TODO` | `TODO` |
+| `4×` | ON | `TODO` | `TODO` | `TODO` |

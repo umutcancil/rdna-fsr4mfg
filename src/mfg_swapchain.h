@@ -1,12 +1,12 @@
 #pragma once
-// Multi-Frame Generation (2x / 3x / 4x) SwapChain & Synthesis Engine (Lock-Step FIFO + Zero-Stall Ring)
+// Multi-Frame Generation (DFG / 2x-6x) SwapChain & Synthesis Engine (Lock-Step FIFO + Zero-Stall Ring)
 // Key Guarantees:
 //   1. Strict FIFO phase lock between ffxSC->Present() and realSC->Present(): NEVER swaps Generated vs Real frames
-//      even under mid-frame 2x/3x/4x switching or deep GPU pipelining!
-//   2. 4-slot GPU texture ring (extraRing[4][2]) so Game Thread ffxDispatch(N) NEVER overwrites textures being read
+//      even under mid-frame 2x-6x / DFG switching or deep GPU pipelining!
+//   2. 6-slot GPU texture ring (extraRing[6][4]) so Game Thread ffxDispatch(N) NEVER overwrites textures being read
 //      by Present Thread for frame N-1!
-//   3. 8-slot CommandAllocator ring on presentQueue: ZERO synchronous CPU<->GPU stalls during Present!
-//   4. Base frame time measured strictly on Game Thread (ffxSC->Present) so 3x/4x pacing can NEVER enter a feedback spiral!
+//   3. 48-slot CommandAllocator ring on presentQueue: ZERO synchronous CPU<->GPU stalls during Present!
+//   4. Base frame time measured strictly on Game Thread (ffxSC->Present) so 3x-6x pacing can NEVER enter a feedback spiral!
 
 #include <windows.h>
 #include <d3d12.h>
@@ -466,9 +466,9 @@ static void pollGpuUtil(int64_t nowQpc) {
 // Called directly from ANY of the 5 AMD Interpolation Thread pacer copies once per base frame!
 // Guarantees:
 //   1. True uniform 1/N frame spacing:
-//        2x: delay[0]=1/2, delay[1]=1/2 (100% stock AMD)
-//        3x: delay[0]=1/3, delay[1]=2/3 -> R->G0 = 1/3, G0->G1 = 1/3, G1->R = 1/3 (ZERO sawtooth jitter!)
-//        4x: delay[0]=1/4, delay[1]=3/4 -> R->G0 = 1/4, G0->G1 = 1/4, G1->G2 = 1/4, G2->R = 1/4 (NEVER exceeds 240 Hz!)
+//        2x:   delay[0]=1/2, delay[1]=1/2 (100% stock AMD)
+//        3x:   delay[0]=1/3, delay[1]=2/3 -> R->G0->G1->R spaced 1/3 each
+//        4x-6x: delay[0]=1/N, delay[1]=(N-1)/N -> equal 1/N spacing across R->G0..G_{N-2}->R
 //   2. Zero-stall, zero-FIFO-wipe instant reset of AMD's 10-frame rolling-average ring when recovering from a lock/hitch!
 static uint32_t handleAmdPacerHookImpl(
     int64_t   halfDelta,

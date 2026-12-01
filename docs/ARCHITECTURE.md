@@ -21,17 +21,18 @@ AMD FSR 4.0.2 MLFG targets RDNA 4's native FP8 Wave Matrix Multiply-Accumulate (
 
 ### Runtime Hooks (`src/wrapper.cpp`)
 1. **Hardware & OS Gate Unlock**:
-   - Patches the RDNA 4 capability gate (`RVA 0x1060B0`) and the Windows 11-only build check (`RVA 0xF3051`) in-memory after loading the user's official `amd_fidelityfx_framegeneration_dx12_orig.dll`.
+   - Patches the RDNA 4 capability gate (`RVA 0x1060B0`) and the Windows 11-only build check (`RVA 0xF3051`) in-memory after verifying and loading the user's official `amd_fidelityfx_framegeneration_dx12_orig.dll` (using `bcrypt.dll` SHA-256 verification and global `fsr402_core.dll` upgrade support for FSR `3.1.x` / `4.0.1` titles).
+   - Intercepts all DX12 SwapChain paths (`WRAP_DX12` e.g. Cyberpunk 2077, `NEW_DX12`, `FOR_HWND_DX12`), monolithic `amd_fidelityfx_dx12.dll` setups, and enforces a safe `>4K` fallback guard when `AllowAbove4K=0`.
    - Calls `IAmdExtD3DShaderIntrinsics::Enable()` and detects RDNA 4 vs RDNA 3/3.5 vs RDNA 2 dynamically via `IAmdExtD3DDevice8`.
 2. **Lossless OCP FP8 E4M3FN → IEEE 754 FP16 Shadow Buffers**:
    - Intercepts `ID3D12Device::CreateCommittedResource` to expand:
      - `InitializerBuffer` (`10.65 MB → 11.18 MB`, appending `+512 KB` for FP16 weights).
      - `ScratchBuffer` (`58.39 MB → 91.95 MB`, appending a `+32 MB` FP16 shadow island covering up to full `3840×2160` 4K).
-   - Converts the `262,016 B` FP8 weight tail (`[10,385,664 .. 10,647,680)`) bit-exactly into IEEE 754 FP16 (including subnormal normalization) and uploads it on first dispatch.
+   - Converts the `262,016 B` FP8 weight tail (`[10,385,664 .. 10,647,680)`) into IEEE 754 FP16 (including subnormal normalization) and uploads it on first dispatch.
 3. **Shader Pipeline (`tools/`)**:
-   - `transpile_fp8_island.cpp`: Reconstructs structured control flow from DXIL disassembly and rewrites all 31 FP8 island passes to FP16 WMMA operating on the shadow region.
+   - `transpile_fp8_island.cpp`: Reconstructs structured control flow from DXIL disassembly and rewrites all 31 FP8 island passes (`pass156..186`) to FP16 WMMA operating on the shadow region.
    - `gen_rdna3_wmma.cpp`: Replaces **45** hottest convolution, ResBlock, upsample, and 5-channel softmax passes with hand-written zero-`alloca`, multi-wave/split-K RDNA 3 HW-WMMA HLSL kernels.
-   - `gen_rdna3_fasternet.cpp`: Emits Multi-Wave LDS-pipelined, Zero-Duplicate-Residual fused FasterNet kernels (`13` passes) eliminating intermediate scratch round-trips.
+   - `gen_rdna3_fasternet.cpp`: Emits Multi-Wave LDS-pipelined, Zero-Duplicate-Residual fused FasterNet kernels (`13` passes), bringing 1440p RDNA 3 MLFG GPU compute cost down to `~1.38–1.40 ms` on RX 7800 XT.
 
 ---
 
@@ -39,9 +40,9 @@ AMD FSR 4.0.2 MLFG targets RDNA 4's native FP8 Wave Matrix Multiply-Accumulate (
 
 RDNA 2 (RX 6000) lacks hardware WMMA instructions altogether.
 - `transpile_rdna2_swm.cpp` lowers all 78 WMMA passes from DXIL into standard Shader Model 6.6 HLSL using `WaveReadLaneAt` / `dot2add`.
-- `patch_rdna2_fast_swm.cpp` optimizes the weight loads to eliminate `bpermute` overhead on matrix A.
+- `patch_rdna2_fast_swm.cpp` optimizes the weight loads to eliminate `bpermute` overhead on matrix A (`1.43×` faster dispatch pipeline in `v1.4.5+`).
 - `gen_rdna2_conv.cpp` and `gen_rdna2_fasternet.cpp` replace the hottest 40 passes with 32-wide scalar-SMEM `dot2add` and compact I-cache-friendly fused kernels.
-- `pack_rdna2.cpp` packs all 93 shaders (`78` SWM + `15` odd FP16 island passes) using native Windows `ntdll!RtlCompressBuffer` (`XPRESS_HUFF`) into an external local file `rdna2_shaders.bin` (`~2.2 MB` compressed), while `pack_island.cpp` packs the 31 RDNA 3 FP16 island passes into `rdna3_island.bin` (`~1.2 MB` compressed). Both packs are generated locally on the user's PC via `setup_shaders.bat` and loaded from the game directory or `%LOCALAPPDATA%\RDNA3-MLFG\` — never embedded in the distributed wrapper DLL.
+- `pack_rdna2.cpp` packs all **93** shaders (`78` SWM + `15` odd FP16 island passes) using native Windows `ntdll!RtlCompressBuffer` (`XPRESS_HUFF`) into an external local file `rdna2_shaders.bin` (`~2.2 MB` compressed), while `pack_island.cpp` packs the 31 RDNA 3 FP16 island passes into `rdna3_island.bin` (`~1.2 MB` compressed). Both packs are generated locally on the user's PC via `setup_shaders.bat` and loaded from the game directory or `%LOCALAPPDATA%\RDNA3-MLFG\` — never embedded in the distributed wrapper DLL.
 
 ---
 
@@ -69,8 +70,8 @@ Binary analysis of FSR 4.0.2 revealed **5 compiled copies** of `FrameInterpolati
 ### AMD Anti-Lag 2 `INTERPOLATED (0x0C)` Protocol
 Games integrating AMD Anti-Lag 2 (`amd_ags_x64.dll`) track frame balance on the SwapChain via PrivateData GUID `{5083AE5B-8070-4FCA-8EE5-3582DD367D13}`.
 - AMD's presenter thread marks `G0` as `INTERPOLATED (0x0C)` before calling `realSC->Present()`.
-- Without tagging our additional `G1` (`3×/4×`) and `G2` (`4×`) presents, Anti-Lag 2 miscounts them as extra REAL frames (`3` REAL presents per `1` `AntiLag2::Update()`), eventually stalling the game thread for `158–198 ms`.
-- `notifyAmdAntiLag2Interpolated()` submits the exact `0xB0`-byte `INTERPOLATED (0x0C)` notification immediately prior to `G1` and `G2`, keeping Anti-Lag 2 balanced `1:1` with real frames.
+- Without tagging our additional interpolated presents (`G1`–`G4` across `3×–6×`), Anti-Lag 2 miscounts them as extra REAL frames (`N` REAL presents per `1` `AntiLag2::Update()`), eventually stalling the game thread.
+- `notifyAmdAntiLag2Interpolated()` submits the exact `0xB0`-byte `INTERPOLATED (0x0C)` notification immediately prior to each extra generated sub-frame (`G1`–`G4`), keeping Anti-Lag 2 balanced `1:1` with real frames.
 
 ---
 
