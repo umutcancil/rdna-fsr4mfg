@@ -61,11 +61,15 @@ Bu proje **AMD RDNA 4** (`RX 9060 / 9070 / 9070 XT` — %100 doğal FP8 WMMA, s�
 
 ---
 
-## 3. Gizlilik ve Telemetri
+## 3. Gizlilik, Telemetri ve VirusTotal Doğrulama
 
 - **Neler ölçülür:** Yalnızca yerel FPS, base/output frametime, jitter, GPU adı ve Vendor/Device ID, GPU kullanım %, VRAM kullanımı/bütçesi, DX12 `ID3D12QueryHeap` MLFG GPU süresi (ms), sürücü/Windows/CPU/RAM bilgisi ve çözünürlük/ekran/oyun grafik ayarı özeti.
-- **Tamamen yerel:** Loglar (`rdna_mlfg.log`), otomatik özet raporlar (`rdna_mlfg_benchmark_report.txt`) ve `[F7]` CSV kayıtları yalnızca yerel diskte kalır; hiçbir veri ağ üzerinden dışarı gönderilmez.
-- **Kapatma seçenekleri (`rdna3_mlfg.ini`):** `Telemetry=0` ile tüm metrik toplama, oturum raporu ve `[F7]` CSV kaydı; `GpuTimestamps=0` ile `ID3D12QueryHeap` / `ResolveQueryData` donanım zaman damgaları tamamen devre dışı bırakılabilir.
+- **Tamamen yerel:** Loglar (`rdna_mlfg.log`), otomatik özet raporlar (`rdna_mlfg_benchmark_report.txt`), `[F7]` CSV kayıtları ve `COLLECT LOG` dosyaları yalnızca yerel diskte kalır; hiçbir veri ağ üzerinden dışarı gönderilmez.
+- **Kapatma seçenekleri (`rdna3_mlfg.ini`):** `Telemetry=0` ile tüm metrik toplama, oturum raporu, `[F7]` CSV kaydı ve `COLLECT LOG`; `GpuTimestamps=0` ile `ID3D12QueryHeap` / `ResolveQueryData` donanım zaman damgaları tamamen devre dışı bırakılabilir.
+- **SHA-256 ve VirusTotal (`v1.5.1.1`):** Release dosyalarını PowerShell'de `Get-FileHash -Algorithm SHA256 .\amd_fidelityfx_framegeneration_dx12.dll` komutuyla doğrulayabilir veya VirusTotal üzerinden kontrol edebilirsiniz:
+  - `rdna-fsr4-mfg-v1.5.1.1-release.zip` (`9092d79ddd20c0e636e6ec53747a8c8dc0f3d6c14367463de131a49640739fe5`): [VirusTotal Raporu](https://www.virustotal.com/gui/file/9092d79ddd20c0e636e6ec53747a8c8dc0f3d6c14367463de131a49640739fe5)
+  - `amd_fidelityfx_framegeneration_dx12.dll` (`40ac3a24ebb56c6c6e844d4ad457edfd29e3839582fc9d6314796584c8ccb99c`): [VirusTotal Raporu](https://www.virustotal.com/gui/file/40ac3a24ebb56c6c6e844d4ad457edfd29e3839582fc9d6314796584c8ccb99c)
+  - *Not:* İmzalanmamış DX12 proxy DLL'leri çalışma zamanı belleği yamaladığı için bazı antivirüs motorlarında sezgisel (heuristic) yanlış pozitif uyarısı verebilir; emin olmak için doğrudan `scripts/build.ps1` ile kaynak koddan derleyebilirsiniz.
 
 ---
 

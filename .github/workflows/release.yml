@@ -131,14 +131,32 @@ jobs:
              - **For each game (or to upgrade an existing install)**: Drag & drop the game folder onto **``install_game.bat``**.
           4. Launch the game, enable FSR Frame Generation, and press **``Home``** for ``DFG / 2× / 3× / 4× / 5× / 6×`` and ``VRR CAP`` (or **``F7``** anytime to record a live benchmark + ``.csv``).
 
-          ## Checksums (SHA-256)
+          ## Checksums (SHA-256) & VirusTotal
           ``````text
           $zipHash  $zipName
           $dllHash  amd_fidelityfx_framegeneration_dx12.dll
           ``````
+          - **VirusTotal (`$zipName`)**: https://www.virustotal.com/gui/file/$zipHash
+          - **VirusTotal (`amd_fidelityfx_framegeneration_dx12.dll`)**: https://www.virustotal.com/gui/file/$dllHash
           "@
           Set-Content "dist\RELEASE_NOTES.md" $notes
           "ZIP_PATH=$zipPath" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Submit release artifacts to VirusTotal (optional VT_API_KEY)
+        if: github.ref_type == 'tag'
+        env:
+          VT_API_KEY: ${{ secrets.VT_API_KEY }}
+        shell: pwsh
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:VT_API_KEY)) {
+            Write-Host "VT_API_KEY secret not set; skipping automatic VirusTotal upload."
+            exit 0
+          }
+          foreach ($f in @($env:ZIP_PATH, "dist\amd_fidelityfx_framegeneration_dx12.dll")) {
+            Write-Host "Uploading $f to VirusTotal API v3..."
+            $resp = & curl.exe -sS -X POST "https://www.virustotal.com/api/v3/files" -H "x-apikey: $env:VT_API_KEY" -F "file=@$f"
+            Write-Host $resp
+          }
 
       - name: Publish GitHub Release
         if: github.ref_type == 'tag'

@@ -171,11 +171,15 @@ Optional flags: `-DxcPath <path>`, `-MingwBin <dir>`, `-SkipShaders`, `-Jobs <N>
 
 ---
 
-## Privacy & Telemetry (Gizlilik ve Telemetri)
+## Privacy, Telemetry & VirusTotal Verification
 
 - **Local metrics collected:** FPS (`Base` / `Out`), frametime, jitter, D3DKMT GPU usage %, optional `ID3D12QueryHeap` MLFG GPU ms, VRAM usage/budget, GPU name and vendor/device ID, backend path, driver/OS/CPU/RAM info, display/render/HDR resolution, and read-only game config summaries.
 - **Zero network calls:** Logs (`rdna_mlfg.log`), benchmark reports (`rdna_mlfg_benchmark_report.txt`), `[F7]` CSVs, and `COLLECT LOG` snapshots (`mlfg_log_*.txt` with `%USERPROFILE%` masked) stay strictly on local storage.
 - **Opt-out in `rdna3_mlfg.ini`:** Set `Telemetry=0` to disable metric collection, reports, CSV export, and `COLLECT LOG`; set `GpuTimestamps=0` to disable `ID3D12QueryHeap` / `ResolveQueryData` calls; set `DisableLog=1` to disable `rdna_mlfg.log`.
+- **Binary Checksums & VirusTotal (`v1.5.1.1`):** Releases are compiled on GitHub Actions from public source and audited with `objdump -p`. You can compare local SHA-256 hashes (`Get-FileHash -Algorithm SHA256 .\amd_fidelityfx_framegeneration_dx12.dll`) against [`SHA256SUMS.txt`](https://github.com/umutcancil/rdna-fsr4mfg/releases/download/v1.5.1.1/SHA256SUMS.txt) or inspect VirusTotal:
+  - `rdna-fsr4-mfg-v1.5.1.1-release.zip`: `9092d79ddd20c0e636e6ec53747a8c8dc0f3d6c14367463de131a49640739fe5` — [VirusTotal](https://www.virustotal.com/gui/file/9092d79ddd20c0e636e6ec53747a8c8dc0f3d6c14367463de131a49640739fe5)
+  - `amd_fidelityfx_framegeneration_dx12.dll`: `40ac3a24ebb56c6c6e844d4ad457edfd29e3839582fc9d6314796584c8ccb99c` — [VirusTotal](https://www.virustotal.com/gui/file/40ac3a24ebb56c6c6e844d4ad457edfd29e3839582fc9d6314796584c8ccb99c)
+  - *Note:* Unsigned DX12 proxy DLLs that patch runtime memory can occasionally trigger generic heuristic flags; compiling directly from source via `scripts/build.ps1` produces a deterministic local binary for full transparency.
 
 ---
 

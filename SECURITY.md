@@ -5,6 +5,7 @@
 - **Zero Proprietary Binaries**: This repository strictly contains original C++, HLSL, PowerShell, and documentation source files under the MIT license. It does **not** distribute proprietary AMD DLLs, model weights, or derived DXIL shader blobs.
 - **Single-Player Only**: This wrapper uses DLL proxying and runtime DirectX 12 hooking. Do not use it in multiplayer/online games protected by anti-cheat software.
 - **Local-Only Telemetry**: Diagnostic logs (`rdna_mlfg.log`), benchmark CSVs, and `[Home] -> COLLECT LOG [ENTER]` snapshots are written exclusively to local storage. The wrapper makes zero network calls.
+- **Artifact Verification & VirusTotal**: Every GitHub Release publishes `SHA256SUMS.txt` alongside direct VirusTotal file report links generated from the release ZIP and `amd_fidelityfx_framegeneration_dx12.dll`. Maintaining a `VT_API_KEY` repository secret automatically submits new tagged release artifacts to VirusTotal v3 during GitHub Actions builds.
 
 ## Reporting a Vulnerability
 
