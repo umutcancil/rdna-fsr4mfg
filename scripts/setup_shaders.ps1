@@ -16,7 +16,8 @@ param(
     [string]$OutDir = "",
     [int]$Jobs = 8,
     [switch]$NoCacheCopy,
-    [switch]$NoGui
+    [switch]$NoGui,
+    [switch]$ForceBuildPacks
 )
 
 $ErrorActionPreference = "Stop"
@@ -224,9 +225,10 @@ New-Item -ItemType Directory -Path $LocalCache -Force | Out-Null
 $isRdna4 = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Where-Object {
     ($_.Name -match "RX 90\d\d") -or ($_.PNPDeviceID -match "VEN_1002&DEV_75[5-9][0-9A-Fa-f]")
 }).Count -gt 0
-if ($isRdna4 -and !$OutDir) {
+$isCustomOutDir = $OutDir -and ([IO.Path]::GetFullPath($OutDir).TrimEnd('\') -ne [IO.Path]::GetFullPath($LocalCache).TrimEnd('\'))
+if ($isRdna4 -and !$ForceBuildPacks -and !$isCustomOutDir) {
     $coreCache = Join-Path $LocalCache "fsr402_core.dll"
-    if ([IO.Path]::GetFullPath($OrigDllAbs) -ne [IO.Path]::GetFullPath($coreCache)) {
+    if (!$NoCacheCopy -and ([IO.Path]::GetFullPath($OrigDllAbs) -ne [IO.Path]::GetFullPath($coreCache))) {
         Copy-Item $OrigDllAbs $coreCache -Force
     }
     Write-Host ""
@@ -411,7 +413,7 @@ try {
         if ([IO.Path]::GetFullPath($r3Out) -ne [IO.Path]::GetFullPath($r3Cache)) { Copy-Item $r3Out $r3Cache -Force }
         if ([IO.Path]::GetFullPath($r2Out) -ne [IO.Path]::GetFullPath($r2Cache)) { Copy-Item $r2Out $r2Cache -Force }
         if ([IO.Path]::GetFullPath($OrigDllAbs) -ne [IO.Path]::GetFullPath($coreCache)) { Copy-Item $OrigDllAbs $coreCache -Force }
-        Set-Content (Join-Path $LocalCache "shader_pack_ver.txt") "v1.4.6" -NoNewline
+        Set-Content (Join-Path $LocalCache "shader_pack_ver.txt") "v1.5.2" -NoNewline
     }
     Write-Host "SUCCESS! Local shader packs & global FSR 4.0.2 core ready:" -ForegroundColor Green
     Write-Host "  - $r3Out" -ForegroundColor Green

@@ -501,31 +501,293 @@ static std::string gen186() {
     return os.str();
 }
 
-static std::string gen50() {
+static void emitSplitKStore16(std::ostringstream& os, const char* ind, const std::string& baseExpr) {
+    os << ind << "uint base = " << baseExpr << ";\n";
+    os << ind << "g_splitK[base +   0u] = c.r0;  g_splitK[base +  32u] = c.r1;  g_splitK[base +  64u] = c.r2;  g_splitK[base +  96u] = c.r3;\n";
+    os << ind << "g_splitK[base + 128u] = c.r4;  g_splitK[base + 160u] = c.r5;  g_splitK[base + 192u] = c.r6;  g_splitK[base + 224u] = c.r7;\n";
+    os << ind << "g_splitK[base + 256u] = c.r8;  g_splitK[base + 288u] = c.r9;  g_splitK[base + 320u] = c.r10; g_splitK[base + 352u] = c.r11;\n";
+    os << ind << "g_splitK[base + 384u] = c.r12; g_splitK[base + 416u] = c.r13; g_splitK[base + 448u] = c.r14; g_splitK[base + 480u] = c.r15;\n";
+}
+
+static void emitSplitKAdd16(std::ostringstream& os, const char* ind, const std::string& baseExpr) {
+    os << ind << "uint base = " << baseExpr << ";\n";
+    os << ind << "c.r0  += g_splitK[base +   0u]; c.r1  += g_splitK[base +  32u]; c.r2  += g_splitK[base +  64u]; c.r3  += g_splitK[base +  96u];\n";
+    os << ind << "c.r4  += g_splitK[base + 128u]; c.r5  += g_splitK[base + 160u]; c.r6  += g_splitK[base + 192u]; c.r7  += g_splitK[base + 224u];\n";
+    os << ind << "c.r8  += g_splitK[base + 256u]; c.r9  += g_splitK[base + 288u]; c.r10 += g_splitK[base + 320u]; c.r11 += g_splitK[base + 352u];\n";
+    os << ind << "c.r12 += g_splitK[base + 384u]; c.r13 += g_splitK[base + 416u]; c.r14 += g_splitK[base + 448u]; c.r15 += g_splitK[base + 480u];\n";
+}
+
+struct Upsample2x2 {
+    int passId, cbIdx, nIc;
+    uint32_t W0, Bias0, inBase, inRowStride, inPlaneStride, outBase, outRowStride, outPlaneStride;
+};
+static const std::vector<Upsample2x2> kUpsample2x2 = {
+    { 50, 22, 12, 5745152u, 5892608u, 5032080u, 1088u,  21760u,  5293200u, 2112u,   80256u},
+    { 79, 37,  8, 8425472u, 8491008u, 5674128u, 2112u,  80256u,  6316176u, 4160u,  307840u},
+    {108, 52,  6, 9921280u, 9958144u, 9202736u, 4160u, 307840u, 11049776u, 8256u, 1205376u},
+};
+
+static std::string genUpsample2x2(const Upsample2x2& p) {
     std::ostringstream os;
-    os << "// 32-Wide Scalar-SMEM 4-Wave Parallel Subpixel + dot2add RDNA 2 2x2 Upsample for mlfi_4k_pass50\n";
+    uint32_t wOcStride = (uint32_t)p.nIc * 2048u;
+    os << "// 32-Wide Scalar-SMEM 4-Wave Parallel Subpixel + dot2add RDNA 2 2x2 Upsample for mlfi_4k_pass" << p.passId << "\n";
     os << kRdna2ConvHeader << "\n[WaveSize(32)]\n[numthreads(32, 1, 4)]\n";
-    os << "void mlfi_4k_pass50(uint3 _gid : SV_GroupID, uint3 _tid : SV_DispatchThreadID, uint3 _gtid : SV_GroupThreadID) {\n";
+    os << "void mlfi_4k_pass" << p.passId << "(uint3 _gid : SV_GroupID, uint3 _tid : SV_DispatchThreadID, uint3 _gtid : SV_GroupThreadID) {\n";
     os << "    uint gx = _gid.x;\n";
     os << "    if ((gx & 1u) != 0u) return;\n";
     os << "    uint gy = _gid.y, gz = _gid.z, lane = _gtid.x & 31u, sub = WaveReadLaneFirst(_gtid.z);\n";
-    os << "    WM16 a = LoadBiasAcc16(5892608u + (gz << 6u));\n";
+    os << "    WM16 a = LoadBiasAcc16(" << p.Bias0 << "u + (gz << 6u));\n";
     os << "    uint wSub = (sub == 0u) ? 0u : ((sub == 1u) ? 1024u : ((sub == 2u) ? 512u : 1536u));\n";
-    os << "    uint wBase = 5745152u + gz * 24576u + wSub;\n";
-    os << "    uint inBase = 5032080u + 1088u * (gy + 1u) + ((gx << 9u) | 32u);\n";
-    os << "    [loop] for (uint ic = 0u; ic < 12u; ++ic) {\n";
-    os << "        TileB b = LoadScratchTileB(inBase + ic * 21760u, lane);\n";
+    os << "    uint wBase = " << p.W0 << "u + gz * " << wOcStride << "u + wSub;\n";
+    os << "    uint inBase = " << p.inBase << "u + " << p.inRowStride << "u * (gy + 1u) + ((gx << 9u) | 32u);\n";
+    os << "    [loop] for (uint ic = 0u; ic < " << p.nIc << "u; ++ic) {\n";
+    os << "        TileB b = LoadScratchTileB(inBase + ic * " << p.inPlaneStride << "u, lane);\n";
     os << "        Gemm16Scalar(wBase + ic * 2048u, b, a);\n";
     os << "    }\n";
     os << "    a = LeakyRelu02Acc16(a);\n";
-    os << "    uint4 tsz = tensorSizes[22u];\n";
+    os << "    uint4 tsz = tensorSizes[" << p.cbIdx << "u];\n";
     os << "    bool inGrid = (lane < 16u) || (((gx + 1u) << 5u) < tsz.x);\n";
     os << "    if (inGrid) {\n";
     os << "        uint px = ((gx << 5u) + (lane << 1u)) | (sub >> 1u);\n";
     os << "        uint py = (gy << 1u) + (sub & 1u);\n";
     os << "        bool oob = (px >= tsz.x) || (py >= tsz.y);\n";
-    os << "        uint outOff = 5293200u + 80256u * gz + 2112u * (py + 1u) + ((gx << 10u) | 32u) + ((sub >> 1u) * 32u);\n";
+    os << "        uint outOff = " << p.outBase << "u + " << p.outPlaneStride << "u * gz + " << p.outRowStride << "u * (py + 1u) + ((gx << 10u) | 32u) + ((sub >> 1u) * 32u);\n";
     os << "        StoreScratch16_s(outOff, 64u, lane, MaskZeroAcc16(a, oob));\n";
+    os << "    }\n";
+    os << "}\n";
+    return os.str();
+}
+
+struct ResBlock48 { int passId, cbIdx; uint32_t W0, Bias0, inBase, outBase; };
+static const std::vector<ResBlock48> kRes48 = {
+    {121, 59, 10004096u, 10045568u, 6150320u, 7073840u},
+    {124, 60, 10045824u, 10087296u, 7073840u, 6150320u},
+    {127, 61, 10087552u, 10129024u, 6150320u, 7073840u},
+    {130, 62, 10129280u, 10170752u, 7073840u, 6150320u},
+    {133, 63, 10171008u, 10212480u, 6150320u, 7073840u},
+    {136, 64, 10212736u, 10254208u, 7073840u, 6150320u},
+    {139, 65, 10254464u, 10295936u, 6150320u, 7073840u},
+    {142, 66, 10296192u, 10337664u, 7073840u, 6150320u},
+};
+
+static std::string genRes48(const ResBlock48& p) {
+    std::ostringstream os;
+    os << "// 32-Wide Scalar-SMEM Weight + dot2add Split-K=3 RDNA 2 48->48 3x3 ResBlock for mlfi_4k_pass" << p.passId << "\n";
+    os << kRdna2ConvHeader << "\ngroupshared float g_splitK[1024];\n\n[WaveSize(32)]\n[numthreads(32, 1, 3)]\n";
+    os << "void mlfi_4k_pass" << p.passId << "(uint3 _gid : SV_GroupID, uint3 _tid : SV_DispatchThreadID, uint3 _gtid : SV_GroupThreadID) {\n";
+    os << "    uint gx = _gid.x, gy = _gid.y, gz = _gid.z, lane = _gtid.x & 31u, kz = WaveReadLaneFirst(_gtid.z);\n";
+    os << "    WM16 c = ZeroAcc16();\n";
+    os << "    uint sIc = 4160u * gy + (gx << 10u) + " << p.inBase << "u + kz * 307840u;\n";
+    os << "    uint wIc = " << p.W0 << "u + gz * 13824u + kz * 4608u;\n";
+    os << "    [loop] for (uint dy = 0u; dy < 3u; ++dy) {\n";
+    os << "        uint sRow = sIc + dy * 4160u;\n";
+    os << "        uint wRow = wIc + dy * 1536u;\n";
+    os << "        [loop] for (uint dx = 0u; dx < 3u; ++dx) {\n";
+    os << "            TileB b = LoadScratchTileB(sRow + dx * 32u, lane);\n";
+    os << "            Gemm16Scalar(wRow + dx * 512u, b, c);\n";
+    os << "        }\n";
+    os << "    }\n";
+    os << "    if (kz > 0u) {\n";
+    emitSplitKStore16(os, "        ", "(kz - 1u) * 512u + lane");
+    os << "    }\n";
+    os << "    GroupMemoryBarrierWithGroupSync();\n";
+    os << "    if (kz == 0u) {\n";
+    os << "        [unroll] for (uint s = 0u; s < 2u; ++s) {\n";
+    emitSplitKAdd16(os, "            ", "s * 512u + lane");
+    os << "        }\n";
+    os << "        WM16 bias = LoadBiasAcc16(" << p.Bias0 << "u + (gz << 6u));\n";
+    os << "        uint centerRel = 307840u * gz + 4160u * (gy + 1u) + ((gx << 10u) | 32u);\n";
+    os << "        c = LeakyRelu02Acc16(AddAcc16(AddAcc16(c, bias), LoadScratchAcc16(centerRel + " << p.inBase << "u, lane)));\n";
+    os << "        uint4 tsz = tensorSizes[" << p.cbIdx << "u];\n";
+    os << "        uint px = (gx << 5u) | lane;\n";
+    os << "        bool oob = (px >= tsz.x) || (gy >= tsz.y);\n";
+    os << "        StoreScratch16(centerRel + " << p.outBase << "u, lane, MaskZeroAcc16(c, oob));\n";
+    os << "    }\n";
+    os << "}\n";
+    return os.str();
+}
+
+struct Conv32 { int passId, cbIdx; uint32_t W0, Bias0, inBase, outBase; bool interleaved; };
+static const std::vector<Conv32> kConv32 = {
+    {  4,  3,    4224u,   22656u, 5032080u, 7442832u, false},
+    {  6,  4,   22784u,   41216u, 7442832u, 5032080u, false},
+    { 12,  7,   49792u,   68224u, 5032080u, 7442832u, false},
+    { 14,  8,   68352u,   86784u, 7442832u, 5032080u, false},
+    {117, 57, 9972992u, 9991424u, 6150320u, 8561072u, true },
+};
+
+static std::string genConv32(const Conv32& p) {
+    std::ostringstream os;
+    os << "// 32-Wide Scalar-SMEM Weight + dot2add 4-Wave (2-OC x Split-K=2) RDNA 2 32->32 3x3 Conv for mlfi_4k_pass" << p.passId << "\n";
+    os << kRdna2ConvHeader << "\ngroupshared float g_splitK[1024];\n\n[WaveSize(32)]\n[numthreads(32, 1, 4)]\n";
+    os << "void mlfi_4k_pass" << p.passId << "(uint3 _gid : SV_GroupID, uint3 _tid : SV_DispatchThreadID, uint3 _gtid : SV_GroupThreadID) {\n";
+    os << "    uint gx = _gid.x, gy = _gid.y, gz = _gid.z, lane = _gtid.x & 31u, z = WaveReadLaneFirst(_gtid.z);\n";
+    os << "    uint ocRel = z & 1u, kz = z >> 1u;\n";
+    os << "    uint oc = (gz << 1u) + ocRel;\n";
+    os << "    WM16 c = ZeroAcc16();\n";
+    if (!p.interleaved) {
+        os << "    uint sIc = 8256u * gy + (gx << 10u) + " << p.inBase << "u + kz * 1205376u;\n";
+        os << "    uint wIc = " << p.W0 << "u + oc * 9216u + kz * 4608u;\n";
+        os << "    [loop] for (uint dy = 0u; dy < 3u; ++dy) {\n";
+        os << "        uint sRow = sIc + dy * 8256u;\n";
+        os << "        uint wRow = wIc + dy * 1536u;\n";
+        os << "        [loop] for (uint dx = 0u; dx < 3u; ++dx) {\n";
+        os << "            TileB b = LoadScratchTileB(sRow + dx * 32u, lane);\n";
+        os << "            Gemm16Scalar(wRow + dx * 512u, b, c);\n";
+        os << "        }\n";
+        os << "    }\n";
+    } else {
+        os << "    uint sIc = 16512u * gy + (gx << 11u) + " << p.inBase << "u + (kz << 5u);\n";
+        os << "    uint wIc = " << p.W0 << "u + oc * 9216u + kz * 4608u;\n";
+        os << "    [loop] for (uint dy = 0u; dy < 3u; ++dy) {\n";
+        os << "        uint sRow = sIc + dy * 16512u;\n";
+        os << "        uint wRow = wIc + dy * 1536u;\n";
+        os << "        [loop] for (uint dx = 0u; dx < 3u; ++dx) {\n";
+        os << "            TileB b = LoadScratchTileB_s(sRow + dx * 64u, 64u, lane);\n";
+        os << "            Gemm16Scalar(wRow + dx * 512u, b, c);\n";
+        os << "        }\n";
+        os << "    }\n";
+    }
+    os << "    if (kz == 1u) {\n";
+    emitSplitKStore16(os, "        ", "ocRel * 512u + lane");
+    os << "    }\n";
+    os << "    GroupMemoryBarrierWithGroupSync();\n";
+    os << "    if (kz == 0u) {\n";
+    emitSplitKAdd16(os, "        ", "ocRel * 512u + lane");
+    os << "        WM16 bias = LoadBiasAcc16(" << p.Bias0 << "u + (oc << 6u));\n";
+    os << "        c = LeakyRelu02Acc16(AddAcc16(c, bias));\n";
+    os << "        uint4 tsz = tensorSizes[" << p.cbIdx << "u];\n";
+    os << "        uint px = (gx << 5u) | lane;\n";
+    os << "        bool oob = (px >= tsz.x) || (gy >= tsz.y);\n";
+    if (!p.interleaved) {
+        os << "        uint outRow = " << p.outBase << "u + 1205376u * oc + 8256u * (gy + 1u) + ((gx << 10u) | 32u);\n";
+        os << "        StoreScratch16(outRow, lane, MaskZeroAcc16(c, oob));\n";
+    } else {
+        os << "        uint outRow = " << p.outBase << "u + 16512u * (gy + 1u) + ((gx << 11u) | 64u) + (oc << 5u);\n";
+        os << "        StoreScratch16_s(outRow, 64u, lane, MaskZeroAcc16(c, oob));\n";
+    }
+    os << "    }\n";
+    os << "}\n";
+    return os.str();
+}
+
+static std::string gen22() {
+    std::ostringstream os;
+    os << "// 32-Wide Scalar-SMEM Weight + dot2add Split-K=6 Paired-GX RDNA 2 96->96 3x3 Conv for mlfi_4k_pass22\n";
+    os << kRdna2ConvHeader << "\ngroupshared float g_splitK[2560];\n\n[WaveSize(32)]\n[numthreads(32, 1, 6)]\n";
+    os << "void mlfi_4k_pass22(uint3 _gid : SV_GroupID, uint3 _tid : SV_DispatchThreadID, uint3 _gtid : SV_GroupThreadID) {\n";
+    os << "    uint gx = _gid.x;\n";
+    os << "    if ((gx & 1u) != 0u) return;\n";
+    os << "    uint gy = _gid.y, gz = _gid.z, lane = _gtid.x & 31u, kz = WaveReadLaneFirst(_gtid.z);\n";
+    os << "    WM16 c = ZeroAcc16();\n";
+    os << "    uint sIc = 2112u * gy + (gx << 9u) + 5378400u + kz * 80256u;\n";
+    os << "    uint wIc = 116096u + gz * 27648u + kz * 4608u;\n";
+    os << "    [loop] for (uint dy = 0u; dy < 3u; ++dy) {\n";
+    os << "        uint sRow = sIc + dy * 2112u;\n";
+    os << "        uint wRow = wIc + dy * 1536u;\n";
+    os << "        [loop] for (uint dx = 0u; dx < 3u; ++dx) {\n";
+    os << "            TileB b = LoadScratchTileB(sRow + dx * 32u, lane);\n";
+    os << "            Gemm16Scalar(wRow + dx * 512u, b, c);\n";
+    os << "        }\n";
+    os << "    }\n";
+    os << "    if (kz > 0u) {\n";
+    emitSplitKStore16(os, "        ", "(kz - 1u) * 512u + lane");
+    os << "    }\n";
+    os << "    GroupMemoryBarrierWithGroupSync();\n";
+    os << "    if (kz == 0u) {\n";
+    os << "        [unroll] for (uint s = 0u; s < 5u; ++s) {\n";
+    emitSplitKAdd16(os, "            ", "s * 512u + lane");
+    os << "        }\n";
+    os << "        WM16 bias = LoadBiasAcc16(281984u + (gz << 6u));\n";
+    os << "        c = LeakyRelu02Acc16(AddAcc16(c, bias));\n";
+    os << "        uint4 tsz = tensorSizes[12u];\n";
+    os << "        bool inGrid = (lane < 16u) || (((gx + 1u) << 4u) < tsz.x);\n";
+    os << "        if (inGrid) {\n";
+    os << "            uint px = (gx << 4u) + lane;\n";
+    os << "            bool oob = (px >= tsz.x) || (gy >= tsz.y);\n";
+    os << "            uint outRow = 5859936u + 80256u * gz + 2112u * (gy + 1u) + ((gx << 9u) | 32u);\n";
+    os << "            StoreScratch16(outRow, lane, MaskZeroAcc16(c, oob));\n";
+    os << "        }\n";
+    os << "    }\n";
+    os << "}\n";
+    return os.str();
+}
+
+static std::string gen24() {
+    std::ostringstream os;
+    os << "// 32-Wide Scalar-SMEM Weight + dot2add Split-K=3 Paired-GX Stride-2 2x2 Conv (96->192) RDNA 2 for mlfi_4k_pass24\n";
+    os << kRdna2ConvHeader << "\ngroupshared float g_splitK[1024];\n\n[WaveSize(32)]\n[numthreads(32, 1, 3)]\n";
+    os << "void mlfi_4k_pass24(uint3 _gid : SV_GroupID, uint3 _tid : SV_DispatchThreadID, uint3 _gtid : SV_GroupThreadID) {\n";
+    os << "    uint gx = _gid.x;\n";
+    os << "    if ((gx & 1u) != 0u) return;\n";
+    os << "    uint gy = _gid.y, gz = _gid.z, lane = _gtid.x & 31u, kz = WaveReadLaneFirst(_gtid.z);\n";
+    os << "    WM16 c = ZeroAcc16();\n";
+    os << "    uint y0 = (gy << 1u) | 1u, y1 = y0 + 1u, x0 = (gx << 10u) | 32u;\n";
+    os << "    uint r0 = 2112u * y0 + x0 + 5859936u, r1 = 2112u * y1 + x0 + 5859936u;\n";
+    os << "    uint wBase = 282368u + gz * 12288u;\n";
+    os << "    uint ic0 = kz << 1u;\n";
+    os << "    [loop] for (uint k = 0u; k < 2u; ++k) {\n";
+    os << "        uint ic = ic0 + k;\n";
+    os << "        uint pOff = ic * 80256u;\n";
+    os << "        uint wIc = wBase + ic * 2048u;\n";
+    os << "        Gemm16Scalar(wIc +    0u, LoadScratchTileB_s(r0 + pOff +  0u, 64u, lane), c);\n";
+    os << "        Gemm16Scalar(wIc +  512u, LoadScratchTileB_s(r0 + pOff + 32u, 64u, lane), c);\n";
+    os << "        Gemm16Scalar(wIc + 1024u, LoadScratchTileB_s(r1 + pOff +  0u, 64u, lane), c);\n";
+    os << "        Gemm16Scalar(wIc + 1536u, LoadScratchTileB_s(r1 + pOff + 32u, 64u, lane), c);\n";
+    os << "    }\n";
+    os << "    if (kz > 0u) {\n";
+    emitSplitKStore16(os, "        ", "(kz - 1u) * 512u + lane");
+    os << "    }\n";
+    os << "    GroupMemoryBarrierWithGroupSync();\n";
+    os << "    if (kz == 0u) {\n";
+    os << "        [unroll] for (uint s = 0u; s < 2u; ++s) {\n";
+    emitSplitKAdd16(os, "            ", "s * 512u + lane");
+    os << "        }\n";
+    os << "        WM16 bias = LoadBiasAcc16(429824u + (gz << 6u));\n";
+    os << "        c = LeakyRelu02Acc16(AddAcc16(c, bias));\n";
+    os << "        uint4 tsz = tensorSizes[13u];\n";
+    os << "        bool inGrid = (lane < 16u) || (((gx + 1u) << 4u) < tsz.x);\n";
+    os << "        if (inGrid) {\n";
+    os << "            uint px = (gx << 4u) + lane;\n";
+    os << "            bool oob = (px >= tsz.x) || (gy >= tsz.y);\n";
+    os << "            uint outRow = 5032080u + 21760u * gz + 1088u * (gy + 1u) + ((gx << 9u) | 32u);\n";
+    os << "            StoreScratch16(outRow, lane, MaskZeroAcc16(c, oob));\n";
+    os << "        }\n";
+    os << "    }\n";
+    os << "}\n";
+    return os.str();
+}
+
+static std::string gen115() {
+    std::ostringstream os;
+    os << "// 32-Wide Scalar-SMEM Weight + dot2add 4-Wave (2-OC x Split-K=2) Stride-2 2x2 Conv RDNA 2 for mlfi_4k_pass115\n";
+    os << kRdna2ConvHeader << "\ngroupshared float g_splitK[1024];\n\n[WaveSize(32)]\n[numthreads(32, 1, 4)]\n";
+    os << "void mlfi_4k_pass115(uint3 _gid : SV_GroupID, uint3 _tid : SV_DispatchThreadID, uint3 _gtid : SV_GroupThreadID) {\n";
+    os << "    uint gx = _gid.x, gy = _gid.y, gz = _gid.z, lane = _gtid.x & 31u, z = WaveReadLaneFirst(_gtid.z);\n";
+    os << "    uint ocRel = z & 1u, kz = z >> 1u;\n";
+    os << "    uint oc = (gz << 1u) + ocRel;\n";
+    os << "    WM16 c = ZeroAcc16();\n";
+    os << "    uint y0 = (gy << 1u) | 1u, y1 = y0 + 1u, x0 = (gx << 12u) | 64u;\n";
+    os << "    uint r0 = 30848u * y0 + x0 + 19138864u + (kz << 5u);\n";
+    os << "    uint r1 = 30848u * y1 + x0 + 19138864u + (kz << 5u);\n";
+    os << "    uint wIc = 9964672u + oc * 4096u + kz * 2048u;\n";
+    os << "    Gemm16Scalar(wIc +    0u, LoadScratchTileB_s(r0 +  0u, 128u, lane), c);\n";
+    os << "    Gemm16Scalar(wIc +  512u, LoadScratchTileB_s(r0 + 64u, 128u, lane), c);\n";
+    os << "    Gemm16Scalar(wIc + 1024u, LoadScratchTileB_s(r1 +  0u, 128u, lane), c);\n";
+    os << "    Gemm16Scalar(wIc + 1536u, LoadScratchTileB_s(r1 + 64u, 128u, lane), c);\n";
+    os << "    if (kz == 1u) {\n";
+    emitSplitKStore16(os, "        ", "ocRel * 512u + lane");
+    os << "    }\n";
+    os << "    GroupMemoryBarrierWithGroupSync();\n";
+    os << "    if (kz == 0u) {\n";
+    emitSplitKAdd16(os, "        ", "ocRel * 512u + lane");
+    os << "        WM16 bias = LoadBiasAcc16(9972864u + (oc << 6u));\n";
+    os << "        c = LeakyRelu02Acc16(AddAcc16(c, bias));\n";
+    os << "        uint4 tsz = tensorSizes[56u];\n";
+    os << "        uint px = (gx << 5u) | lane;\n";
+    os << "        bool oob = (px >= tsz.x) || (gy >= tsz.y);\n";
+    os << "        uint outRow = 6150320u + 16512u * (gy + 1u) + ((gx << 11u) | 64u) + (oc << 5u);\n";
+    os << "        StoreScratch16_s(outRow, 64u, lane, MaskZeroAcc16(c, oob));\n";
     os << "    }\n";
     os << "}\n";
     return os.str();
@@ -726,16 +988,21 @@ int main(int argc, char** argv) {
         std::ofstream f(outDir + "mlfi_4k_pass" + std::to_string(pn) + "_rdna2.hlsl", std::ios::binary);
         f.write(s.data(), s.size());
     };
-    writeS(50,  gen50());
+    writeS(22,  gen22());
+    writeS(24,  gen24());
+    writeS(115, gen115());
     writeS(154, gen154());
     writeS(156, gen156());
     writeS(166, gen166());
     writeS(186, gen186());
     writeS(188, gen188());
-    for (const auto& p : kPlanar3x3) writeS(p.passId, genPlanar3x3(p));
-    for (const auto& p : kStride2)   writeS(p.passId, genStride2(p));
-    for (const auto& p : kRes96)     writeS(p.passId, genRes96(p));
-    for (const auto& p : kRes128)    writeS(p.passId, genRes128(p));
-    std::printf("Generated 27 32-Wide Scalar-SMEM + dot2add RDNA 2 Conv/ResBlock/Upsample/Softmax shaders!\n");
+    for (const auto& p : kUpsample2x2) writeS(p.passId, genUpsample2x2(p));
+    for (const auto& p : kConv32)      writeS(p.passId, genConv32(p));
+    for (const auto& p : kRes48)       writeS(p.passId, genRes48(p));
+    for (const auto& p : kPlanar3x3)   writeS(p.passId, genPlanar3x3(p));
+    for (const auto& p : kStride2)     writeS(p.passId, genStride2(p));
+    for (const auto& p : kRes96)       writeS(p.passId, genRes96(p));
+    for (const auto& p : kRes128)      writeS(p.passId, genRes128(p));
+    std::printf("Generated 45 32-Wide Scalar-SMEM + dot2add RDNA 2 Conv/ResBlock/Upsample/Softmax shaders!\n");
     return 0;
 }

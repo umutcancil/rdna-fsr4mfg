@@ -13,15 +13,17 @@ static std::string g_outHdr;
 // Generates a fast, high-accuracy parametric pass190 HLSL shader for arbitrary TARGET_T in (0, 1).
 // Uses wave-friendly 4-tap boundary detection: 95%+ of pixels take the 5-sample fast path (~0.20 ms @ 1440p!),
 // while motion-discontinuity edges run self-consistent fixed-point + photometric occlusion resolution.
-static std::string makePass190Hlsl(double targetT) {
+static std::string makePass190Hlsl(double targetT, bool is8k) {
     char tBuf[64], dBuf[64], s0Buf[64], s1Buf[64];
     snprintf(tBuf,  sizeof(tBuf),  "%.8ff", targetT);
     snprintf(dBuf,  sizeof(dBuf),  "%.8ff", 0.5 - targetT);
     snprintf(s0Buf, sizeof(s0Buf), "%.8ff", 2.0 * targetT);
     snprintf(s1Buf, sizeof(s1Buf), "%.8ff", 2.0 * (1.0 - targetT));
+    const char* entryName = is8k ? "mlfi_8k_pass190" : "mlfi_4k_pass190";
+    const uint32_t maskRowStride = is8k ? 23064u : 11544u;
 
     std::string s;
-    s += "// Auto-generated MFG parametric pass190 shader v2 (t = " + std::string(tBuf) + ")\n";
+    s += "// Auto-generated MFG parametric pass190 shader v2 (" + std::string(is8k ? "8K" : "4K") + ", t = " + std::string(tBuf) + ")\n";
     s += "cbuffer CsFrameInterpolationConstants : register(b0) {\n";
     s += "    uint2  renderSize;\n";
     s += "    uint2  displaySize;\n";
@@ -53,7 +55,8 @@ static std::string makePass190Hlsl(double targetT) {
     s += "static const float TARGET_T = " + std::string(tBuf) + ";\n";
     s += "static const float DELTA_T  = " + std::string(dBuf) + "; // 0.5 - t\n";
     s += "static const float SCALE_0  = " + std::string(s0Buf) + "; // 2 * t\n";
-    s += "static const float SCALE_1  = " + std::string(s1Buf) + "; // 2 * (1 - t)\n\n";
+    s += "static const float SCALE_1  = " + std::string(s1Buf) + "; // 2 * (1 - t)\n";
+    s += "static const uint  MASK_ROW_STRIDE = " + std::to_string(maskRowStride) + "u;\n\n";
 
     s += R"HLSL(
 float2 unpackHalf2Safe(uint packed) {
@@ -84,7 +87,7 @@ float2 exactVel(float2 uvM, float2 splat0Dim, float2 splat1Dim) {
 }
 
 void loadMaskPixel(uint x, uint y, out float2 p01, out float2 p23, out float p4) {
-    uint addr = (y + 1u) * 11544u + (x + 1u) * 12u;
+    uint addr = (y + 1u) * MASK_ROW_STRIDE + (x + 1u) * 12u;
     uint3 packed = ScratchBuffer.Load3(addr);
     p01 = float2(f16tof32(packed.x & 0xFFFFu), f16tof32(packed.x >> 16u));
     p23 = float2(f16tof32(packed.y & 0xFFFFu), f16tof32(packed.y >> 16u));
@@ -147,9 +150,9 @@ float3 pqToLinear(float3 c, float maxLum) {
     float3 den = max(c2 - c3 * p, 1e-6f);
     return pow(num / den, invM1) * (10000.0f / max(maxLum, 1.0f));
 }
-
-[numthreads(8, 8, 1)]
-void mlfi_4k_pass190(uint3 tid : SV_DispatchThreadID) {
+)HLSL";
+    s += "\n[numthreads(8, 8, 1)]\nvoid " + std::string(entryName) + "(uint3 tid : SV_DispatchThreadID) {\n";
+    s += R"HLSL(
     uint imgW, imgH;
     r_input_rgb0.GetDimensions(imgW, imgH);
     if (tid.x >= imgW || tid.y >= imgH) return;
@@ -387,8 +390,8 @@ struct Variant {
     double t;
 };
 
-static bool compileHlsl(const std::string& hlslPath, const std::string& dxbcPath) {
-    std::string cmd = "\"" + g_dxcPath + "\" -T cs_6_6 -E mlfi_4k_pass190 -enable-16bit-types -O3 -Fo \"" + dxbcPath + "\" \"" + hlslPath + "\"";
+static bool compileHlsl(const std::string& hlslPath, const std::string& dxbcPath, const char* entryName) {
+    std::string cmd = "\"" + g_dxcPath + "\" -T cs_6_6 -E " + std::string(entryName) + " -enable-16bit-types -O3 -Fo \"" + dxbcPath + "\" \"" + hlslPath + "\"";
     STARTUPINFOA si = {}; si.cb = sizeof(si);
     PROCESS_INFORMATION pi = {};
     std::vector<char> buf(cmd.begin(), cmd.end()); buf.push_back('\0');
@@ -432,40 +435,52 @@ int main(int argc, char** argv) {
     fprintf(hdr, "#pragma once\n#include <cstdint>\n#include <cstddef>\n\n");
 
     size_t totalBytes = 0;
-    for (const auto& v : vars) {
-        std::string hlslPath = g_outDir + "\\pass190_" + v.name + ".hlsl";
-        std::string dxbcPath = g_outDir + "\\pass190_" + v.name + ".dxbc";
-        std::string src = makePass190Hlsl(v.t);
-        FILE* f = fopen(hlslPath.c_str(), "wb");
-        fwrite(src.data(), 1, src.size(), f);
-        fclose(f);
+    size_t totalShaders = 0;
+    auto emitSet = [&](bool is8k) -> bool {
+        const char* entryName = is8k ? "mlfi_8k_pass190" : "mlfi_4k_pass190";
+        const char* prefix    = is8k ? "8k_" : "";
+        for (const auto& v : vars) {
+            if (is8k && strcmp(v.name, "t50") == 0) continue; // 8K t=0.50 uses AMD's stock mlfi_8k_pass190 directly
+            std::string hlslPath = g_outDir + "\\pass190_" + prefix + v.name + ".hlsl";
+            std::string dxbcPath = g_outDir + "\\pass190_" + prefix + v.name + ".dxbc";
+            std::string src = makePass190Hlsl(v.t, is8k);
+            FILE* f = fopen(hlslPath.c_str(), "wb");
+            fwrite(src.data(), 1, src.size(), f);
+            fclose(f);
 
-        printf("Compiling pass190_%s (t=%.6f)...\n", v.name, v.t);
-        if (!compileHlsl(hlslPath, dxbcPath)) {
-            printf("DXC FAILED for %s!\n", v.name);
-            fclose(hdr);
-            return 1;
+            printf("Compiling pass190_%s%s (t=%.6f)...\n", prefix, v.name, v.t);
+            if (!compileHlsl(hlslPath, dxbcPath, entryName)) {
+                printf("DXC FAILED for %s%s!\n", prefix, v.name);
+                return false;
+            }
+
+            FILE* bf = fopen(dxbcPath.c_str(), "rb");
+            fseek(bf, 0, SEEK_END);
+            long sz = ftell(bf);
+            fseek(bf, 0, SEEK_SET);
+            std::vector<uint8_t> bin((size_t)sz);
+            fread(bin.data(), 1, (size_t)sz, bf);
+            fclose(bf);
+            totalBytes += bin.size();
+            totalShaders++;
+            printf("  OK: %s -> %zu bytes\n", dxbcPath.c_str(), bin.size());
+
+            fprintf(hdr, "static const uint8_t k_mfg_pass190_%s%s[%zu] = {\n", prefix, v.name, bin.size());
+            for (size_t i = 0; i < bin.size(); i++) {
+                if (i % 16 == 0) fprintf(hdr, "    ");
+                fprintf(hdr, "0x%02X%s", bin[i], (i + 1 < bin.size()) ? "," : "");
+                if (i % 16 == 15 || i + 1 == bin.size()) fprintf(hdr, "\n");
+            }
+            fprintf(hdr, "};\n\n");
         }
+        return true;
+    };
 
-        FILE* bf = fopen(dxbcPath.c_str(), "rb");
-        fseek(bf, 0, SEEK_END);
-        long sz = ftell(bf);
-        fseek(bf, 0, SEEK_SET);
-        std::vector<uint8_t> bin((size_t)sz);
-        fread(bin.data(), 1, (size_t)sz, bf);
-        fclose(bf);
-        totalBytes += bin.size();
-        printf("  OK: %s -> %zu bytes\n", dxbcPath.c_str(), bin.size());
-
-        fprintf(hdr, "static const uint8_t k_mfg_pass190_%s[%zu] = {\n", v.name, bin.size());
-        for (size_t i = 0; i < bin.size(); i++) {
-            if (i % 16 == 0) fprintf(hdr, "    ");
-            fprintf(hdr, "0x%02X%s", bin[i], (i + 1 < bin.size()) ? "," : "");
-            if (i % 16 == 15 || i + 1 == bin.size()) fprintf(hdr, "\n");
-        }
-        fprintf(hdr, "};\n\n");
+    if (!emitSet(false) || !emitSet(true)) {
+        fclose(hdr);
+        return 1;
     }
     fclose(hdr);
-    printf("Wrote %s (total %zu shaders = %zu bytes)\n", g_outHdr.c_str(), sizeof(vars) / sizeof(vars[0]), totalBytes);
+    printf("Wrote %s (total %zu shaders = %zu bytes)\n", g_outHdr.c_str(), totalShaders, totalBytes);
     return 0;
 }

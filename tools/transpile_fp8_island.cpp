@@ -367,7 +367,7 @@ static bool transpileOne(int pn, const char* inPath, const char* outPath) {
         os << "    return prev;\n";
         os << "}\n\n";
     }
-    os << "[numthreads(32, 1, 1)]\n";
+    os << "[WaveSize(32)]\n[numthreads(32, 1, 1)]\n";
     os << "void mlfi_4k_pass" << pn << "(uint3 _gid : SV_GroupID, uint3 _tid : SV_DispatchThreadID, uint3 _gtid : SV_GroupThreadID) {\n";
 
     for (auto& kv : allocas) os << "    uint a" << kv.first.substr(1) << "[" << kv.second << "];\n";

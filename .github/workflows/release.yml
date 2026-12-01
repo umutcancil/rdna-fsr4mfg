@@ -101,7 +101,17 @@ jobs:
           > [!IMPORTANT]
           > **Zero Proprietary Binaries / Zero Derived Shaders**: Built directly from source on GitHub Actions with **zero AMD dependencies** and audited via ``objdump -p`` for zero MinGW/pthread runtime DLLs. On **RDNA 4**, zero local shader packs are needed. On **RDNA 3/3.5 & RDNA 2**, local shader packs (``rdna3_island.bin`` / ``rdna2_shaders.bin``) are generated locally on your PC via ``setup_shaders.bat`` from your own official AMD FSR 4.0.2 (``4.0.2.4555``, ``~28.3 MB``) DLL.
 
-          ## What's New in $tag — COLLECT LOG Snapshot, Telemetry Controls & Overlay Refinement
+          ## What's New in $tag — FIFO=2 Hybrid Pacer, RDNA 2 Live Verification, Base-Preserving DFG & Fast-Exit Auto-Reports
+          - **``fifo=2`` Hybrid Pacer + RDNA 2 ``G0`` Overshoot Compensation (``v1.5.2``)**:
+            - Drives AMD's native ``*outDelay0`` / ``*outDelay1`` sleeps outside the ``R_n`` lock with zero Presenter-side ``CASE 2`` sleep, restoring full ``fifo=2`` GPU overlap across ``3×–6×`` on both **RDNA 3 (RX 7800 XT: ``91–97%`` GPU, ``0.10–0.20 ms`` frame symmetry)** and **RDNA 2 (RX 6800: ``0.30–0.55 ms`` jitter across ``3×–6×``, ``4×`` CPU wait reduced ``18.6 → 12.7 ms``)**.
+            - Added open-loop ``5×/6×`` RDNA 2 ``G0`` floor compensation (driven by hardware ``ID3D12QueryHeap`` MLFG GPU timing, zero feedback loop) and multiplicative ``-12%`` ratchet unwind to eliminate the RDNA 2 ``5×/6×`` fixed-point ceiling when Software-WMMA ``dtR2G0`` exceeds nominal ``base/N``.
+            - Fixed Anti-Lag 2 ``5×/6×`` sub-frame tagging (``G1..G4 INTERPOLATED 0x0C`` only; AMD tags ``R_n REAL 0x04`` once) and RDNA 2 / RDNA 3 shader compiler optimizations (Zero-A-bpermute Dual-Accum SWM, 32-Wide Scalar-SMEM + ``dot2add`` kernels).
+          - **Base-FPS Preserving ``DFG (2×–6×)`` + Loading-Stall Guard**:
+            - ``DFG`` now requires ``>=15%`` output deficit **and** caps Base-FPS sacrifice at ``<=12%`` per step-up (``+1`` step at a time, ``1200 ms`` sustained, ``0.95`` step-down hysteresis), preventing unnecessary Base-FPS drops (e.g. ``55 FPS`` stays ``4× = 220 FPS`` instead of dropping to ``5× = 46.3 Base``).
+            - Blocks ``DFG`` step-ups for ``2.5 s`` after ``>100 ms`` game loading / shader-compile hitches so transient stutters never trigger false ``5× → 6×`` jumps.
+          - **Fast-Exit Periodic Atomic Benchmark Checkpoints**:
+            - Writes ``rdna_mlfg_benchmark_report.txt`` and ``%LOCALAPPDATA%\RDNA3-MLFG\last_benchmark_report.txt`` asynchronously every ``15 s`` via atomic ``.tmp`` rename so games that exit via ``TerminateProcess`` (e.g. Crimson Desert) always leave a complete session benchmark report.
+          - **Previous Highlights (``v1.5.1.1`` – ``v1.4.9``)**:
           - **Privacy-Safe ``COLLECT LOG [ENTER]`` Snapshot & Telemetry Toggles (``v1.5.1.1``)**:
             - Added ``COLLECT LOG [ENTER]`` in the bottom-right shortcut bar of the ``[Home]`` overlay (matching the bottom shortcut font & color, selectable via ``↑/↓`` + ``Enter``/``Space``, dimmed/disabled when ``Telemetry=0``). Exports a non-blocking background snapshot (``mlfg_log_YYYYMMDD_HHMMSS.txt``) with GPU/driver/backend/INI/30s frametime & jitter samples and ``%USERPROFILE%`` path sanitization.
             - Added ``Telemetry=1`` and ``GpuTimestamps=1`` switches in ``rdna3_mlfg.ini``, moved ``IDXGIAdapter3::QueryVideoMemoryInfo`` out of the telemetry mutex lock, added ``[SESSION-HDR]`` + CSV metadata headers, symmetric metric alignment on the overlay, and ``.github/ISSUE_TEMPLATE/bug_report.yml``.

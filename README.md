@@ -59,7 +59,7 @@ See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for RX 7800 XT 1440p measurements c
 
 ## Quick Installation (No Compiler Required)
 
-1. Download `rdna-fsr4-mfg-v1.5.1.1-release.zip` from [Releases](https://github.com/umutcancil/rdna-fsr4mfg/releases/latest) and extract it to a folder such as `C:\RDNA-MLFG\`.
+1. Download `rdna-fsr4-mfg-v1.5.2-release.zip` from [Releases](https://github.com/umutcancil/rdna-fsr4mfg/releases/latest) and extract it to a folder such as `C:\RDNA-MLFG\`.
 2. Prepare shaders according to your GPU:
    - **RDNA 4 (RX 9000):** Skip `setup_shaders.bat` — no local shader packs are used.
    - **RDNA 3 / 3.5 & RDNA 2:** Double-click `setup_shaders.bat` once per PC. Point it to your official AMD FSR 4.0.2 `amd_fidelityfx_framegeneration_dx12.dll` (`~28.3 MB`, not the `~2.2 MB` proxy DLL) to build `rdna3_island.bin`, `rdna2_shaders.bin`, and `fsr402_core.dll` in `%LOCALAPPDATA%\RDNA3-MLFG\`.
@@ -76,10 +76,10 @@ Only configurations backed by evidence in this repository and its benchmark/veri
 
 | GPU Generation | Card | Game / Suite | Version | Status |
 | :--- | :--- | :--- | :--- | :--- |
-| RDNA 3 | AMD Radeon RX 7800 XT | Cyberpunk 2077 (1440p) & DX12 Synthetic/Benchmark Suite | v1.0.0–v1.5.1.1 | Tested |
+| RDNA 3 | AMD Radeon RX 7800 XT | Cyberpunk 2077 (1440p), Crimson Desert (1440p) & DX12 Verification Suite | v1.0.0–v1.5.2 | Tested |
 | RDNA 3 / 3.5 | Other RX 7000 GPUs & 780M / 890M / 8060S APUs | — | — | Untested (`TODO` — reports welcome) |
-| RDNA 2 | AMD Radeon RX 6000 Series | Offline shader numerical check only (`0 NaN/Inf`); live game pacing fixes unbenchmarked | v1.4.5–v1.5.1.1 | Untested in full game suite (`TODO`) |
-| RDNA 4 | RX 9060 / 9070 / 9070 XT | Native FP8 + MFG-Only hook path | v1.4.8–v1.5.1.1 | Untested — [submit RDNA 4 report](.github/ISSUE_TEMPLATE/rdna4_test_report.yml) |
+| RDNA 2 | AMD Radeon RX 6800 | Cyberpunk 2077 (1440p, `DFG / 2×–6×`) & `ForceRDNA2=1` 1440p Pacing Suite | v1.5.2 | Tested |
+| RDNA 4 | RX 9060 / 9070 / 9070 XT | Native FP8 + MFG-Only hook path | v1.4.8–v1.5.2 | Untested — [submit RDNA 4 report](.github/ISSUE_TEMPLATE/rdna4_test_report.yml) |
 
 - **VRR-Capped Jitter (`RX 7800 XT`):** `0.03 ms` measured sub-frame jitter in `4×` (`57.9 Base → 231.6 Out FPS` @ 240 Hz).
 - **Uncapped Throughput (`RX 7800 XT`, `VRR: OFF`):** `92.14` avg base FPS reaching `277–325 FPS` in `3×` and `335–412.6 FPS` in `4×` (up to `722.5 FPS` in menus).
@@ -89,7 +89,8 @@ Only configurations backed by evidence in this repository and its benchmark/veri
 
 | Game | API / FSR Layout | Tested GPU | Working Modes | Notes |
 | :--- | :--- | :--- | :--- | :--- |
-| Cyberpunk 2077 | DX12 (`WRAP_DX12`) | RX 7800 XT | DFG / 2×–4× (5×/6× `TODO`) | Primary test title at 1440p; `Home` overlay and VRR cap verified |
+| Cyberpunk 2077 | DX12 (`WRAP_DX12`) | RX 7800 XT, RX 6800 | DFG / 2×–6× | Primary test title at 1440p; `Home` overlay, Anti-Lag 2 (`0x0C`) and VRR cap verified |
+| Crimson Desert | DX12 (`Modular FG`) | RX 7800 XT | DFG / 2×–6× | 1440p FSR Quality (`Async=OFF`, `HUDLess=YES`, `Anti-Lag 2`), `fifo=2` verified across `2×–6×` |
 | *Game Name (Template)* | DX12 (`Modular` / `Monolithic`) | `TODO` | `TODO` | Add via PR or [Bug Report](.github/ISSUE_TEMPLATE/bug_report.yml) |
 
 ### Known Issues
@@ -176,9 +177,7 @@ Optional flags: `-DxcPath <path>`, `-MingwBin <dir>`, `-SkipShaders`, `-Jobs <N>
 - **Local metrics collected:** FPS (`Base` / `Out`), frametime, jitter, D3DKMT GPU usage %, optional `ID3D12QueryHeap` MLFG GPU ms, VRAM usage/budget, GPU name and vendor/device ID, backend path, driver/OS/CPU/RAM info, display/render/HDR resolution, and read-only game config summaries.
 - **Zero network calls:** Logs (`rdna_mlfg.log`), benchmark reports (`rdna_mlfg_benchmark_report.txt`), `[F7]` CSVs, and `COLLECT LOG` snapshots (`mlfg_log_*.txt` with `%USERPROFILE%` masked) stay strictly on local storage.
 - **Opt-out in `rdna3_mlfg.ini`:** Set `Telemetry=0` to disable metric collection, reports, CSV export, and `COLLECT LOG`; set `GpuTimestamps=0` to disable `ID3D12QueryHeap` / `ResolveQueryData` calls; set `DisableLog=1` to disable `rdna_mlfg.log`.
-- **Binary Checksums & VirusTotal (`v1.5.1.1`):** Releases are compiled on GitHub Actions from public source and audited with `objdump -p`. Compare local hashes (`Get-FileHash -Algorithm SHA256 .\amd_fidelityfx_framegeneration_dx12.dll`) against [`SHA256SUMS.txt`](https://github.com/umutcancil/rdna-fsr4mfg/releases/download/v1.5.1.1/SHA256SUMS.txt) or view the live VirusTotal reports:
-  - `amd_fidelityfx_framegeneration_dx12.dll` (`0/68` clean): [`40ac3a24...`](https://www.virustotal.com/gui/file/40ac3a24ebb56c6c6e844d4ad457edfd29e3839582fc9d6314796584c8ccb99c)
-  - `rdna-fsr4-mfg-v1.5.1.1-release.zip` (`1/66` — single `Bkav` generic flag on archive): [`9092d79d...`](https://www.virustotal.com/gui/file/9092d79ddd20c0e636e6ec53747a8c8dc0f3d6c14367463de131a49640739fe5)
+- **Binary Checksums & VirusTotal (`v1.5.2`):** Releases are compiled on GitHub Actions from public source, audited with `objdump -p`, and published with per-release [`SHA256SUMS.txt`](https://github.com/umutcancil/rdna-fsr4mfg/releases/download/v1.5.2/SHA256SUMS.txt) and automatic VirusTotal scan links in the [v1.5.2 Release Notes](https://github.com/umutcancil/rdna-fsr4mfg/releases/tag/v1.5.2). Compare local hashes via `Get-FileHash -Algorithm SHA256 .\amd_fidelityfx_framegeneration_dx12.dll`.
   - *Note:* Unsigned Windows proxy DLLs and setup executables bundled in archives can trigger isolated generic heuristic flags; compiling from source via `scripts/build.ps1` produces a verifiable local binary.
 
 ---

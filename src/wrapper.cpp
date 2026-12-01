@@ -79,8 +79,9 @@ struct IAmdExtD3DFactory : IUnknown {
     virtual HRESULT STDMETHODCALLTYPE CreateInterface(IUnknown*, REFIID, void**) = 0;
 };
 struct IAmdExtD3DShaderIntrinsics : IUnknown {
-    virtual HRESULT STDMETHODCALLTYPE CheckSupport(uint32_t) = 0;
-    virtual HRESULT STDMETHODCALLTYPE Enable() = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetInfo(void* pInfo) = 0;   // vt[3] (+0x18)
+    virtual HRESULT STDMETHODCALLTYPE CheckSupport(uint32_t) = 0; // vt[4] (+0x20)
+    virtual HRESULT STDMETHODCALLTYPE Enable() = 0;               // vt[5] (+0x28)
 };
 typedef HRESULT (WINAPI *PFN_AmdExtD3DCreateInterface)(IUnknown*, REFIID, void**);
 
@@ -539,11 +540,11 @@ static void ensureLoaded() {
         }
         char exePath[MAX_PATH] = {};
         GetModuleFileNameA(nullptr, exePath, MAX_PATH);
-        const char* kBanner = "v1.5.1.1-RDNA-MLFG-MFG-6X-Telemetry";
+        const char* kBanner = "v1.5.2-RDNA-MLFG-MFG-6X-Telemetry";
         logMsg("[RDNA-MLFG] %s Initializing (mode=%s self=%s pid=%lu exe=%s dir=%s scratchTarget=%llu B)\n",
             kBanner, g_monolithicMode ? "MONOLITHIC(amd_fidelityfx_dx12)" : "MODULAR(framegeneration)",
             selfFileName.c_str(), (unsigned long)GetCurrentProcessId(), exePath, dir.c_str(), (unsigned long long)NEW_SCRATCH_SIZE);
-        mfg::initEngine(logMsg, iniPath, initOverlayCfg, dir, g_localDir, exePath, "1.5.1.1", g_cfgTelemetry, g_cfgGpuTimestamps);
+        mfg::initEngine(logMsg, iniPath, initOverlayCfg, dir, g_localDir, exePath, "1.5.2", g_cfgTelemetry, g_cfgGpuTimestamps);
         logMsg("[RDNA-MLFG] Config: FrameGenMultiplier=%dx AutoVrrCap=%d ForceSyncPacing=%d TargetBaseFps=%d EnablePacingStats=%d DebugPacingLines=%d ForceRDNA2=%d AllowAbove4K=%d DisableLog=%d GpuTimestamps=%d Telemetry=%d (ini=%s)\n",
             g_cfgFrameGenMultiplier, (int)g_cfgAutoVrrCap, (int)g_cfgForceSync, g_cfgTargetBaseFps, (int)g_cfgEnablePacingStats, (int)g_cfgDebugPacingLines,
             (int)g_cfgForceRdna2, (int)g_cfgAllowAbove4K, (int)g_cfgDisableLog, (int)g_cfgGpuTimestamps, (int)g_cfgTelemetry, iniPath.c_str());
@@ -812,10 +813,10 @@ static HRESULT STDMETHODCALLTYPE hook_CreateComputePSO(ID3D12Device* dev, const 
         bool is8k = false;
         int pn = findMlfi4kPass(desc->CS.pShaderBytecode, desc->CS.BytecodeLength, &is8k);
         if (g_gpuPath == GpuPath::RDNA4_NATIVE) {
-            // RDNA 4 Native FP8 path: run 100% unmodified AMD shaders; ONLY clone mlfi_4k_pass190 for 3x/4x/DFG MFG!
+            // RDNA 4 Native FP8 path: run 100% unmodified AMD shaders; clone pass190 (4K & 8K) for 3x-6x/DFG MFG!
             HRESULT hr = g_origCreateComputePSO(dev, desc, riid, pp);
-            if (SUCCEEDED(hr) && !is8k && pn == 190 && pp && *pp) {
-                mfg::onPass190Created(dev, desc, (ID3D12PipelineState*)(*pp), g_origCreateComputePSO);
+            if (SUCCEEDED(hr) && pn == 190 && pp && *pp) {
+                mfg::onPass190Created(dev, desc, (ID3D12PipelineState*)(*pp), g_origCreateComputePSO, is8k);
             }
             return hr;
         }
@@ -872,7 +873,7 @@ static HRESULT STDMETHODCALLTYPE hook_CreateComputePSO(ID3D12Device* dev, const 
         // Unreplaced pass inside ffxCreateContext: still log if driver rejects it!
         HRESULT hr = g_origCreateComputePSO(dev, desc, riid, pp);
         if (SUCCEEDED(hr) && pn == 190 && pp && *pp) {
-            mfg::onPass190Created(dev, desc, (ID3D12PipelineState*)(*pp), g_origCreateComputePSO);
+            mfg::onPass190Created(dev, desc, (ID3D12PipelineState*)(*pp), g_origCreateComputePSO, false);
         } else if (FAILED(hr)) {
             logMsg("[RDNA-MLFG] ERROR: Unreplaced PSO pass=%d (len=%zu) FAILED hr=0x%08lX\n",
                 pn, desc->CS.BytecodeLength, hr);
@@ -1313,7 +1314,7 @@ ffxReturnCode_t ffxCreateContext(ffxContext* context, ffxApiHeader* desc, const 
         enableAmdExtIntrinsics(dev);
     } else {
         enableAmdExtIntrinsics(dev);
-        logMsg("[RDNA-MLFG] RDNA 4 NATIVE mode: zero shader emulation, zero buffer expansion -> pure MFG (DFG/2x/3x/4x) layer active!\n");
+        logMsg("[RDNA-MLFG] RDNA 4 NATIVE mode: zero shader emulation, zero buffer expansion -> pure MFG (DFG/2x-6x, 4K & >4K/8K) layer active!\n");
     }
 
     g_lastScratchRes = nullptr;

@@ -89,7 +89,8 @@ struct ModeStats {
     }
 
     void addBase(float dtMs, float cpuMs, float gpuUtilPct, float mlfgGpuMs, float vrrWaitMs, uint32_t vramMB, uint32_t sharedMB) {
-        if (dtMs <= 0.5f || dtMs >= 500.0f) return;
+        if (dtMs <= 0.25f || dtMs >= 500.0f) return;
+        if (baseDtMs.capacity() == 0) baseDtMs.reserve(4096);
         totalBaseFrames++;
         sumBaseDtMs += dtMs;
         if (baseDtMs.size() < MAX_SAMPLES) {
@@ -111,7 +112,11 @@ struct ModeStats {
     }
 
     void addOut(float outMs) {
-        if (outMs <= 0.25f || outMs >= 250.0f) return;
+        if (outMs <= 0.25f || outMs >= 250.0f) {
+            prevOutDtMs = 0.0f;
+            return;
+        }
+        if (outDtMs.capacity() == 0) outDtMs.reserve(16384);
         totalOutFrames++;
         sumOutDtMs += outMs;
         if (prevOutDtMs > 0.25f) {
@@ -164,7 +169,7 @@ struct RecentOutSample {
 
 struct GraphicsProfile {
     // System info
-    std::string versionStr = "1.5.1.1";
+    std::string versionStr = "1.5.2";
     std::string exeName;
     std::string exePath;
     std::string gameDir;
@@ -373,9 +378,34 @@ public:
     std::atomic<uint32_t> collectLogSeq{0};
     char                  collectFolderName[32] = {};
 
+    // Dedicated non-blocking Presenter Thread ring (NEVER nested with TelemetryEngine::mtx!)
+    struct OutRingEntry {
+        uint64_t tickMs;
+        int      bucket;
+        float    outDtMs;
+        bool     benchRec;
+    };
+    static constexpr uint32_t OUT_RING_CAP = 2048u; // power of 2 (~3.4s @ 600 FPS)
+    std::mutex   outMtx;
+    OutRingEntry outRing[OUT_RING_CAP]{};
+    uint32_t     outRingHead = 0; // consumer index
+    uint32_t     outRingTail = 0; // producer index
+    int          lastDrainedOutBucket = -1;
+
+    // Lock-free fast-path caches for per-frame onPrepDispatch / maybeLogSessionHeader / async F7 export
+    std::atomic<bool>     headerMetadataLoggedAtomic{false};
+    std::atomic<bool>     gfxProfileLoggedAtomic{false};
+    std::atomic<uint32_t> lastPrepW{0};
+    std::atomic<uint32_t> lastPrepH{0};
+    std::atomic<int>      lastPrepFovTenths{-1};
+    std::atomic<bool>     benchExportInFlight{false};
+    std::atomic<bool>     checkpointInFlight{false};
+    uint64_t              lastCheckpointTick = 0;
+    uint64_t              lastCheckpointFrames = 0;
+
     void init(
         TeleLogFn logFn, const std::string& dllDir, const std::string& localDir, const std::string& exePath,
-        const char* version = "1.5.1.1", bool enableTele = true, bool enableGpuTs = true,
+        const char* version = "1.5.2", bool enableTele = true, bool enableGpuTs = true,
         const std::string& cfgIniPath = "")
     {
         telemetryEnabled.store(enableTele, std::memory_order_release);
@@ -512,17 +542,32 @@ public:
 
     void onPrepDispatch(uint32_t rendW, uint32_t rendH, float fovRad) {
         if (rendW == 0 || rendH == 0) return;
+        const int fovTenths = (fovRad > 0.1f && fovRad < 3.1f)
+            ? (int)(fovRad * (1800.0f / 3.14159265f) + 0.5f) : -1;
+        if (gfxProfileLoggedAtomic.load(std::memory_order_acquire) &&
+            headerMetadataLoggedAtomic.load(std::memory_order_acquire) &&
+            rendW == lastPrepW.load(std::memory_order_relaxed) &&
+            rendH == lastPrepH.load(std::memory_order_relaxed) &&
+            (fovTenths < 0 || fovTenths == lastPrepFovTenths.load(std::memory_order_relaxed))) {
+            return;
+        }
         bool logNow = false;
         {
             std::lock_guard<std::mutex> lk(mtx);
             bool changed = (prof.renderW != rendW || prof.renderH != rendH);
             prof.renderW = rendW;
             prof.renderH = rendH;
+            lastPrepW.store(rendW, std::memory_order_relaxed);
+            lastPrepH.store(rendH, std::memory_order_relaxed);
             if (prof.minRenderW == 0 || rendW < prof.minRenderW) { prof.minRenderW = rendW; prof.minRenderH = rendH; }
             if (rendW > prof.maxRenderW) { prof.maxRenderW = rendW; prof.maxRenderH = rendH; }
-            if (fovRad > 0.1f && fovRad < 3.1f) prof.fovDeg = fovRad * (180.0f / 3.14159265f);
+            if (fovTenths >= 0) {
+                prof.fovDeg = fovRad * (180.0f / 3.14159265f);
+                lastPrepFovTenths.store(fovTenths, std::memory_order_relaxed);
+            }
             if (telemetryEnabled.load(std::memory_order_relaxed) && (!gfxProfileLogged || (changed && prof.displayW > 0))) {
                 gfxProfileLogged = true;
+                gfxProfileLoggedAtomic.store(true, std::memory_order_release);
                 logNow = true;
             }
         }
@@ -576,17 +621,53 @@ public:
         const bool gotShared = SUCCEEDED(ad3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &nonLocalInfo));
         ad3->Release();
 
-        if (gotLocal || gotShared) {
-            const uint32_t usedMB   = gotLocal  ? (uint32_t)(localInfo.CurrentUsage    / (1024ULL * 1024ULL)) : 0u;
-            const uint32_t budgetMB = gotLocal  ? (uint32_t)(localInfo.Budget          / (1024ULL * 1024ULL)) : 0u;
-            const uint32_t sharedMB = gotShared ? (uint32_t)(nonLocalInfo.CurrentUsage / (1024ULL * 1024ULL)) : 0u;
-            std::lock_guard<std::mutex> lk(mtx);
-            if (gotLocal) {
-                liveVramUsedMB.store(usedMB, std::memory_order_relaxed);
-                liveVramBudgetMB.store(budgetMB, std::memory_order_relaxed);
+        if (gotLocal) {
+            liveVramUsedMB.store((uint32_t)(localInfo.CurrentUsage / (1024ULL * 1024ULL)), std::memory_order_relaxed);
+            liveVramBudgetMB.store((uint32_t)(localInfo.Budget / (1024ULL * 1024ULL)), std::memory_order_relaxed);
+        }
+        if (gotShared) {
+            liveSharedUsedMB.store((uint32_t)(nonLocalInfo.CurrentUsage / (1024ULL * 1024ULL)), std::memory_order_relaxed);
+        }
+    }
+
+    // Drain Presenter output samples from outRing into buckets/recentOut.
+    // MUST be called strictly OUTSIDE both mtx and outMtx (never nested locks!).
+    void drainOutRing() {
+        for (;;) {
+            OutRingEntry batch[64];
+            uint32_t cnt = 0;
+            {
+                std::lock_guard<std::mutex> olk(outMtx);
+                while (cnt < 64u && outRingHead != outRingTail) {
+                    batch[cnt++] = outRing[outRingHead];
+                    outRingHead = (outRingHead + 1u) & (OUT_RING_CAP - 1u);
+                }
             }
-            if (gotShared) {
-                liveSharedUsedMB.store(sharedMB, std::memory_order_relaxed);
+            if (cnt == 0u) break;
+
+            std::lock_guard<std::mutex> lk(mtx);
+            for (uint32_t i = 0; i < cnt; ++i) {
+                const OutRingEntry& e = batch[i];
+                if (e.bucket != lastDrainedOutBucket) {
+                    sessionBuckets[e.bucket].prevOutDtMs = 0.0f;
+                    manualBuckets[e.bucket].prevOutDtMs = 0.0f;
+                    recentPrevOutDtMs = 0.0f;
+                    lastDrainedOutBucket = e.bucket;
+                }
+                sessionBuckets[e.bucket].addOut(e.outDtMs);
+                if (e.benchRec) {
+                    manualBuckets[e.bucket].addOut(e.outDtMs);
+                }
+                if (e.outDtMs > 0.25f && e.outDtMs < 250.0f) {
+                    float jit = (recentPrevOutDtMs > 0.25f) ? fabsf(e.outDtMs - recentPrevOutDtMs) : 0.0f;
+                    recentPrevOutDtMs = e.outDtMs;
+                    recentOut.push_back({ e.tickMs, e.outDtMs, jit });
+                    while (recentOut.size() > 12000 || (!recentOut.empty() && (e.tickMs - recentOut.front().tickMs) > 30000ULL)) {
+                        recentOut.pop_front();
+                    }
+                } else {
+                    recentPrevOutDtMs = 0.0f;
+                }
             }
         }
     }
@@ -596,6 +677,7 @@ public:
         float baseDtMs, float cpuMs, float gpuUtilPct, float vrrWaitMs, UINT syncInterval)
     {
         if (!telemetryEnabled.load(std::memory_order_relaxed)) return;
+        drainOutRing();
         const uint64_t nowTick = GetTickCount64();
         pollVram(nowTick, false);
 
@@ -613,7 +695,7 @@ public:
             sessionReportFlushed = false;
             sessionBuckets[bucket].addBase(baseDtMs, cpuMs, gpuUtilPct, mlfgMs, vrrWaitMs, vramMB, sharedMB);
 
-            if (baseDtMs > 0.5f && baseDtMs < 500.0f) {
+            if (baseDtMs > 0.25f && baseDtMs < 500.0f) {
                 recentBase.push_back({ nowTick, bucket, fgOn ? activeMult : 1, baseDtMs, cpuMs, mlfgMs, gpuUtilPct, vramMB });
                 while (recentBase.size() > 3600 || (!recentBase.empty() && (nowTick - recentBase.front().tickMs) > 30000ULL)) {
                     recentBase.pop_front();
@@ -646,7 +728,7 @@ public:
         }
 
         if (emitFgOffLog && log) {
-            float fps = (baseDtMs > 0.5f) ? (1000.0f / baseDtMs) : 0.0f;
+            float fps = (baseDtMs > 0.25f) ? (1000.0f / baseDtMs) : 0.0f;
             float gpuEstMs = (gpuUtilPct > 1.0f) ? (baseDtMs * gpuUtilPct * 0.01f) : 0.0f;
             log("[RDNA-MLFG] LIVE [FG=OFF]: frame#%llu | Base=%.1f FPS (%.2f ms) | CPU=%.1f ms | GPU=%.0f%% (~%.1f ms) | VRAM=%u/%u MB%s | Res=%ux%u->%ux%u\n",
                 (unsigned long long)offCnt, fps, baseDtMs, cpuMs, gpuUtilPct, gpuEstMs, vramMB, budgetMB,
@@ -654,31 +736,35 @@ public:
                 prof.renderW ? prof.renderW : prof.displayW, prof.renderH ? prof.renderH : prof.displayH,
                 prof.displayW, prof.displayH);
         }
+
+        // Periodic async session report checkpoint (every 15s) so fast-exit games (e.g. TerminateProcess without
+        // SwapChain destroy / DLL_PROCESS_DETACH, like Crimson Desert) always leave an up-to-date benchmark report!
+        if (lastCheckpointTick == 0) {
+            lastCheckpointTick = nowTick;
+        } else if ((nowTick - lastCheckpointTick) >= 15000ULL) {
+            maybeCheckpointSessionReport(nowTick);
+        }
     }
 
     void recordOutputPresent(bool fgOn, int selectedMode, int activeMult, float outDtMs) {
         if (!telemetryEnabled.load(std::memory_order_relaxed)) return;
         const int bucket = resolveBucket(fgOn, selectedMode, activeMult);
         const uint64_t nowTick = GetTickCount64();
-        std::lock_guard<std::mutex> lk(mtx);
-        sessionBuckets[bucket].addOut(outDtMs);
-        if (benchRecording.load(std::memory_order_relaxed)) {
-            manualBuckets[bucket].addOut(outDtMs);
+        const bool rec = benchRecording.load(std::memory_order_relaxed);
+        std::lock_guard<std::mutex> olk(outMtx);
+        uint32_t nextTail = (outRingTail + 1u) & (OUT_RING_CAP - 1u);
+        if (nextTail == outRingHead) {
+            outRingHead = (outRingHead + 1u) & (OUT_RING_CAP - 1u); // overwrite oldest if consumer paused
         }
-        if (outDtMs > 0.25f && outDtMs < 250.0f) {
-            float jit = (recentPrevOutDtMs > 0.25f) ? fabsf(outDtMs - recentPrevOutDtMs) : 0.0f;
-            recentPrevOutDtMs = outDtMs;
-            recentOut.push_back({ nowTick, outDtMs, jit });
-            while (recentOut.size() > 12000 || (!recentOut.empty() && (nowTick - recentOut.front().tickMs) > 30000ULL)) {
-                recentOut.pop_front();
-            }
-        }
+        outRing[outRingTail] = { nowTick, bucket, outDtMs, rec };
+        outRingTail = nextTail;
     }
 
     // Live [F7] benchmark toggle -> returns true if now recording, false if just stopped & exported!
     bool toggleManualBenchmark() {
         if (!telemetryEnabled.load(std::memory_order_relaxed)) return false;
         if (!benchRecording.load(std::memory_order_acquire)) {
+            drainOutRing();
             std::lock_guard<std::mutex> lk(mtx);
             for (int i = 0; i < BUCKET_COUNT; ++i) manualBuckets[i].clear();
             manualRows.clear();
@@ -693,6 +779,7 @@ public:
             return true;
         } else {
             benchRecording.store(false, std::memory_order_release);
+            drainOutRing();
             exportManualBenchmark();
             return false;
         }
@@ -707,6 +794,7 @@ public:
 
     void flushSessionReport(const char* reason) {
         if (!telemetryEnabled.load(std::memory_order_relaxed)) return;
+        drainOutRing();
         std::lock_guard<std::mutex> lk(mtx);
         if (sessionReportFlushed) return;
         uint64_t totalF = 0;
@@ -714,12 +802,65 @@ public:
         if (totalF < 10) return;
         sessionReportFlushed = true;
 
-        std::string report = buildReportText("SESSION AUTO-BENCHMARK SUMMARY", reason, sessionBuckets);
+        std::string report = buildReportText(prof, "SESSION AUTO-BENCHMARK SUMMARY", reason, sessionBuckets);
         if (log) log("%s", report.c_str());
 
         writeTextFile(prof.gameDir + "rdna_mlfg_benchmark_report.txt", report);
         if (!prof.localDir.empty()) {
             writeTextFile(prof.localDir + "\\last_benchmark_report.txt", report);
+        }
+    }
+
+    void maybeCheckpointSessionReport(uint64_t nowTick) {
+        if (!telemetryEnabled.load(std::memory_order_relaxed)) return;
+        bool expected = false;
+        if (!checkpointInFlight.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) return;
+
+        struct CheckpointPayload {
+            TelemetryEngine* engine = nullptr;
+            GraphicsProfile  prof{};
+            ModeStats        buckets[BUCKET_COUNT];
+        };
+        CheckpointPayload* pl = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            lastCheckpointTick = nowTick;
+            if (sessionReportFlushed) {
+                checkpointInFlight.store(false, std::memory_order_release);
+                return;
+            }
+            uint64_t totalF = 0;
+            for (int i = 0; i < BUCKET_COUNT; ++i) totalF += sessionBuckets[i].totalBaseFrames;
+            if (totalF < 30 || (totalF - lastCheckpointFrames) < 30) {
+                checkpointInFlight.store(false, std::memory_order_release);
+                return;
+            }
+            lastCheckpointFrames = totalF;
+            pl = new CheckpointPayload();
+            pl->engine = this;
+            pl->prof = prof;
+            for (int i = 0; i < BUCKET_COUNT; ++i) pl->buckets[i] = sessionBuckets[i];
+        }
+
+        auto worker = [](LPVOID rawArg) -> DWORD {
+            CheckpointPayload* p = (CheckpointPayload*)rawArg;
+            if (p) {
+                std::string report = buildReportText(p->prof, "SESSION AUTO-BENCHMARK SUMMARY", "live-checkpoint", p->buckets);
+                writeTextFile(p->prof.gameDir + "rdna_mlfg_benchmark_report.txt", report);
+                if (!p->prof.localDir.empty()) {
+                    writeTextFile(p->prof.localDir + "\\last_benchmark_report.txt", report);
+                }
+                if (p->engine) p->engine->checkpointInFlight.store(false, std::memory_order_release);
+                delete p;
+            }
+            return 0;
+        };
+        HANDLE hTh = CreateThread(nullptr, 0, worker, pl, 0, nullptr);
+        if (hTh) {
+            CloseHandle(hTh);
+        } else {
+            checkpointInFlight.store(false, std::memory_order_release);
+            delete pl;
         }
     }
 
@@ -734,6 +875,8 @@ public:
         if (!collectInFlight.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
             return false;
         }
+
+        drainOutRing();
 
         struct CollectPayload {
             TelemetryEngine* engine = nullptr;
@@ -1085,14 +1228,25 @@ private:
 
     static void writeTextFile(const std::string& path, const std::string& text) {
         if (path.empty()) return;
-        FILE* f = fopen(path.c_str(), "wb");
+        std::string tmpPath = path + ".tmp";
+        FILE* f = fopen(tmpPath.c_str(), "wb");
         if (f) {
             fwrite(text.data(), 1, text.size(), f);
             fclose(f);
+            if (MoveFileExA(tmpPath.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+                return;
+            }
+            DeleteFileA(tmpPath.c_str());
+        }
+        FILE* fd = fopen(path.c_str(), "wb");
+        if (fd) {
+            fwrite(text.data(), 1, text.size(), fd);
+            fclose(fd);
         }
     }
 
     void maybeLogSessionHeader() {
+        if (headerMetadataLoggedAtomic.load(std::memory_order_acquire)) return;
         TeleLogFn logFn = nullptr;
         GraphicsProfile snap;
         {
@@ -1100,6 +1254,7 @@ private:
             if (headerMetadataLogged || !log) return;
             if (prof.gpuName.empty() || prof.backendPath == "UNKNOWN" || prof.backendPath.empty() || prof.displayW == 0) return;
             headerMetadataLogged = true;
+            headerMetadataLoggedAtomic.store(true, std::memory_order_release);
             logFn = log;
             snap = prof;
         }
@@ -1346,7 +1501,9 @@ private:
             snap.allowAsync ? 1 : 0, snap.hudlessAttached ? 1 : 0, snap.antiLag2Active ? 1 : 0, snap.fovDeg);
     }
 
-    std::string buildReportText(const char* title, const char* reason, const ModeStats buckets[BUCKET_COUNT]) {
+    static std::string buildReportText(
+        const GraphicsProfile& prof, const char* title, const char* reason, const ModeStats buckets[BUCKET_COUNT])
+    {
         char buf[512];
         std::string out;
         out += "\n========================================================================================================================================\n";
@@ -1437,20 +1594,12 @@ private:
         return out;
     }
 
-    void exportManualBenchmark() {
-        std::string report;
-        std::vector<CsvBenchRow> rowsCopy;
-        std::string gDir, lDir;
-        GraphicsProfile snapProf;
-        {
-            std::lock_guard<std::mutex> lk(mtx);
-            report = buildReportText("F7 MANUAL BENCHMARK", "user-F7", manualBuckets);
-            rowsCopy = manualRows;
-            gDir = prof.gameDir;
-            lDir = prof.localDir;
-            snapProf = prof;
-        }
-        if (log) log("%s", report.c_str());
+    static void writeManualBenchmarkFiles(
+        const GraphicsProfile& snapProf, TeleLogFn logFn,
+        const ModeStats buckets[BUCKET_COUNT], const std::vector<CsvBenchRow>& rowsCopy)
+    {
+        std::string report = buildReportText(snapProf, "F7 MANUAL BENCHMARK", "user-F7", buckets);
+        if (logFn) logFn("%s", report.c_str());
 
         SYSTEMTIME st{};
         GetLocalTime(&st);
@@ -1461,8 +1610,8 @@ private:
         std::string repName = std::string("rdna_mlfg_bench_") + stamp + "_report.txt";
         std::string csvName = std::string("rdna_mlfg_bench_") + stamp + ".csv";
 
-        writeTextFile(gDir + repName, report);
-        if (!lDir.empty()) writeTextFile(lDir + "\\" + repName, report);
+        writeTextFile(snapProf.gameDir + repName, report);
+        if (!snapProf.localDir.empty()) writeTextFile(snapProf.localDir + "\\" + repName, report);
 
         char csvHdr[512];
         snprintf(csvHdr, sizeof(csvHdr),
@@ -1487,12 +1636,55 @@ private:
                 r.vramUsedMB, r.vramBudgetMB, r.renderW, r.renderH, r.displayW, r.displayH);
             csv += line;
         }
-        writeTextFile(gDir + csvName, csv);
-        if (!lDir.empty()) writeTextFile(lDir + "\\" + csvName, csv);
+        writeTextFile(snapProf.gameDir + csvName, csv);
+        if (!snapProf.localDir.empty()) writeTextFile(snapProf.localDir + "\\" + csvName, csv);
 
-        if (log) {
-            log("[RDNA-MLFG] [BENCH] Saved %zu frames -> %s%s & %s%s\n",
-                rowsCopy.size(), gDir.c_str(), repName.c_str(), gDir.c_str(), csvName.c_str());
+        if (logFn) {
+            logFn("[RDNA-MLFG] [BENCH] Saved %zu frames -> %s%s & %s%s\n",
+                rowsCopy.size(), snapProf.gameDir.c_str(), repName.c_str(), snapProf.gameDir.c_str(), csvName.c_str());
+        }
+    }
+
+    void exportManualBenchmark() {
+        bool expected = false;
+        if (!benchExportInFlight.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+            return;
+        }
+        struct BenchExportPayload {
+            TelemetryEngine* engine = nullptr;
+            GraphicsProfile  prof{};
+            TeleLogFn        logFn = nullptr;
+            ModeStats        buckets[BUCKET_COUNT];
+            std::vector<CsvBenchRow> rows;
+        };
+        BenchExportPayload* pl = new BenchExportPayload();
+        pl->engine = this;
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            pl->prof  = prof;
+            pl->logFn = log;
+            for (int i = 0; i < BUCKET_COUNT; ++i) {
+                pl->buckets[i] = std::move(manualBuckets[i]);
+                manualBuckets[i].clear();
+            }
+            pl->rows.swap(manualRows);
+        }
+
+        auto worker = [](LPVOID rawArg) -> DWORD {
+            BenchExportPayload* p = (BenchExportPayload*)rawArg;
+            if (!p) return 1;
+            writeManualBenchmarkFiles(p->prof, p->logFn, p->buckets, p->rows);
+            if (p->engine) p->engine->benchExportInFlight.store(false, std::memory_order_release);
+            delete p;
+            return 0;
+        };
+        HANDLE hTh = CreateThread(nullptr, 0, worker, pl, 0, nullptr);
+        if (hTh) {
+            CloseHandle(hTh);
+        } else {
+            writeManualBenchmarkFiles(pl->prof, pl->logFn, pl->buckets, pl->rows);
+            benchExportInFlight.store(false, std::memory_order_release);
+            delete pl;
         }
     }
 };

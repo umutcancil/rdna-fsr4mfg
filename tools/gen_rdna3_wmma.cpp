@@ -183,9 +183,9 @@ uint ScrFp16(uint origOff) { return 58397248u + (origOff << 1u); }
 static std::string gen154() {
     std::ostringstream os;
     os << "// Zero-alloca 2x2-tiled RDNA 3 FP16 WMMA shader for mlfi_4k_pass154\n";
-    os << kHwHeader << "\n[numthreads(32, 1, 1)]\n";
+    os << kHwHeader << "\n[WaveSize(32)]\n[numthreads(32, 1, 1)]\n";
     os << "void mlfi_4k_pass154(uint3 _gid : SV_GroupID, uint3 _tid : SV_DispatchThreadID, uint3 _gtid : SV_GroupThreadID) {\n";
-    os << "    uint gx = _gid.x, gy = _gid.y, gz = _gid.z, gtid = _gtid.x;\n";
+    os << "    uint gx = _gid.x, gy = _gid.y, gz = _gid.z, gtid = _gtid.x & 31u;\n";
     os << "    uint oc0 = gz << 1u;\n";
     os << "    WM c00 = LoadBiasAcc(10372992u + (oc0 << 6u)); WM c01 = c00;\n";
     os << "    WM c10 = LoadBiasAcc(10372992u + ((oc0 | 1u) << 6u)); WM c11 = c10;\n";
@@ -227,9 +227,9 @@ static std::string gen154() {
 static std::string gen156() {
     std::ostringstream os;
     os << "// Zero-alloca Multi-Wave-OC(3) 2x-tiled RDNA 3 FP16 WMMA shader for mlfi_4k_pass156\n";
-    os << kHwHeader << "\n[numthreads(32, 1, 3)]\n";
+    os << kHwHeader << "\n[WaveSize(32)]\n[numthreads(32, 1, 3)]\n";
     os << "void mlfi_4k_pass156(uint3 _gid : SV_GroupID, uint3 _tid : SV_DispatchThreadID, uint3 _gtid : SV_GroupThreadID) {\n";
-    os << "    uint gx = _gid.x, gy = _gid.y, gz = _gid.z, gtid = _gtid.x, oc = gz * 3u + _gtid.z;\n";
+    os << "    uint gx = _gid.x, gy = _gid.y, gz = _gid.z, gtid = _gtid.x & 31u, oc = gz * 3u + WaveReadLaneFirst(_gtid.z);\n";
     os << "    WM c0 = LoadBiasAcc(10385408u + oc * 64u); WM c1 = c0;\n";
     os << "    uint y0 = (gy << 1u) | 1u, y1 = y0 + 1u, x0 = (gx << 11u) | 32u;\n";
     os << "    uint r0 = 30784u * y0 + x0, r1 = 30784u * y1 + x0;\n";
@@ -259,9 +259,9 @@ static std::string gen156() {
 static std::string gen166() {
     std::ostringstream os;
     os << "// Zero-alloca Multi-Wave-OC(4) 2x-tiled RDNA 3 FP16 WMMA shader for mlfi_4k_pass166\n";
-    os << kHwHeader << "\n[numthreads(32, 1, 4)]\n";
+    os << kHwHeader << "\n[WaveSize(32)]\n[numthreads(32, 1, 4)]\n";
     os << "void mlfi_4k_pass166(uint3 _gid : SV_GroupID, uint3 _tid : SV_DispatchThreadID, uint3 _gtid : SV_GroupThreadID) {\n";
-    os << "    uint gx = _gid.x, gy = _gid.y, gz = _gid.z, gtid = _gtid.x, oc = (gz << 2u) + _gtid.z;\n";
+    os << "    uint gx = _gid.x, gy = _gid.y, gz = _gid.z, gtid = _gtid.x & 31u, oc = (gz << 2u) + WaveReadLaneFirst(_gtid.z);\n";
     os << "    WM c0 = LoadBiasAcc(10447104u + oc * 64u); WM c1 = c0;\n";
     os << "    uint y0 = (gy << 1u) | 1u, y1 = y0 + 1u, x0 = (gx << 10u) | 16u;\n";
     os << "    uint r0 = 7712u * y0 + x0, r1 = 7712u * y1 + x0;\n";
@@ -300,9 +300,9 @@ static std::string genPlanar3x3(const PlanarConv3x3& p) {
     std::ostringstream os;
     uint32_t wOcStride = (uint32_t)p.nIc * 4608u;
     os << "// Zero-alloca Multi-Wave-OC(" << p.nOc << ") 2x-tiled RDNA 3 FP16 WMMA 3x3 Conv + LeakyReLU(0.2) for mlfi_4k_pass" << p.passId << "\n";
-    os << kHwHeader << "\n[numthreads(32, 1, " << p.nOc << ")]\n";
+    os << kHwHeader << "\n[WaveSize(32)]\n[numthreads(32, 1, " << p.nOc << ")]\n";
     os << "void mlfi_4k_pass" << p.passId << "(uint3 _gid : SV_GroupID, uint3 _tid : SV_DispatchThreadID, uint3 _gtid : SV_GroupThreadID) {\n";
-    os << "    uint gx = _gid.x, gy = _gid.y, gz = _gid.z, gtid = _gtid.x, oc = gz * " << p.nOc << "u + _gtid.z;\n";
+    os << "    uint gx = _gid.x, gy = _gid.y, gz = _gid.z, gtid = _gtid.x & 31u, oc = gz * " << p.nOc << "u + WaveReadLaneFirst(_gtid.z);\n";
     os << "    WM c0 = LoadBiasAcc(" << p.Bias0 << "u + oc * 64u); WM c1 = c0;\n";
     os << "    uint xBase = gx << 10u;\n";
     os << "    uint row0 = " << p.rowStride << "u * gy + xBase;\n";
@@ -344,9 +344,9 @@ static const std::vector<Stride2Conv2x2> kStride2 = {
 static std::string genStride2(const Stride2Conv2x2& p) {
     std::ostringstream os;
     os << "// Zero-alloca Multi-Wave-OC(" << p.nOc << ") 2x-tiled RDNA 3 FP16 WMMA Stride-2 2x2 Conv for mlfi_4k_pass" << p.passId << "\n";
-    os << kHwHeader << "\n[numthreads(32, 1, " << p.nOc << ")]\n";
+    os << kHwHeader << "\n[WaveSize(32)]\n[numthreads(32, 1, " << p.nOc << ")]\n";
     os << "void mlfi_4k_pass" << p.passId << "(uint3 _gid : SV_GroupID, uint3 _tid : SV_DispatchThreadID, uint3 _gtid : SV_GroupThreadID) {\n";
-    os << "    uint gx = _gid.x, gy = _gid.y, gz = _gid.z, gtid = _gtid.x, oc = gz * " << p.nOc << "u + _gtid.z;\n";
+    os << "    uint gx = _gid.x, gy = _gid.y, gz = _gid.z, gtid = _gtid.x & 31u, oc = gz * " << p.nOc << "u + WaveReadLaneFirst(_gtid.z);\n";
     os << "    WM c0 = LoadBiasAcc(" << p.Bias0 << "u + oc * 64u); WM c1 = c0;\n";
     os << "    uint y0 = (gy << 1u) | 1u, y1 = y0 + 1u, x0 = (gx << 12u) | 64u;\n";
     os << "    uint r0 = " << p.inRowStride << "u * y0 + x0 + " << p.inBase << "u;\n";
@@ -376,9 +376,9 @@ static std::string genStride2(const Stride2Conv2x2& p) {
 static std::string gen186() {
     std::ostringstream os;
     os << "// Zero-alloca 4-Wave Parallel Subpixel RDNA 3 FP16 WMMA 2x2 Upsample for mlfi_4k_pass186\n";
-    os << kHwHeader << "\n[numthreads(32, 1, 4)]\n";
+    os << kHwHeader << "\n[WaveSize(32)]\n[numthreads(32, 1, 4)]\n";
     os << "void mlfi_4k_pass186(uint3 _gid : SV_GroupID, uint3 _tid : SV_DispatchThreadID, uint3 _gtid : SV_GroupThreadID) {\n";
-    os << "    uint gx = _gid.x, gy = _gid.y, gz = _gid.z, gtid = _gtid.x, sub = _gtid.z;\n";
+    os << "    uint gx = _gid.x, gy = _gid.y, gz = _gid.z, gtid = _gtid.x & 31u, sub = WaveReadLaneFirst(_gtid.z);\n";
     os << "    uint inOff = 7712u * (gy + 1u) + ((gx << 8u) | 16u) + 6292992u;\n";
     os << "    WM a = LoadBiasAcc(10647680u + (gz << 6u));\n";
     os << "    uint wSub = (sub == 0u) ? 0u : ((sub == 1u) ? 1024u : ((sub == 2u) ? 512u : 1536u));\n";
@@ -587,6 +587,7 @@ float Dot16Acc(uint4 aLoU, uint4 aHiU, TileB b, float acc) {
     return s0 + s1;
 }
 
+[WaveSize(32)]
 [numthreads(32, 1, 1)]
 void mlfi_4k_pass188(uint3 _gid : SV_GroupID, uint3 _tid : SV_DispatchThreadID, uint3 _gtid : SV_GroupThreadID) {
     uint gx = _gid.x, gy = _gid.y, gz = _gid.z, lane = _gtid.x & 31u;

@@ -93,12 +93,22 @@ public:
 
     void releaseGpu() {
         if (m_patchTex)  { m_patchTex->Release();  m_patchTex = nullptr; }
-        if (m_cbUpload)  { m_cbUpload->Release();  m_cbUpload = nullptr; }
+        if (m_cbUpload)  {
+            if (m_cbMapped) {
+                D3D12_RANGE emptyRange = {0, 0};
+                m_cbUpload->Unmap(0, &emptyRange);
+                m_cbMapped = nullptr;
+            }
+            m_cbUpload->Release();
+            m_cbUpload = nullptr;
+        }
         if (m_descHeap)  { m_descHeap->Release();  m_descHeap = nullptr; }
         if (m_pso)       { m_pso->Release();       m_pso = nullptr; }
         if (m_rootSig)   { m_rootSig->Release();   m_rootSig = nullptr; }
         m_dev = nullptr;
         m_patchFmt = DXGI_FORMAT_UNKNOWN;
+        m_cbGpuVa = 0;
+        m_cbSlotIdx = 0;
     }
 
     // Poll hotkeys once per base frame (only when this game process owns the foreground window).
@@ -111,9 +121,10 @@ public:
         if (outCollectLog)  *outCollectLog = false;
         HWND fg = GetForegroundWindow();
         if (fg) {
+            static const DWORD s_curPid = GetCurrentProcessId();
             DWORD fgPid = 0;
             GetWindowThreadProcessId(fg, &fgPid);
-            if (fgPid != GetCurrentProcessId()) return false;
+            if (fgPid != s_curPid) return false;
         }
         (void)gameHwnd;
 
@@ -140,12 +151,32 @@ public:
             m_typingDigits = 0;
         };
 
+        auto syncMenuKeys = [&]() {
+            m_prevLeft  = (GetAsyncKeyState(VK_LEFT)   & 0x8000) != 0;
+            m_prevRight = (GetAsyncKeyState(VK_RIGHT)  & 0x8000) != 0;
+            m_prevUp    = (GetAsyncKeyState(VK_UP)     & 0x8000) != 0;
+            m_prevDown  = (GetAsyncKeyState(VK_DOWN)   & 0x8000) != 0;
+            m_prevSpace = (GetAsyncKeyState(VK_SPACE)  & 0x8000) != 0;
+            m_prevEnter = (GetAsyncKeyState(VK_RETURN) & 0x8000) != 0;
+            m_prevBksp  = (GetAsyncKeyState(VK_BACK)   & 0x8000) != 0;
+            for (int d = 0; d <= 9; d++) {
+                m_prevDigit[d] = ((GetAsyncKeyState('0' + d) & 0x8000) != 0) ||
+                                 ((GetAsyncKeyState(VK_NUMPAD0 + d) & 0x8000) != 0);
+            }
+        };
+
         bool changed = false;
-        bool shiftHeld = ((GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0);
+        bool menuJustOpened = false;
 
         if (rising(VK_HOME, m_prevHome)) {
-            if (m_menuOpen) commitTyping(changed);
-            m_menuOpen = !m_menuOpen;
+            if (m_menuOpen) {
+                commitTyping(changed);
+                m_menuOpen = false;
+            } else {
+                m_menuOpen = true;
+                syncMenuKeys();
+                menuJustOpened = true;
+            }
         }
         if (rising(VK_F7, m_prevF7)) {
             if (outToggleBench) *outToggleBench = true;
@@ -157,18 +188,25 @@ public:
 
         // Global quick-switch hotkeys (work even with menu closed, showing 2.8s toast)
         // F12=DFG, F9=2X, F10=3X, F11=4X, Shift+F10=5X, Shift+F11=6X
+        const bool trigF12 = rising(VK_F12, m_prevF12);
+        const bool trigF9  = rising(VK_F9,  m_prevF9);
+        const bool trigF10 = rising(VK_F10, m_prevF10);
+        const bool trigF11 = rising(VK_F11, m_prevF11);
+        const bool needShift = trigF10 || trigF11 || (m_menuOpen && !menuJustOpened);
+        const bool shiftHeld = needShift && ((GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0);
+
         int quickMode = cfg.selectedMode;
-        if (rising(VK_F12, m_prevF12)) quickMode = MODE_DFG;
-        if (rising(VK_F9,  m_prevF9))  quickMode = 2;
-        if (rising(VK_F10, m_prevF10)) quickMode = shiftHeld ? 5 : 3;
-        if (rising(VK_F11, m_prevF11)) quickMode = shiftHeld ? 6 : 4;
+        if (trigF12) quickMode = MODE_DFG;
+        if (trigF9)  quickMode = 2;
+        if (trigF10) quickMode = shiftHeld ? 5 : 3;
+        if (trigF11) quickMode = shiftHeld ? 6 : 4;
         if (quickMode != cfg.selectedMode) {
             cfg.selectedMode = quickMode;
             changed = true;
             m_toastUntilTick = GetTickCount64() + 2800ULL;
         }
 
-        if (m_menuOpen) {
+        if (m_menuOpen && !menuJustOpened) {
             if (rising(VK_UP, m_prevUp)) {
                 commitTyping(changed);
                 m_selectedRow = (m_selectedRow + 3) % 4;
@@ -299,19 +337,6 @@ public:
                 if (telemetryEnabled && (trigEnter || trigSpace)) {
                     if (outCollectLog) *outCollectLog = true;
                 }
-            }
-        } else {
-            // Keep edge trackers synced while menu closed so opening menu never fires stale presses
-            m_prevLeft  = (GetAsyncKeyState(VK_LEFT)   & 0x8000) != 0;
-            m_prevRight = (GetAsyncKeyState(VK_RIGHT)  & 0x8000) != 0;
-            m_prevUp    = (GetAsyncKeyState(VK_UP)     & 0x8000) != 0;
-            m_prevDown  = (GetAsyncKeyState(VK_DOWN)   & 0x8000) != 0;
-            m_prevSpace = (GetAsyncKeyState(VK_SPACE)  & 0x8000) != 0;
-            m_prevEnter = (GetAsyncKeyState(VK_RETURN) & 0x8000) != 0;
-            m_prevBksp  = (GetAsyncKeyState(VK_BACK)   & 0x8000) != 0;
-            for (int d = 0; d <= 9; d++) {
-                m_prevDigit[d] = ((GetAsyncKeyState('0' + d) & 0x8000) != 0) ||
-                                 ((GetAsyncKeyState(VK_NUMPAD0 + d) & 0x8000) != 0);
             }
         }
 
@@ -503,17 +528,9 @@ public:
             }
         }
 
-        static constexpr UINT CB_STRIDE = 1024u;
-        static constexpr UINT CB_SLOTS  = 16u;
-        UINT cbSlot = (m_cbSlotIdx++) % CB_SLOTS;
-        UINT cbOffset = cbSlot * CB_STRIDE;
-
-        void* mapped = nullptr;
-        D3D12_RANGE zeroRange = {0, 0};
-        if (SUCCEEDED(m_cbUpload->Map(0, &zeroRange, &mapped)) && mapped) {
-            memcpy((uint8_t*)mapped + cbOffset, &cb, sizeof(cb));
-            m_cbUpload->Unmap(0, nullptr);
-        }
+        const UINT cbSlot = (m_cbSlotIdx++) % CB_SLOTS;
+        const UINT cbOffset = cbSlot * CB_STRIDE;
+        memcpy(m_cbMapped + cbOffset, &cb, sizeof(cb));
 
         // 1. Copy region from backBuffer (PRESENT -> COPY_SOURCE) into m_patchTex
         D3D12_RESOURCE_BARRIER b1[2] = {};
@@ -538,7 +555,7 @@ public:
         cl->SetDescriptorHeaps(1, heaps);
         cl->SetComputeRootSignature(m_rootSig);
         cl->SetPipelineState(m_pso);
-        cl->SetComputeRootConstantBufferView(0, m_cbUpload->GetGPUVirtualAddress() + cbOffset);
+        cl->SetComputeRootConstantBufferView(0, m_cbGpuVa + cbOffset);
         cl->SetComputeRootDescriptorTable(1, m_descHeap->GetGPUDescriptorHandleForHeapStart());
         cl->Dispatch((pw + 7u) / 8u, (ph + 7u) / 8u, 1u);
 
@@ -562,6 +579,10 @@ public:
     }
 
 private:
+    static constexpr UINT CB_STRIDE = 1024u;
+    static constexpr UINT CB_SLOTS  = 64u;
+    static_assert(sizeof(OverlayCB) <= CB_STRIDE, "OverlayCB exceeds CB_STRIDE");
+
     ID3D12Device* m_dev = nullptr;
     DXGI_FORMAT m_patchFmt = DXGI_FORMAT_UNKNOWN;
     ID3D12RootSignature* m_rootSig = nullptr;
@@ -569,6 +590,8 @@ private:
     ID3D12DescriptorHeap* m_descHeap = nullptr;
     ID3D12Resource* m_patchTex = nullptr;
     ID3D12Resource* m_cbUpload = nullptr;
+    uint8_t*        m_cbMapped = nullptr;
+    D3D12_GPU_VIRTUAL_ADDRESS m_cbGpuVa = 0;
     UINT            m_cbSlotIdx = 0;
 
     static DXGI_FORMAT stripSrgb(DXGI_FORMAT f) {
@@ -597,7 +620,7 @@ private:
     }
 
     bool ensureResources(ID3D12Device* dev, DXGI_FORMAT uavFmt) {
-        if (m_dev == dev && m_patchFmt == uavFmt && m_pso && m_patchTex) return true;
+        if (m_dev == dev && m_patchFmt == uavFmt && m_pso && m_patchTex && m_cbUpload && m_cbMapped) return true;
         releaseGpu();
         m_dev = dev;
 
@@ -668,13 +691,22 @@ private:
         D3D12_HEAP_PROPERTIES hpUp = {}; hpUp.Type = D3D12_HEAP_TYPE_UPLOAD;
         D3D12_RESOURCE_DESC bd = {};
         bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        bd.Width = 1024 * 16; // 16-slot x 1024 B CB ring (fits 48B header + 880B 11-row x 80-char text)
+        bd.Width = (UINT64)CB_STRIDE * (UINT64)CB_SLOTS; // 64-slot x 1024 B CB ring (covers 48+ in-flight 6X sub-frames)
         bd.Height = 1; bd.DepthOrArraySize = 1; bd.MipLevels = 1;
         bd.SampleDesc.Count = 1; bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
         if (FAILED(dev->CreateCommittedResource(&hpUp, D3D12_HEAP_FLAG_NONE, &bd,
                 D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&m_cbUpload)))) {
             releaseGpu(); return false;
         }
+
+        void* mapped = nullptr;
+        D3D12_RANGE zeroRange = {0, 0};
+        if (FAILED(m_cbUpload->Map(0, &zeroRange, &mapped)) || !mapped) {
+            releaseGpu(); return false;
+        }
+        m_cbMapped = (uint8_t*)mapped;
+        m_cbGpuVa = m_cbUpload->GetGPUVirtualAddress();
+        m_cbSlotIdx = 0;
 
         m_patchFmt = uavFmt;
         return true;
