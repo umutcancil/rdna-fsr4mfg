@@ -101,7 +101,15 @@ jobs:
           > [!IMPORTANT]
           > **Zero Proprietary Binaries / Zero Derived Shaders**: Built directly from source on GitHub Actions with **zero AMD dependencies** and audited via ``objdump -p`` for zero MinGW/pthread runtime DLLs. On **RDNA 4**, zero local shader packs are needed. On **RDNA 3/3.5 & RDNA 2**, local shader packs (``rdna3_island.bin`` / ``rdna2_shaders.bin``) are generated locally on your PC via ``setup_shaders.bat`` from your own official AMD FSR 4.0.2 (``4.0.2.4555``, ``~28.3 MB``) DLL.
 
-          ## What's New in $tag — FIFO=2 Hybrid Pacer, RDNA 2 Live Verification, Base-Preserving DFG & Fast-Exit Auto-Reports
+          ## What's New in $tag — QPC Pacer for 2× + Unlimited Zero-Leak CL Vtable Hook
+          - **``2×`` Mode Upgraded to Our ``fifo=2`` QPC Trimmed-Mean Pacer (``v1.5.3``)**:
+            - Extended our outlier-immune QPC ``pacerRing[10]`` + ``-12%`` ratchet-unwind pacer to ``2×`` (replacing AMD's stock variance-shrinking ``halfDelta = avg*0.5 - stddev*kVar - safetyOffset`` which caused alternating short/long intervals and full-base-frame P99 spikes).
+            - **Live Crimson Desert 1440p (RX 7800 XT) Verification**: ``2×`` Output ``1% Low`` jumped from ``51.6–60.8 FPS`` (``P99 19.4 ms``) to **``116.0–121.5 FPS`` (``P99 8.2–8.6 ms``)** and jitter dropped from ``0.56–0.86 ms`` to **``0.34–0.40 ms``** (matching ``3×``), while restoring a strictly monotonic Base FPS ladder (``2× > 3× > 4× > 5× > 6×``). Also improves RDNA 2 ``2×`` ``1% Low`` by ``+61%`` (``55.2 → 89.0 FPS``) and cuts VRR-cap ``2×`` jitter ``6×`` (``0.48 → 0.08 ms``).
+          - **Root-Cause Fix for Multi-SwapChain ``3×–6×`` Fallback to ``2×`` (Unlimited Zero-Leak CL Vtable Hook)**:
+            - Fixed a bug in games allocating per-CommandList heap vtable copies across SwapChain recreations (e.g. Crimson Desert after 3+ SwapChain recreations / graphics menu toggles), where a fixed 4-entry vtable cache filled with dead heap pointers and caused ``3×–6×`` to silently fall back to ``2×``.
+            - Replaced the fixed cache with a **live slot check** (automatically catching heap-address reuse and ``Reset()`` vtable swaps) plus **function-identity deduplication** on ``(origDispatch, origSetPSO)`` — consuming **zero** table slots across unlimited SwapChain recreations (``overrides=0``, verified across an 8-cycle heap-vtable + address-reuse stress test).
+            - *No shader pack recompile needed when upgrading from ``v1.5.2``.*
+          - **Previous Highlights (``v1.5.2`` – ``v1.4.9``)**:
           - **``fifo=2`` Hybrid Pacer + RDNA 2 ``G0`` Overshoot Compensation (``v1.5.2``)**:
             - Drives AMD's native ``*outDelay0`` / ``*outDelay1`` sleeps outside the ``R_n`` lock with zero Presenter-side ``CASE 2`` sleep, restoring full ``fifo=2`` GPU overlap across ``3×–6×`` on both **RDNA 3 (RX 7800 XT: ``91–97%`` GPU, ``0.10–0.20 ms`` frame symmetry)** and **RDNA 2 (RX 6800: ``0.30–0.55 ms`` jitter across ``3×–6×``, ``4×`` CPU wait reduced ``18.6 → 12.7 ms``)**.
             - Added open-loop ``5×/6×`` RDNA 2 ``G0`` floor compensation (driven by hardware ``ID3D12QueryHeap`` MLFG GPU timing, zero feedback loop) and multiplicative ``-12%`` ratchet unwind to eliminate the RDNA 2 ``5×/6×`` fixed-point ceiling when Software-WMMA ``dtR2G0`` exceeds nominal ``base/N``.
@@ -111,7 +119,6 @@ jobs:
             - Blocks ``DFG`` step-ups for ``2.5 s`` after ``>100 ms`` game loading / shader-compile hitches so transient stutters never trigger false ``5× → 6×`` jumps.
           - **Fast-Exit Periodic Atomic Benchmark Checkpoints**:
             - Writes ``rdna_mlfg_benchmark_report.txt`` and ``%LOCALAPPDATA%\RDNA3-MLFG\last_benchmark_report.txt`` asynchronously every ``15 s`` via atomic ``.tmp`` rename so games that exit via ``TerminateProcess`` (e.g. Crimson Desert) always leave a complete session benchmark report.
-          - **Previous Highlights (``v1.5.1.1`` – ``v1.4.9``)**:
           - **Privacy-Safe ``COLLECT LOG [ENTER]`` Snapshot & Telemetry Toggles (``v1.5.1.1``)**:
             - Added ``COLLECT LOG [ENTER]`` in the bottom-right shortcut bar of the ``[Home]`` overlay (matching the bottom shortcut font & color, selectable via ``↑/↓`` + ``Enter``/``Space``, dimmed/disabled when ``Telemetry=0``). Exports a non-blocking background snapshot (``mlfg_log_YYYYMMDD_HHMMSS.txt``) with GPU/driver/backend/INI/30s frametime & jitter samples and ``%USERPROFILE%`` path sanitization.
             - Added ``Telemetry=1`` and ``GpuTimestamps=1`` switches in ``rdna3_mlfg.ini``, moved ``IDXGIAdapter3::QueryVideoMemoryInfo`` out of the telemetry mutex lock, added ``[SESSION-HDR]`` + CSV metadata headers, symmetric metric alignment on the overlay, and ``.github/ISSUE_TEMPLATE/bug_report.yml``.

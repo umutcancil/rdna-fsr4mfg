@@ -277,19 +277,27 @@ struct EngineState {
     // Temporary hook for IDXGIFactory2::CreateSwapChainForHwnd
     HRESULT (STDMETHODCALLTYPE *origCreateScForHwnd)(IDXGIFactory2*, IUnknown*, HWND, const DXGI_SWAP_CHAIN_DESC1*, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC*, IDXGIOutput*, IDXGISwapChain1**) = nullptr;
 
-    // Persistent one-time CL vtable hooks for pass190 multi-t execution (filtered STRICTLY by curDispatchCl!)
-    // CRITICAL: In multi-threaded DX12 games (e.g. Cyberpunk 2077 with 15 render worker threads), all
-    // ID3D12GraphicsCommandList instances share the same D3D12Core vtable. Never per-frame VirtualProtect,
-    // and ALWAYS verify cl == curDispatchCl so game worker threads can NEVER be hijacked into pass190!
-    struct ClVtEntry {
+    // Persistent thread-safe CL vtable hooks for pass190 multi-t execution (filtered STRICTLY by curDispatchCl!)
+    // CRITICAL:
+    //   1. Never per-frame VirtualProtect (safe for multi-threaded DX12 games like Cyberpunk 2077).
+    //   2. On modern Windows 11 D3D12Core (e.g. Crimson Desert), each ID3D12GraphicsCommandList owns a
+    //      per-instance heap vtable copy whose slots point to the SAME underlying Dispatch / SetPipelineState
+    //      implementation. We therefore check live vtable slots directly (catching heap-address reuse and
+    //      Reset vtable swaps) and ONLY consume an override entry if a genuinely DIFFERENT (origDispatch,
+    //      origSetPSO) function pair appears -> zero leak & unlimited SwapChain/CL recreations!
+    using PfnClSetPSO   = void (STDMETHODCALLTYPE *)(ID3D12GraphicsCommandList*, ID3D12PipelineState*);
+    using PfnClDispatch = void (STDMETHODCALLTYPE *)(ID3D12GraphicsCommandList*, UINT, UINT, UINT);
+    struct ClVtOverride {
         void** vt = nullptr;
-        void (STDMETHODCALLTYPE *origSetPSO)(ID3D12GraphicsCommandList*, ID3D12PipelineState*) = nullptr;
-        void (STDMETHODCALLTYPE *origDispatch)(ID3D12GraphicsCommandList*, UINT, UINT, UINT) = nullptr;
+        std::atomic<PfnClSetPSO>   origSetPSO{nullptr};
+        std::atomic<PfnClDispatch> origDispatch{nullptr};
     };
-    ClVtEntry clVts[4]{};
-    std::atomic<int> clVtCount{0};
-    void (STDMETHODCALLTYPE *origSetPSO)(ID3D12GraphicsCommandList*, ID3D12PipelineState*) = nullptr;
-    void (STDMETHODCALLTYPE *origDispatch)(ID3D12GraphicsCommandList*, UINT, UINT, UINT) = nullptr;
+    static constexpr int MAX_CL_VT_OVERRIDES = 32;
+    ClVtOverride               clVtOverrides[MAX_CL_VT_OVERRIDES]{};
+    std::atomic<int>           clVtOverrideCount{0};
+    std::atomic<uint64_t>      clHookPatchCount{0};
+    std::atomic<PfnClSetPSO>   origSetPSO{nullptr};
+    std::atomic<PfnClDispatch> origDispatch{nullptr};
     std::atomic<ID3D12GraphicsCommandList*> curDispatchCl{nullptr};
     ID3D12PipelineState* curClPso = nullptr;
     ID3D12Resource*      curDispatchOut = nullptr;
@@ -633,15 +641,17 @@ static uint32_t handleAmdPacerHookImpl(
     baseT = std::clamp(baseT, std::max(loTicks, vrrFloorTicks), hiTicks);
     g_mfg.pacerLastBaseT = baseT;
 
-    if (mult >= 3 && mult <= 6) {
-        // Drive AMD's native delay[0] & delay[1] sleeps OUTSIDE the R_n lock (restores fifo=2 full GPU overlap!):
+    if (mult >= 2 && mult <= 6) {
+        // Drive AMD's native delay[0] & delay[1] sleeps OUTSIDE the R_n lock for ALL FG modes (2x..6x):
+        //   - Replaces AMD's stock variance-shrinking halfDelta (avg*0.5 - stddev*kVar - safetyOffset) on 2x as well,
+        //     eliminating alternating short/long intervals and full-base-frame P99 spikes!
         //   - At VRR ceiling: 99.2% leaves ~0.14 ms margin so R_n always frees proxy buffer before next VRR tick.
         //   - Above VRR ceiling / VRR OFF: 98.2% keeps pipeline full (fifo=2) and prevents upward ratchet.
         //   - Open-loop 5x/6x RDNA2 SW-WMMA G0 floor compensation (ZERO feedback loop with d1T!):
         //     When hardware MLFG GPU time > 4.0 ms (RDNA2 SW-WMMA ~7.5 ms on RX 6800), G0 cannot physically arrive
         //     faster than ~0.60 * mlfgGpuMs (~4.5 ms). On 5x/6x when nominal stepT < g0Floor, subtracting the bounded
-        //     open-loop deficit (<= 1.3 ms) from d1T breaks the B = dtR2G0/(1-(N-1)/N*0.982) ceiling cleanly without
-        //     touching 3x/4x or RDNA 3/4!
+        //     open-loop deficit (<= 1.4 ms) from d1T breaks the B = dtR2G0/(1-(N-1)/N*0.982) ceiling cleanly without
+        //     touching 2x/3x/4x or RDNA 3/4!
         const bool atVrrCeiling = vrrCapped && (baseT <= vrrFloorTicks + (int64_t)(0.5 * qpcMs));
         const int64_t effBaseT  = atVrrCeiling ? ((baseT * 992LL) / 1000LL) : ((baseT * 982LL) / 1000LL);
         const int64_t stepT     = std::max<int64_t>(1, effBaseT / (int64_t)mult);
@@ -664,7 +674,7 @@ static uint32_t handleAmdPacerHookImpl(
         *outDelay0 = stepT;
         *outDelay1 = d1T;
     } else {
-        // 2X stock AMD path untouched
+        // Fallback for non-FG / unexpected multiplier
         g_mfg.amdBaseTicks.store(baseT, std::memory_order_release);
         g_mfg.amdStepTicks.store(halfDelta, std::memory_order_release);
         g_mfg.amdDelay1Ticks.store(halfDelta, std::memory_order_release);
@@ -1475,27 +1485,30 @@ static void STDMETHODCALLTYPE hook_MfgSetPSO(ID3D12GraphicsCommandList* cl, ID3D
     if (cl == g_mfg.curDispatchCl.load(std::memory_order_acquire)) {
         g_mfg.curClPso = pso;
     }
-    auto psoFn = g_mfg.origSetPSO;
-    const int n = g_mfg.clVtCount.load(std::memory_order_acquire);
-    if (n > 1) {
+    auto psoFn = g_mfg.origSetPSO.load(std::memory_order_acquire);
+    const int ovCnt = g_mfg.clVtOverrideCount.load(std::memory_order_acquire);
+    if (ovCnt > 0) {
         void** vt = *(void***)cl;
-        for (int i = 0; i < n; ++i) {
-            if (g_mfg.clVts[i].vt == vt) { psoFn = g_mfg.clVts[i].origSetPSO; break; }
+        for (int i = 0; i < ovCnt; ++i) {
+            if (g_mfg.clVtOverrides[i].vt == vt) {
+                psoFn = g_mfg.clVtOverrides[i].origSetPSO.load(std::memory_order_acquire);
+                break;
+            }
         }
     }
     psoFn(cl, pso);
 }
 
 static void STDMETHODCALLTYPE hook_MfgDispatch(ID3D12GraphicsCommandList* cl, UINT gx, UINT gy, UINT gz) {
-    auto dispFn = g_mfg.origDispatch;
-    auto psoFn  = g_mfg.origSetPSO;
-    const int n = g_mfg.clVtCount.load(std::memory_order_acquire);
-    if (n > 1) {
+    auto dispFn = g_mfg.origDispatch.load(std::memory_order_acquire);
+    auto psoFn  = g_mfg.origSetPSO.load(std::memory_order_acquire);
+    const int ovCnt = g_mfg.clVtOverrideCount.load(std::memory_order_acquire);
+    if (ovCnt > 0) {
         void** vt = *(void***)cl;
-        for (int i = 0; i < n; ++i) {
-            if (g_mfg.clVts[i].vt == vt) {
-                dispFn = g_mfg.clVts[i].origDispatch;
-                psoFn  = g_mfg.clVts[i].origSetPSO;
+        for (int i = 0; i < ovCnt; ++i) {
+            if (g_mfg.clVtOverrides[i].vt == vt) {
+                dispFn = g_mfg.clVtOverrides[i].origDispatch.load(std::memory_order_acquire);
+                psoFn  = g_mfg.clVtOverrides[i].origSetPSO.load(std::memory_order_acquire);
                 break;
             }
         }
@@ -1553,30 +1566,76 @@ static bool ensureClVtableHookedLocked(ID3D12GraphicsCommandList* cl) {
     if (!cl) return false;
     void** clvt = *(void***)cl;
     if (!clvt) return false;
-    const int n = g_mfg.clVtCount.load(std::memory_order_relaxed);
-    for (int i = 0; i < n; ++i) {
-        if (g_mfg.clVts[i].vt == clvt) return true;
+
+    // 1. Live slot check (zero VirtualProtect, zero table scan; automatically catches heap-address reuse & Reset swaps!)
+    auto curDisp = (EngineState::PfnClDispatch)clvt[14];
+    auto curPso  = (EngineState::PfnClSetPSO)clvt[25];
+    if (curDisp == &hook_MfgDispatch && curPso == &hook_MfgSetPSO) {
+        return true;
     }
-    if (n >= 4) return false;
-    if (clvt[14] == (void*)hook_MfgDispatch && clvt[25] == (void*)hook_MfgSetPSO) return true;
+    if (!curDisp || !curPso || curDisp == &hook_MfgDispatch || curPso == &hook_MfgSetPSO) {
+        return false;
+    }
+
+    // 2. Deduplicate by actual implementation function pair (origDispatch, origSetPSO):
+    //    Per-CL heap vtables all share the same D3D12Core/driver functions -> ZERO table slots consumed!
+    auto primDisp = g_mfg.origDispatch.load(std::memory_order_relaxed);
+    auto primPso  = g_mfg.origSetPSO.load(std::memory_order_relaxed);
+    const int ovCnt = g_mfg.clVtOverrideCount.load(std::memory_order_relaxed);
+    bool isSharedFn = false;
+
+    if (!primDisp || !primPso) {
+        g_mfg.origDispatch.store(curDisp, std::memory_order_release);
+        g_mfg.origSetPSO.store(curPso, std::memory_order_release);
+        isSharedFn = true;
+    } else if (curDisp == primDisp && curPso == primPso) {
+        isSharedFn = true;
+        // If this heap address previously belonged to an override vtable and was recycled, refresh it cleanly!
+        for (int i = 0; i < ovCnt; ++i) {
+            if (g_mfg.clVtOverrides[i].vt == clvt) {
+                g_mfg.clVtOverrides[i].origDispatch.store(curDisp, std::memory_order_release);
+                g_mfg.clVtOverrides[i].origSetPSO.store(curPso, std::memory_order_release);
+                break;
+            }
+        }
+    } else {
+        int found = -1;
+        for (int i = 0; i < ovCnt; ++i) {
+            if (g_mfg.clVtOverrides[i].vt == clvt) {
+                g_mfg.clVtOverrides[i].origDispatch.store(curDisp, std::memory_order_release);
+                g_mfg.clVtOverrides[i].origSetPSO.store(curPso, std::memory_order_release);
+                found = i;
+                break;
+            }
+        }
+        if (found < 0) {
+            if (ovCnt >= EngineState::MAX_CL_VT_OVERRIDES) {
+                if (g_mfg.log) {
+                    g_mfg.log("[RDNA-MLFG] MFG: CL hook override table full (vt=%p disp=%p pso=%p)\n",
+                        clvt, (void*)curDisp, (void*)curPso);
+                }
+                return false;
+            }
+            g_mfg.clVtOverrides[ovCnt].vt = clvt;
+            g_mfg.clVtOverrides[ovCnt].origDispatch.store(curDisp, std::memory_order_release);
+            g_mfg.clVtOverrides[ovCnt].origSetPSO.store(curPso, std::memory_order_release);
+            g_mfg.clVtOverrideCount.store(ovCnt + 1, std::memory_order_release);
+        }
+    }
 
     DWORD oldP = 0;
     if (!VirtualProtect(&clvt[14], 16 * sizeof(void*), PAGE_READWRITE, &oldP)) return false;
-    auto savedDisp = (decltype(g_mfg.origDispatch))clvt[14];
-    auto savedPso  = (decltype(g_mfg.origSetPSO))clvt[25];
-    g_mfg.clVts[n].vt           = clvt;
-    g_mfg.clVts[n].origDispatch = savedDisp;
-    g_mfg.clVts[n].origSetPSO   = savedPso;
-    if (n == 0) {
-        g_mfg.origDispatch = savedDisp;
-        g_mfg.origSetPSO   = savedPso;
+    InterlockedExchangePointer(&clvt[14], (void*)&hook_MfgDispatch);
+    InterlockedExchangePointer(&clvt[25], (void*)&hook_MfgSetPSO);
+    if (oldP != PAGE_READWRITE) {
+        VirtualProtect(&clvt[14], 16 * sizeof(void*), oldP, &oldP);
     }
-    g_mfg.clVtCount.store(n + 1, std::memory_order_release);
-    InterlockedExchangePointer(&clvt[14], (void*)hook_MfgDispatch);
-    InterlockedExchangePointer(&clvt[25], (void*)hook_MfgSetPSO);
-    VirtualProtect(&clvt[14], 16 * sizeof(void*), oldP, &oldP);
-    if (g_mfg.log) {
-        g_mfg.log("[RDNA-MLFG] MFG: Installed thread-safe CL hook #%d (vt=%p, filtered by curDispatchCl)\n", n + 1, clvt);
+
+    const uint64_t patchNum = g_mfg.clHookPatchCount.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (g_mfg.log && (patchNum <= 8 || !isSharedFn || (patchNum % 50) == 0)) {
+        g_mfg.log("[RDNA-MLFG] MFG: Installed thread-safe CL hook #%llu (vt=%p disp=%p pso=%p sharedFn=%d overrides=%d)\n",
+            (unsigned long long)patchNum, clvt, (void*)curDisp, (void*)curPso,
+            isSharedFn ? 1 : 0, g_mfg.clVtOverrideCount.load(std::memory_order_relaxed));
     }
     return true;
 }
