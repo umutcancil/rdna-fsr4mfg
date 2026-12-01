@@ -114,6 +114,23 @@ struct EngineState {
     DXGI_FORMAT     extraFmt = DXGI_FORMAT_UNKNOWN;
     std::atomic<uint32_t> writeSlotSeq{0};
 
+    // Single lazy R_n snapshot texture (COMMON state) so edi=1 can release proxy buffer immediately
+    // for G1..G_{N-2} overlapped presentation, then blit saved R_n onto final backbuffer!
+    ID3D12Resource* savedRealTex = nullptr;
+    UINT            savedRealW = 0, savedRealH = 0;
+    DXGI_FORMAT     savedRealFmt = DXGI_FORMAT_UNKNOWN;
+
+    struct PendingBurst {
+        bool    active = false;
+        int     mult = 2;
+        int     ringSlot = -1;
+        int     extraCnt = 0;
+        int64_t tG0Qpc = 0;
+        int64_t targetRQpc = 0;
+        int64_t baseTicks = 0;
+        int64_t d0Ticks = 0;
+    } pendingBurst{};
+
     // Strict FIFO phase queue linking ffxSC->Present() -> realSC->Present()
     std::deque<PresentQueueEntry> presentQueueFifo;
     bool    curFrameDispatched = false;
@@ -159,6 +176,7 @@ struct EngineState {
     // VRR Refresh-Rate Auto/Manual Cap + Dynamic MFG (DFG) + Uniform 1/N AMD Pacer Hook
     OverlaySettings   uiCfg{};
     std::mutex        cfgMtx;
+    std::atomic<int>  atomicSelectedMode{2};
     int               vrrMode = VRR_AUTO;
     std::atomic<int>  cachedMonitorHz{0};
     std::atomic<double> activeTargetOutFps{0.0};
@@ -190,8 +208,10 @@ struct EngineState {
     std::atomic<float> liveGpuUtilPct{0.0f};
     bool              pacerHookActive = false;
     std::atomic<int>  requestPacerReset{0}; // 1 = reset if slow (>11.5ms halfDelta), 2 = force reset (hitch)
+    std::atomic<int64_t> amdBaseTicks{0};
     std::atomic<int64_t> amdStepTicks{0};
     std::atomic<int64_t> amdDelay1Ticks{0};
+    std::atomic<int64_t> lastRealFramePresentQpc{0};
     std::atomic<uint64_t> pacerHookHits{0};
     std::atomic<uint64_t> pacerResetCount{0};
     std::atomic<uint64_t> antiLag2TagCount{0};
@@ -469,14 +489,14 @@ static uint32_t handleAmdPacerHookImpl(
         }
         *outDelay0 = 0;
         *outDelay1 = 0;
+        g_mfg.amdBaseTicks.store(0, std::memory_order_release);
         g_mfg.amdStepTicks.store(0, std::memory_order_release);
         g_mfg.amdDelay1Ticks.store(0, std::memory_order_release);
         g_mfg.pacerResetCount.fetch_add(1, std::memory_order_relaxed);
         return 1; // Trampoline zeroes cached esi (ringIdx) & edi (halfDelta)!
     }
 
-    // Lock-step exact per-frame multiplier from FIFO (essential for Continuous Fractional DFG where frame N
-    // and frame N+1 can alternate e.g. 4x and 5x to deliver 4.3x with full native base FPS!)
+    // Lock-step exact per-frame multiplier from FIFO
     int mult = g_mfg.multiplier.load(std::memory_order_acquire);
     {
         std::lock_guard<std::mutex> qlk(g_mfg.queueMtx);
@@ -487,21 +507,30 @@ static uint32_t handleAmdPacerHookImpl(
             }
         }
     }
-    int64_t d0 = halfDelta;
-    int64_t d1 = halfDelta;
-    int64_t step = halfDelta;
-    if (halfDelta > 0 && mult >= 3 && mult <= 6) {
-        // Pure exact uniform 1/N spacing (0.00 ms sawtooth jitter):
-        //   R -> G0 = (2 * halfDelta) / N = 1/N * base
-        //   G0 -> R = (2 * halfDelta) - d0 = (N-1)/N * base (subdivided into N-1 equal 1/N steps!)
-        d0   = (halfDelta * 2LL) / (int64_t)mult;
-        d1   = (halfDelta * 2LL) - d0;
-        step = d0;
+    const int64_t baseT = (halfDelta > 0) ? (halfDelta * 2LL) : 0;
+    if (baseT > 0 && mult >= 3 && mult <= 6) {
+        // Early-G0 + Absolute-Deadline Pacer for 3X..6X:
+        // Zero AMD's internal sleeps (*outDelay0 = 0, *outDelay1 = 0) so:
+        //   1. AMD's Presenter Thread finishes G0 (edi=0) and moves straight to R_n (edi=1),
+        //      immediately signaling m_presentFence (0x16e8) + proxy buffer release (0x16f0)
+        //      so Game Frame N+1 overlaps on GPU cleanly (fixes 2X->3X GPU utilization drop!).
+        //   2. Our Absolute-Deadline Pacer in handleRealPresent handles G0 / G1..G_{N-2} / R_n timing
+        //      from prevR + baseTicks so RDNA 2 MLFG wait times NEVER trigger runaway baseDt slowdown!
+        const int64_t stepT = baseT / (int64_t)mult;
+        const int64_t d1T   = baseT - stepT;
+        g_mfg.amdBaseTicks.store(baseT, std::memory_order_release);
+        g_mfg.amdStepTicks.store(stepT, std::memory_order_release);
+        g_mfg.amdDelay1Ticks.store(d1T, std::memory_order_release);
+        *outDelay0 = 0;
+        *outDelay1 = 0;
+    } else {
+        // 2X stock AMD path untouched
+        g_mfg.amdBaseTicks.store(baseT, std::memory_order_release);
+        g_mfg.amdStepTicks.store(halfDelta, std::memory_order_release);
+        g_mfg.amdDelay1Ticks.store(halfDelta, std::memory_order_release);
+        *outDelay0 = halfDelta;
+        *outDelay1 = halfDelta;
     }
-    *outDelay0 = d0;
-    *outDelay1 = d1;
-    g_mfg.amdStepTicks.store(step, std::memory_order_release);
-    g_mfg.amdDelay1Ticks.store(d1, std::memory_order_release);
     return 0;
 }
 
@@ -615,7 +644,7 @@ struct AmdAntiLag2PrivateData {
     uint8_t pad[7];
 };
 
-static void notifyAmdAntiLag2Interpolated(IDXGISwapChain* sc) {
+static void notifyAmdAntiLag2(IDXGISwapChain* sc, bool isInterpolated) {
     if (!sc) return;
     AmdAntiLag2PrivateData data{};
     UINT sz = sizeof(data);
@@ -626,7 +655,7 @@ static void notifyAmdAntiLag2Interpolated(IDXGISwapChain* sc) {
             alignas(16) uint8_t pkt[0xB0] = {};
             *(uint32_t*)(pkt + 0x00) = 0xB0u;
             *(uint32_t*)(pkt + 0x04) = 2u;
-            *(uint32_t*)(pkt + 0x08) = 0x0Cu; // (isGen=1 << 3) | 4 -> INTERPOLATED
+            *(uint32_t*)(pkt + 0x08) = isInterpolated ? 0x0Cu : 0x04u; // (isGen << 3) | 4
             using PfnMark = HRESULT (STDMETHODCALLTYPE*)(void*, void*);
             void** vt = *(void***)pExt;
             if (vt && vt[3]) {
@@ -635,7 +664,7 @@ static void notifyAmdAntiLag2Interpolated(IDXGISwapChain* sc) {
                 if (cnt == 1) {
                     g_mfg.tele.onAntiLag2Detected();
                     if (g_mfg.log) {
-                        g_mfg.log("[RDNA3-MLFG] MFG: Detected AMD Anti-Lag 2 on SwapChain (ext=%p hr=0x%08lX) -> tagging G1..G4 sub-frames as INTERPOLATED (0x0C)!\n", pExt, hr);
+                        g_mfg.log("[RDNA3-MLFG] MFG: Detected AMD Anti-Lag 2 on SwapChain (ext=%p hr=0x%08lX) -> tagging G1..G4 INTERPOLATED (0x0C) & R_n REAL (0x04)!\n", pExt, hr);
                     }
                 }
             }
@@ -647,6 +676,10 @@ static void notifyAmdAntiLag2Interpolated(IDXGISwapChain* sc) {
                 hrPd, sz, (unsigned)data.enabled, data.pCtx);
         }
     }
+}
+
+static void notifyAmdAntiLag2Interpolated(IDXGISwapChain* sc) {
+    notifyAmdAntiLag2(sc, true);
 }
 
 static void initEngine(
@@ -664,6 +697,7 @@ static void initEngine(
         std::lock_guard<std::mutex> lk(g_mfg.cfgMtx);
         g_mfg.uiCfg = cfg;
     }
+    g_mfg.atomicSelectedMode.store(cfg.selectedMode, std::memory_order_release);
     g_mfg.vrrMode = cfg.vrrMode;
     int startMult = (cfg.selectedMode == MODE_DFG) ? 2 : cfg.selectedMode;
     g_mfg.multiplier.store(startMult, std::memory_order_release);
@@ -689,6 +723,7 @@ static void onConfigureFg(bool enabled, bool hasPresentCb) {
         std::lock_guard<std::mutex> qlk(g_mfg.queueMtx);
         g_mfg.presentQueueFifo.clear();
         g_mfg.haveRealTarget = false;
+        g_mfg.lastRealFramePresentQpc.store(0, std::memory_order_release);
         g_mfg.vrrNextProxyQpc = 0;
         g_mfg.lastGamePresentQpc = 0;
         g_mfg.dfgUpSinceTick = 0;
@@ -713,7 +748,9 @@ static void saveSettingsToIni(const OverlaySettings& cfg, int activeMult, bool m
     g_mfg.vrrNextProxyQpc = 0;
     g_mfg.haveRealTarget = false;
     g_mfg.vrrMode = cfg.vrrMode;
+    g_mfg.atomicSelectedMode.store(cfg.selectedMode, std::memory_order_release);
     if (multChanged) {
+        g_mfg.lastRealFramePresentQpc.store(0, std::memory_order_release);
         g_mfg.requestPacerReset.store(1, std::memory_order_release);
         g_mfg.diagPresentLogsLeft.store(16, std::memory_order_release);
     }
@@ -756,6 +793,12 @@ static void releaseExtraTextures() {
     g_mfg.extraFmt = DXGI_FORMAT_UNKNOWN;
 }
 
+static void releaseSavedRealTex() {
+    if (g_mfg.savedRealTex) { g_mfg.savedRealTex->Release(); g_mfg.savedRealTex = nullptr; }
+    g_mfg.savedRealW = g_mfg.savedRealH = 0;
+    g_mfg.savedRealFmt = DXGI_FORMAT_UNKNOWN;
+}
+
 static void drainPresentQueueGpu() {
     if (g_mfg.fence && g_mfg.presentQueue && g_mfg.fenceEv) {
         g_mfg.presentQueue->Signal(g_mfg.fence, ++g_mfg.fenceVal);
@@ -771,10 +814,13 @@ static void releasePresentGpuResources() {
     g_mfg.overlay.releaseGpu();
     g_mfg.tele.gpuTs.release();
     releaseExtraTextures();
+    releaseSavedRealTex();
     {
         std::lock_guard<std::mutex> qlk(g_mfg.queueMtx);
         g_mfg.presentQueueFifo.clear();
     }
+    g_mfg.pendingBurst = {};
+    g_mfg.lastRealFramePresentQpc.store(0, std::memory_order_release);
     g_mfg.haveRealTarget = false;
     g_mfg.lastOutPresentQpc = 0;
 }
@@ -1122,6 +1168,58 @@ static void submitSubFrameBlitAsync(
             g_mfg.tele.benchRecording.load(std::memory_order_relaxed),
             g_mfg.tele.getBenchElapsedSec());
     }
+
+    submitPresentCmdAsync(slot);
+}
+
+static bool ensureSavedRealTex(ID3D12Device* dev, ID3D12Resource* bb) {
+    if (!dev || !bb) return false;
+    D3D12_RESOURCE_DESC rd = bb->GetDesc();
+    if (g_mfg.savedRealTex &&
+        (g_mfg.savedRealW != (UINT)rd.Width || g_mfg.savedRealH != rd.Height || g_mfg.savedRealFmt != rd.Format)) {
+        releaseSavedRealTex();
+    }
+    if (g_mfg.savedRealTex) return true;
+    D3D12_HEAP_PROPERTIES hp = {D3D12_HEAP_TYPE_DEFAULT};
+    D3D12_RESOURCE_DESC nd = {};
+    nd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    nd.Width = rd.Width; nd.Height = rd.Height;
+    nd.DepthOrArraySize = 1; nd.MipLevels = 1;
+    nd.Format = rd.Format; nd.SampleDesc.Count = 1;
+    if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &nd,
+            D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&g_mfg.savedRealTex)))) {
+        g_mfg.savedRealTex = nullptr;
+        return false;
+    }
+    g_mfg.savedRealW = (UINT)rd.Width;
+    g_mfg.savedRealH = rd.Height;
+    g_mfg.savedRealFmt = rd.Format;
+    if (g_mfg.log) {
+        g_mfg.log("[RDNA3-MLFG] MFG: Allocated lazy savedRealTex (%ux%u fmt=%d)\n",
+            g_mfg.savedRealW, g_mfg.savedRealH, (int)g_mfg.savedRealFmt);
+    }
+    return true;
+}
+
+static void saveBackBufferToSavedRealAsync(ID3D12Resource* bb) {
+    if (!bb || !g_mfg.savedRealTex) return;
+    uint32_t slot = 0;
+    ID3D12GraphicsCommandList* cl = beginPresentCmd(slot);
+    D3D12_RESOURCE_BARRIER b1[2] = {};
+    b1[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b1[0].Transition = {bb, 0, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE};
+    b1[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b1[1].Transition = {g_mfg.savedRealTex, 0, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST};
+    cl->ResourceBarrier(2, b1);
+
+    recordCopy(cl, g_mfg.savedRealTex, bb);
+
+    D3D12_RESOURCE_BARRIER b2[2] = {};
+    b2[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b2[0].Transition = {bb, 0, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT};
+    b2[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b2[1].Transition = {g_mfg.savedRealTex, 0, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON};
+    cl->ResourceBarrier(2, b2);
 
     submitPresentCmdAsync(slot);
 }
@@ -1595,8 +1693,7 @@ static HRESULT handleRealPresent(
                 float outDtMs = (float)(1000.0 * double(pq.QuadPart - g_mfg.lastOutPresentQpc) / double(g_mfg.qpcFreq.QuadPart));
                 const bool fgNow = g_mfg.fgConfiguredEnabled.load(std::memory_order_relaxed) &&
                                    (GetTickCount64() - g_mfg.lastFgDispatchTick.load(std::memory_order_relaxed) < 500ULL);
-                int selM = 2;
-                { std::lock_guard<std::mutex> clk(g_mfg.cfgMtx); selM = g_mfg.uiCfg.selectedMode; }
+                int selM = g_mfg.atomicSelectedMode.load(std::memory_order_relaxed);
                 g_mfg.tele.recordOutputPresent(fgNow, selM, g_mfg.multiplier.load(std::memory_order_relaxed), outDtMs);
             }
             g_mfg.lastOutPresentQpc = pq.QuadPart;
@@ -1650,76 +1747,118 @@ static HRESULT handleRealPresent(
     const bool needOverlay = g_mfg.overlay.shouldDraw();
     IDXGISwapChain4* sc4 = g_mfg.realSC ? g_mfg.realSC : (IDXGISwapChain4*)sc;
 
-    // CASE 1: Strict Present #1 (Generated) in 3x..6x mode (extraCnt = 1..4)!
+    // CASE 1 (edi = 0): Generated Sub-frame G0_n in 3x..6x mode!
+    // Wait ONLY to prevR + d0 (if ahead), present G0_n, record targetR, and RETURN IMMEDIATELY (~0.1 ms)
+    // so AMD signals m_presentFence (0x16e8) + proxy buffer release (0x16f0) without serializing Game Frame N+1!
     if (ent.isGenerated && ent.extraCnt > 0 && ent.extraCnt <= MAX_EXTRA_FRAMES &&
         ent.ringSlot >= 0 && ent.ringSlot < RING_SLOTS &&
         g_mfg.presentQueue && sc4 && g_mfg.extraRing[ent.ringSlot][0])
     {
-        LARGE_INTEGER t0 = enterQpc;
         const int mult = ent.mult; // 3, 4, 5, or 6
-        const double qpcMs = (double)g_mfg.qpcFreq.QuadPart / 1000.0;
-        const int64_t amdStep = g_mfg.amdStepTicks.load(std::memory_order_acquire);
-        const int64_t amdD1   = g_mfg.amdDelay1Ticks.load(std::memory_order_acquire);
-        int64_t subTicks = 0;
-        if (g_mfg.pacerHookActive && amdStep > 0 && amdD1 > 0) {
-            // TRUE UNIFORM 1/N PACING synced 1:1 with AMD's delay[0] (1/N) and delay[1] ((N-1)/N):
-            //   3x..6x: R->G0 = G0->G1 = ... = G_{N-2}->R = base / N (ZERO sawtooth jitter!)
-            const int64_t marginTicks   = (int64_t)(0.45 * qpcMs);
-            const int64_t maxTotalTicks = (amdD1 > marginTicks) ? (amdD1 - marginTicks) : (amdD1 / 2);
-            const int64_t maxSubTicks   = maxTotalTicks / (int64_t)ent.extraCnt;
-            subTicks = std::min(amdStep, maxSubTicks);
+        const double qpcMs = (g_mfg.qpcFreq.QuadPart > 0) ? ((double)g_mfg.qpcFreq.QuadPart / 1000.0) : 1.0;
+        const int64_t baseTicks = g_mfg.amdBaseTicks.load(std::memory_order_acquire);
+        const int64_t prevR = g_mfg.lastRealFramePresentQpc.load(std::memory_order_acquire);
+        int64_t d0Ticks = 0;
+        if (g_mfg.pacerHookActive && baseTicks > 0) {
+            d0Ticks = baseTicks / (int64_t)mult;
         } else if (g_mfg.pacerHookActive) {
-            // 10-frame post-reset warmup (amdD1 == 0):
-            // Keep subDt safely synced to active target output cap (VRR ceiling or Manual DFG target)!
             const double tgtCap = g_mfg.activeTargetOutFps.load(std::memory_order_relaxed);
             const double safeWarmMs = (tgtCap >= 30.0) ? std::clamp(1000.0 / tgtCap, 1.5, 16.0) : 3.2;
-            subTicks = (int64_t)(safeWarmMs * qpcMs);
-        } else {
-            const double baseDtMs = std::clamp(g_mfg.emaGameBaseDtMs.load(std::memory_order_relaxed), 5.0, 22.0);
-            const double totalBudgetMs = std::clamp(baseDtMs * 0.30, 1.5, 5.2);
-            subTicks = (int64_t)((totalBudgetMs / (double)ent.extraCnt) * qpcMs);
+            d0Ticks = (int64_t)(safeWarmMs * qpcMs);
         }
-        const double subDtMs = (qpcMs > 0.0) ? ((double)subTicks / qpcMs) : 0.0;
-        const UINT subFlags = (flags & DXGI_PRESENT_ALLOW_TEARING);
 
+        if (g_mfg.pacerHookActive && prevR > 0 && d0Ticks > 0) {
+            hybridWaitUntil(prevR + d0Ticks, std::clamp((double)d0Ticks / qpcMs, 0.2, 25.0));
+        }
+        LARGE_INTEGER tG0{};
+        QueryPerformanceCounter(&tG0);
+
+        const UINT subFlags = (flags & DXGI_PRESENT_ALLOW_TEARING);
         UINT idx0 = sc4->GetCurrentBackBufferIndex();
         ID3D12Resource* bb0 = nullptr;
         if (SUCCEEDED(sc4->GetBuffer(idx0, IID_PPV_ARGS(&bb0))) && bb0 && ensurePresentCmd(bb0)) {
-            LARGE_INTEGER c0{}, c1{};
-            // Sub-frame 0 (3x:t33, 4x:t25, 5x:t20, 6x:t17) is ALREADY in bb0 via AMD's outTex blit!
-            // Zero CopyResource, zero barriers, zero GPU submit unless overlay is open!
             if (needOverlay) {
                 submitSubFrameBlitAsync(bb0, nullptr, D3D12_RESOURCE_STATE_COMMON, true, true);
             }
             bb0->Release();
+
+            LARGE_INTEGER c0{}, c1{};
             QueryPerformanceCounter(&c0);
             HRESULT hr = callOrig(0, subFlags);
             QueryPerformanceCounter(&c1);
-            double orig0Ms = 1000.0 * double(c1.QuadPart - c0.QuadPart) / double(g_mfg.qpcFreq.QuadPart);
+            double call0Ms = 1000.0 * double(c1.QuadPart - c0.QuadPart) / double(g_mfg.qpcFreq.QuadPart);
 
+            int64_t targetR = 0;
+            if (g_mfg.pacerHookActive && baseTicks > 0 && prevR > 0) {
+                const int64_t maxRem = (baseTicks > d0Ticks) ? (baseTicks - d0Ticks) : 0;
+                targetR = prevR + baseTicks;
+                if (targetR > tG0.QuadPart + maxRem) targetR = tG0.QuadPart + maxRem;
+                if (targetR < tG0.QuadPart) targetR = tG0.QuadPart;
+            } else {
+                targetR = tG0.QuadPart + (int64_t)(mult - 1) * d0Ticks;
+            }
+
+            g_mfg.pendingBurst = { true, mult, ent.ringSlot, ent.extraCnt, tG0.QuadPart, targetR, baseTicks, d0Ticks };
+            g_mfg.haveRealTarget = false;
+
+            if (doDiag && g_mfg.log) {
+                double d0Ms   = (qpcMs > 0.0) ? ((double)d0Ticks / qpcMs) : 0.0;
+                double baseMs = (qpcMs > 0.0) ? ((double)baseTicks / qpcMs) : 0.0;
+                g_mfg.log("[RDNA3-MLFG] MFG-DIAG G0 %dx: fifo=%zu bb0=%u dtR2G0=%.2fms d0=%.2fms base=%.2fms callMs=%.2fms\n",
+                    mult, fifoLeft, idx0, dtSincePrevRealMs, d0Ms, baseMs, call0Ms);
+            }
+
+            g_mfg.inRealPresent = false;
+            return hr;
+        }
+        if (bb0) bb0->Release();
+    }
+
+    // CASE 2 (edi = 1): Real Frame R_n arriving immediately (~0.15ms after G0_n!)
+    // Snapshot R_n to savedRealTex on GPU so proxy/backbuffer unlocks cleanly, present G1..G_{N-2} evenly
+    // across [tG0 .. targetR], then blit savedRealTex and present R_n right at targetR!
+    if (!ent.isGenerated && g_mfg.pendingBurst.active && g_mfg.presentQueue && sc4) {
+        const auto b = g_mfg.pendingBurst;
+        g_mfg.pendingBurst.active = false;
+        const UINT idxR = sc4->GetCurrentBackBufferIndex();
+        ID3D12Resource* bbR = nullptr;
+        if (SUCCEEDED(sc4->GetBuffer(idxR, IID_PPV_ARGS(&bbR))) && bbR &&
+            ensurePresentCmd(bbR) && ensureSavedRealTex(g_mfg.presentDev, bbR))
+        {
+            saveBackBufferToSavedRealAsync(bbR);
+            bbR->Release();
+            bbR = nullptr;
+
+            const double qpcMs = (g_mfg.qpcFreq.QuadPart > 0) ? ((double)g_mfg.qpcFreq.QuadPart / 1000.0) : 1.0;
+            const int64_t remTicks = (b.targetRQpc > b.tG0Qpc) ? (b.targetRQpc - b.tG0Qpc) : 0;
+            const int64_t subTicks = remTicks / (int64_t)std::max(1, b.mult - 1);
+            const double  subDtMs  = (qpcMs > 0.0) ? ((double)subTicks / qpcMs) : 0.0;
+            const UINT    subFlags = (flags & DXGI_PRESENT_ALLOW_TEARING);
+
+            HRESULT hr = S_OK;
             auto canContinue = [&]() -> bool {
                 return SUCCEEDED(hr) &&
                        !g_mfg.scShuttingDown.load(std::memory_order_acquire) &&
                        !g_mfg.scResizing.load(std::memory_order_acquire);
             };
 
-            double origMidMaxMs = 0.0, origLMs = 0.0;
-            // Sub-frames 1..extraCnt (G1..G_{N-2}) from extraRing[slot][0..extraCnt-1]
-            for (int e = 0; e < ent.extraCnt; ++e) {
-                if (!canContinue() || !g_mfg.extraRing[ent.ringSlot][e]) break;
-                hybridWaitUntil(t0.QuadPart + (int64_t)(e + 1) * subTicks, subDtMs);
+            LARGE_INTEGER c0{}, c1{};
+            double origMidMaxMs = 0.0, origLMs = 0.0, origRMs = 0.0;
+            for (int e = 0; e < b.extraCnt; ++e) {
+                if (!canContinue() || !g_mfg.extraRing[b.ringSlot][e]) break;
+                hybridWaitUntil(b.tG0Qpc + (int64_t)(e + 1) * subTicks, subDtMs);
                 if (!canContinue()) break;
                 UINT idxE = sc4->GetCurrentBackBufferIndex();
                 ID3D12Resource* bbE = nullptr;
                 if (SUCCEEDED(sc4->GetBuffer(idxE, IID_PPV_ARGS(&bbE))) && bbE) {
-                    submitSubFrameBlitAsync(bbE, g_mfg.extraRing[ent.ringSlot][e], D3D12_RESOURCE_STATE_COMMON, needOverlay, true);
+                    submitSubFrameBlitAsync(bbE, g_mfg.extraRing[b.ringSlot][e], D3D12_RESOURCE_STATE_COMMON, needOverlay, true);
                     bbE->Release();
-                    notifyAmdAntiLag2Interpolated(sc);
+                    notifyAmdAntiLag2(sc, true);
                     QueryPerformanceCounter(&c0);
                     hr = callOrig(0, subFlags);
                     QueryPerformanceCounter(&c1);
                     double callMs = 1000.0 * double(c1.QuadPart - c0.QuadPart) / double(g_mfg.qpcFreq.QuadPart);
-                    if (e + 1 == ent.extraCnt) {
+                    if (e + 1 == b.extraCnt) {
                         g_mfg.lastGenLastPresentQpc = c0.QuadPart;
                         origLMs = callMs;
                     } else if (callMs > origMidMaxMs) {
@@ -1728,20 +1867,40 @@ static HRESULT handleRealPresent(
                 }
             }
 
-            if (doDiag && g_mfg.log) {
-                g_mfg.log("[RDNA3-MLFG] MFG-DIAG GEN %dx: fifo=%zu bb0=%u si=%u fl=0x%X dtR2G0=%.2fms subDt=%.2fms callMs=(%.2f,%.2f,%.2f)\n",
-                    mult, fifoLeft, idx0, syncInterval, flags, dtSincePrevRealMs, subDtMs, orig0Ms, origMidMaxMs, origLMs);
+            double dtR2RMs = 0.0;
+            if (canContinue()) {
+                hybridWaitUntil(b.tG0Qpc + (int64_t)(b.extraCnt + 1) * subTicks, subDtMs);
+                if (canContinue()) {
+                    UINT idxFinal = sc4->GetCurrentBackBufferIndex();
+                    ID3D12Resource* bbFinal = nullptr;
+                    if (SUCCEEDED(sc4->GetBuffer(idxFinal, IID_PPV_ARGS(&bbFinal))) && bbFinal) {
+                        submitSubFrameBlitAsync(bbFinal, g_mfg.savedRealTex, D3D12_RESOURCE_STATE_COMMON, needOverlay, true);
+                        bbFinal->Release();
+                        notifyAmdAntiLag2(sc, false);
+                    }
+                    LARGE_INTEGER tR{}, tR1{};
+                    QueryPerformanceCounter(&tR);
+                    const int64_t prevReal = g_mfg.lastRealFramePresentQpc.exchange(tR.QuadPart, std::memory_order_acq_rel);
+                    if (prevReal > 0 && qpcMs > 0.0) {
+                        dtR2RMs = double(tR.QuadPart - prevReal) / qpcMs;
+                    }
+                    hr = callOrig(syncInterval, flags);
+                    QueryPerformanceCounter(&tR1);
+                    origRMs = 1000.0 * double(tR1.QuadPart - tR.QuadPart) / double(g_mfg.qpcFreq.QuadPart);
+                }
             }
 
-            // Zero sleep on Present #2 (AMD's own pacer already spaces Present #2 cleanly;
-            // sleeping on Present #2 pushes AMD's next-frame timer past baseDt and drops base FPS!)
-            g_mfg.haveRealTarget = false;
+            if (doDiag && g_mfg.log) {
+                double remMs = (qpcMs > 0.0) ? ((double)remTicks / qpcMs) : 0.0;
+                g_mfg.log("[RDNA3-MLFG] MFG-DIAG BURST %dx: fifo=%zu bbR=%u dtR2R=%.2fms rem=%.2fms subDt=%.2fms callMs=(mid=%.2f,lastG=%.2f,R=%.2f)\n",
+                    b.mult, fifoLeft, idxR, dtR2RMs, remMs, subDtMs, origMidMaxMs, origLMs, origRMs);
+            }
 
             uint64_t burst = g_mfg.totalMfgBursts.fetch_add(1, std::memory_order_relaxed) + 1;
             if (burst == 1 || burst == 10 || (burst % 300) == 0) {
                 if (g_mfg.log) {
                     g_mfg.log("[RDNA3-MLFG] MFG LIVE %dx: burst#%llu | realPresents=%llu | Base=%.1f FPS -> Out=%.1f FPS (subDt=%.2f ms, mlfgGpu=%.2f ms, gpu=%.0f%%, VRAM=%u/%u MB)\n",
-                        mult, (unsigned long long)burst, (unsigned long long)g_mfg.totalRealPresents.load(),
+                        b.mult, (unsigned long long)burst, (unsigned long long)g_mfg.totalRealPresents.load(),
                         g_mfg.liveBaseFps.load(), g_mfg.liveOutFps.load(), subDtMs,
                         g_mfg.tele.gpuTs.liveMlfgGpuMs.load(std::memory_order_relaxed),
                         g_mfg.liveGpuUtilPct.load(),
@@ -1753,14 +1912,7 @@ static HRESULT handleRealPresent(
             g_mfg.inRealPresent = false;
             return hr;
         }
-        if (bb0) bb0->Release();
-    }
-
-    // CASE 2: Real Frame R_n (Present #2) following a 3x/4x generated burst!
-    if (!ent.isGenerated && g_mfg.haveRealTarget) {
-        g_mfg.haveRealTarget = false;
-        double maxCap = std::clamp(g_mfg.emaGameBaseDtMs.load(std::memory_order_relaxed) / (double)std::max(ent.mult, 3), 1.5, 8.0);
-        hybridWaitUntil(g_mfg.realPresentTargetQpc, maxCap);
+        if (bbR) bbR->Release();
     }
 
     // Draw overlay if open (Home menu / F8 badge / toast) — non-blocking!
@@ -1777,6 +1929,9 @@ static HRESULT handleRealPresent(
 
     LARGE_INTEGER r0{}, r1{};
     QueryPerformanceCounter(&r0);
+    if (!ent.isGenerated) {
+        g_mfg.lastRealFramePresentQpc.store(r0.QuadPart, std::memory_order_release);
+    }
     HRESULT hr = callOrig(syncInterval, flags);
     QueryPerformanceCounter(&r1);
     if (doDiag && g_mfg.log) {

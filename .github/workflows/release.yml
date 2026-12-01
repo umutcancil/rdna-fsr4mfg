@@ -101,7 +101,10 @@ jobs:
           > [!IMPORTANT]
           > **Zero Proprietary Binaries / Zero Derived Shaders**: Built directly from source on GitHub Actions with **zero AMD dependencies** and audited via ``objdump -p`` for zero MinGW/pthread runtime DLLs. On **RDNA 4**, zero local shader packs are needed. On **RDNA 3/3.5 & RDNA 2**, local shader packs (``rdna3_island.bin`` / ``rdna2_shaders.bin``) are generated locally on your PC via ``setup_shaders.bat`` from your own official AMD FSR 4.0.2 (``4.0.2.4555``, ``~28.3 MB``) DLL.
 
-          ## What's New in $tag — Hardware GPU Telemetry, Universal Graphics Profile & Live Benchmark Suite
+          ## What's New in $tag — Hardware GPU Telemetry, Universal Graphics Profile, Benchmark Suite & RDNA 2 Pacer Fix
+          - **Early-G0 + Absolute-Deadline Pacer (``v1.5.0`` Pacer Fix)**:
+            - **Eliminates RDNA 2 GPU Utilization Drops across ``2× → 3× → 4× → 5× → 6×``**: Previously, waiting for sub-frames inside ``G0`` serialized Game Frame ``N+1`` and caused AMD's Presenter Thread to overwrite ``m_lastPresentQpc`` and compound sleep drift whenever RDNA 2 SWM MLFG exceeded ``base/N``.
+            - Now ``G0`` returns immediately (``~0.1 ms``) so AMD releases its proxy SwapChain & present fence in parallel, while ``R_n`` is snapshot cleanly via lazy ``savedRealTex`` and paced against the absolute ``prevR + baseTicks`` deadline — sustaining full GPU utilization on RDNA 2 (``RX 6000``) while keeping ``0.00 ms`` jitter on RDNA 3 / 4!
           - **PresentMon-Grade DX12 Telemetry & Benchmark Engine (``src/mfg_telemetry.h``)**:
             - **Real Hardware DX12 GPU Timestamps (``ID3D12QueryHeap``)**: Measures exact zero-stall hardware GPU duration of MLFG + ``pass190(t)`` (``mlfgGpuMs``) on Direct & Async Compute command lists, displayed live in the ``[Home]`` overlay and logs.
             - **Full System, Driver & VRAM Fingerprinting**: Automatically logs GPU model, UMD + AMD Adrenalin driver version, CPU/threads, RAM, Windows Build, and live VRAM Usage / Budget / Shared Spillover (``IDXGIAdapter3::QueryVideoMemoryInfo``).
