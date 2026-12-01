@@ -17,7 +17,7 @@
 
 namespace mfg {
 
-static constexpr UINT OVERLAY_MAX_W = 480;
+static constexpr UINT OVERLAY_MAX_W = 512;
 static constexpr UINT OVERLAY_MAX_H = 256;
 static constexpr UINT OVERLAY_POS_X = 24;
 static constexpr UINT OVERLAY_POS_Y = 24;
@@ -312,7 +312,8 @@ public:
         float mlfgGpuMs = 0.0f,
         float gpuUtilPct = 0.0f,
         bool benchRec = false,
-        double benchSec = 0.0)
+        double benchSec = 0.0,
+        int backendArchGen = 0)
     {
         m_benchRecVisual = benchRec;
         if (!dev || !cl || !backBuffer || !shouldDraw()) return;
@@ -364,7 +365,15 @@ public:
             }
             writeRow(cb, 0, line);
         } else {
-            writeRow(cb, 0, "RDNA MLFG 4.0.2   DYNAMIC MFG (2X-6X)");
+            if (backendArchGen == 4) {
+                writeRow(cb, 0, "RDNA MLFG 4.0.2  RDNA4 MODE (NATIVE FP8)");
+            } else if (backendArchGen == 3) {
+                writeRow(cb, 0, "RDNA MLFG 4.0.2        RDNA3 MODE (FP16)");
+            } else if (backendArchGen == 2) {
+                writeRow(cb, 0, "RDNA MLFG 4.0.2     RDNA2 MODE (SW-WMMA)");
+            } else {
+                writeRow(cb, 0, "RDNA MLFG 4.0.2");
+            }
             writeRow(cb, 1, "MODE: [DFG] [2X] [3X] [4X] [5X] [6X]");
 
             if (cfg.vrrMode == VRR_AUTO) {

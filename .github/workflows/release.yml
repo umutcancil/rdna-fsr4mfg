@@ -101,8 +101,13 @@ jobs:
           > [!IMPORTANT]
           > **Zero Proprietary Binaries / Zero Derived Shaders**: Built directly from source on GitHub Actions with **zero AMD dependencies** and audited via ``objdump -p`` for zero MinGW/pthread runtime DLLs. On **RDNA 4**, zero local shader packs are needed. On **RDNA 3/3.5 & RDNA 2**, local shader packs (``rdna3_island.bin`` / ``rdna2_shaders.bin``) are generated locally on your PC via ``setup_shaders.bat`` from your own official AMD FSR 4.0.2 (``4.0.2.4555``, ``~28.3 MB``) DLL.
 
-          ## What's New in $tag — Hardware GPU Telemetry, Universal Graphics Profile, Benchmark Suite & RDNA 2 Pacer Fix
-          - **Early-G0 + Absolute-Deadline Pacer (``v1.5.0`` Pacer Fix)**:
+          ## What's New in $tag — Overlay Backend Mode Indicator, Telemetry & RDNA 2 Pacer Fix
+          - **Discreet Active Architecture Mode Indicator on ``[Home]`` Overlay (``v1.5.1``)**:
+            - Replaces the right-side header subtitle next to ``RDNA MLFG 4.0.2`` with a subtle, non-distracting active backend indicator so you can immediately verify which MFG execution path initialized:
+              - **RDNA 4 Native**: ``RDNA4 MODE (NATIVE FP8)``
+              - **RDNA 3 / 3.5**: ``RDNA3 MODE (FP16)``
+              - **RDNA 2**: ``RDNA2 MODE (SW-WMMA)``
+          - **Early-G0 + Absolute-Deadline Pacer (``v1.5.0``)**:
             - **Eliminates RDNA 2 GPU Utilization Drops across ``2× → 3× → 4× → 5× → 6×``**: Previously, waiting for sub-frames inside ``G0`` serialized Game Frame ``N+1`` and caused AMD's Presenter Thread to overwrite ``m_lastPresentQpc`` and compound sleep drift whenever RDNA 2 SWM MLFG exceeded ``base/N``.
             - Now ``G0`` returns immediately (``~0.1 ms``) so AMD releases its proxy SwapChain & present fence in parallel, while ``R_n`` is snapshot cleanly via lazy ``savedRealTex`` and paced against the absolute ``prevR + baseTicks`` deadline — sustaining full GPU utilization on RDNA 2 (``RX 6000``) while keeping ``0.00 ms`` jitter on RDNA 3 / 4!
           - **PresentMon-Grade DX12 Telemetry & Benchmark Engine (``src/mfg_telemetry.h``)**:

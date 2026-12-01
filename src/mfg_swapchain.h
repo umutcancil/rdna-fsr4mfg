@@ -81,6 +81,7 @@ struct EngineState {
 
     // Runtime user-configurable multiplier: 2 (passthrough), 3..6 (3x..6x MFG)
     std::atomic<int> multiplier{2};
+    std::atomic<int> backendArchGen{0}; // 0=uninitialized, 2=RDNA2, 3=RDNA3, 4=RDNA4
     std::atomic<bool> fgConfiguredEnabled{false};
     std::atomic<uint64_t> lastFgDispatchTick{0};
 
@@ -708,7 +709,16 @@ static void initEngine(
     }
 }
 
-static void setTeleBackendPath(const char* p) { g_mfg.tele.setBackendPath(p); }
+static void setTeleBackendPath(const char* p) {
+    g_mfg.tele.setBackendPath(p);
+    int gen = 0;
+    if (p) {
+        if (strstr(p, "RDNA4"))      gen = 4;
+        else if (strstr(p, "RDNA3")) gen = 3;
+        else if (strstr(p, "RDNA2")) gen = 2;
+    }
+    g_mfg.backendArchGen.store(gen, std::memory_order_release);
+}
 static void onTeleDeviceBound(ID3D12Device* dev) { g_mfg.tele.bindAdapterFromDevice(dev); }
 static void onTeleFgCreate(uint32_t dW, uint32_t dH, uint32_t rW, uint32_t rH) { g_mfg.tele.onFgCreate(dW, dH, rW, rH); }
 static void onTeleFgConfigure(bool asyncW, bool hudless) { g_mfg.tele.onFgConfigure(asyncW, hudless); }
@@ -1166,7 +1176,8 @@ static void submitSubFrameBlitAsync(
             g_mfg.tele.gpuTs.liveMlfgGpuMs.load(std::memory_order_relaxed),
             g_mfg.liveGpuUtilPct.load(std::memory_order_relaxed),
             g_mfg.tele.benchRecording.load(std::memory_order_relaxed),
-            g_mfg.tele.getBenchElapsedSec());
+            g_mfg.tele.getBenchElapsedSec(),
+            g_mfg.backendArchGen.load(std::memory_order_relaxed));
     }
 
     submitPresentCmdAsync(slot);

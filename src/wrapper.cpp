@@ -535,7 +535,7 @@ static void ensureLoaded() {
         }
         char exePath[MAX_PATH] = {};
         GetModuleFileNameA(nullptr, exePath, MAX_PATH);
-        const char* kBanner = "v1.5.0-RDNA-MLFG-MFG-6X-Telemetry";
+        const char* kBanner = "v1.5.1-RDNA-MLFG-MFG-6X-Telemetry";
         logMsg("[RDNA-MLFG] %s Initializing (mode=%s self=%s pid=%lu exe=%s dir=%s scratchTarget=%llu B)\n",
             kBanner, g_monolithicMode ? "MONOLITHIC(amd_fidelityfx_dx12)" : "MODULAR(framegeneration)",
             selfFileName.c_str(), (unsigned long)GetCurrentProcessId(), exePath, dir.c_str(), (unsigned long long)NEW_SCRATCH_SIZE);
@@ -1348,7 +1348,7 @@ ffxReturnCode_t ffxCreateContext(ffxContext* context, ffxApiHeader* desc, const 
     VirtualProtect(vt, 32 * sizeof(void*), oldP, &oldP);
 
     const char* pathLabel = (g_gpuPath == GpuPath::RDNA4_NATIVE) ? "RDNA4_NATIVE" : (g_gpuPath == GpuPath::RDNA3_FP16 ? "RDNA3_FP16" : "RDNA2_SWM");
-    mfg::setTeleBackendPath(pathLabel);
+    if (rc == 0) mfg::setTeleBackendPath(pathLabel);
     mfg::onTeleDeviceBound(dev);
     logMsg("[RDNA-MLFG] ffxCreateContext rc=%u ctx=%p path=%s replacedPSOs=%d initDef=%p initUp=%p\n",
         rc, context ? *context : nullptr, pathLabel,

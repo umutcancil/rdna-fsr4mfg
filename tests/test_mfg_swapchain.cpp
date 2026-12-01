@@ -200,7 +200,7 @@ int main() {
         ovCfg.vrrManualHz = 144;
         ovCfg.dfgAuto = true;
         ovCfg.dfgTargetFps = 180;
-        ov.drawOntoBackBuffer(dev, cl, bbSim, ovCfg, 3, 240, true, 77.2f, 231.6f, 12.9f, 4.3f, 0.00f);
+        ov.drawOntoBackBuffer(dev, cl, bbSim, ovCfg, 3, 240, true, 77.2f, 231.6f, 12.9f, 4.3f, 0.00f, 1.38f, 84.0f, false, 0.0, 3);
 
         b.Transition = {bbSim, 0, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE};
         cl->ResourceBarrier(1, &b);

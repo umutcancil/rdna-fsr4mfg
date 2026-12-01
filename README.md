@@ -21,7 +21,7 @@ An open-source DirectX 12 runtime wrapper, local shader transpilation pipeline, 
 | **Auto / Off / Manual VRR Cap** | Live `[Home]` menu 3-state cycle: **`AUTO`** (syncs to active monitor Hz every second), **`OFF (UNCAPPED MAX)`** (disables VRR limiter for maximum uncapped FPS / benchmarking), and **`MAN <Hz>`** (`30–600 Hz`). |
 | **Uniform `1/N` & Absolute Pacer** | Runtime patch across all **5/5** compiled SwapChain pacer copies in FSR 4.0.2 (`2×..6×`: exact `1/N` spacing with 12-backbuffer DXGI depth) using an **Early-G0 + Absolute-Deadline Pacer** so RDNA 2 sustains full GPU utilization (`3×–6×`) alongside `0.00 ms` jitter and zero-stall reset on mode changes. |
 | **AMD Anti-Lag 2 Interop** | Tags extra `G1`/`G2` interpolated presents using AMD's SwapChain PrivateData interface (`INTERPOLATED 0x0C`) so Anti-Lag 2 maintains exact `1:1` real-frame accounting in `3×/4×` modes. |
-| **Zero-Dependency DX12 Overlay** | Built-in CS 6.6 compute overlay (`Home` key) with live FPS, base/output frametime, jitter telemetry, SDR/HDR10/scRGB transfer encoding, and instant INI auto-save. |
+| **Zero-Dependency DX12 Overlay** | Built-in CS 6.6 compute overlay (`Home` key) showing the active backend mode (`RDNA4 MODE (NATIVE FP8)` / `RDNA3 MODE (FP16)` / `RDNA2 MODE (SW-WMMA)`), live FPS, base/output frametime, jitter, GPU/MLFG timings, SDR/HDR10/scRGB transfer encoding, and instant INI auto-save. |
 | **Universal Game Compatibility (v1.4.3)** | Works with games shipping FSR `4.0.1` / `3.1.x` FG DLLs (auto-upgrades via global `fsr402_core.dll` cache & legacy `OVERRIDE_VERSION` fallback), single-DLL monolithic `amd_fidelityfx_dx12.dll` games, and all DX12 SwapChain creation paths (`WRAP_DX12` e.g. Cyberpunk 2077, `NEW_DX12`, `FOR_HWND_DX12`), with 1-click `install_game.bat`. |
 | **Windows 10 & 11 + Safe Guards** | Unlocks Windows 10 support, verifies `_orig.dll` via `bcrypt.dll` SHA-256, and includes a clean `>4K` fallback guard and safe SwapChain teardown. |
 
@@ -63,7 +63,7 @@ For RX 7800 XT 1440p benchmarks comparing FSR 4.0.2 MLFG vs FSR 3.1.6, see [docs
 
 ## Quick Installation (Players — No Compiler Required!)
 
-1. Download **`rdna-fsr4-mfg-v1.5.0-release.zip`** and extract it to any folder (e.g. `C:\RDNA-MLFG\`).
+1. Download **`rdna-fsr4-mfg-v1.5.1-release.zip`** and extract it to any folder (e.g. `C:\RDNA-MLFG\`).
 2. **GPU-Automatic Setup:**
    - **RDNA 4 (`RX 9060 / 9070 / 9070 XT`):** **No shader packs or `setup_shaders.bat` needed!** Because RDNA 4 runs 100% Native AMD FP8 MLFG with zero emulation, simply drag & drop your game folder directly onto **`install_game.bat`** (only requires an official FSR 4.0.2 DLL if the game shipped with an older FSR `3.1.x / 4.0.1` DLL).
    - **RDNA 3 / 3.5 (`RX 7000`, ROG Ally `780M / 890M / 8060S`) & RDNA 2 (`RX 6000`) — One-time global setup:** Double-click **`setup_shaders.bat`** once:

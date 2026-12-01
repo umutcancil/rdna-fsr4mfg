@@ -260,7 +260,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
             uint ch = getChar(rowIdx, col);
             if (sampleGlyph(ch, subX, subY)) {
                 float3 textCol = float3(0.96f, 0.98f, 1.0f);
-                if (compactMode == 0u && rowIdx == 0u) textCol = accent;
+                if (compactMode == 0u && rowIdx == 0u) textCol = (col >= 16u) ? float3(0.58f, 0.68f, 0.78f) : accent;
                 else if (compactMode == 0u && rowIdx >= 7u) textCol = float3(0.72f, 0.80f, 0.88f);
                 outRgb = encodeOutput(textCol);
             }
