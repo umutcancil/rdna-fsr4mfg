@@ -65,8 +65,9 @@ public:
     // Hotkey edge-trigger state
     bool m_prevHome = false, m_prevLeft = false, m_prevRight = false, m_prevUp = false, m_prevDown = false;
     bool m_prevSpace = false, m_prevEnter = false, m_prevBksp = false;
-    bool m_prevF8 = false, m_prevF9 = false, m_prevF10 = false, m_prevF11 = false, m_prevF12 = false;
+    bool m_prevF7 = false, m_prevF8 = false, m_prevF9 = false, m_prevF10 = false, m_prevF11 = false, m_prevF12 = false;
     bool m_prevDigit[10] = {};
+    bool m_benchRecVisual = false;
 
     void releaseGpu() {
         if (m_patchTex)  { m_patchTex->Release();  m_patchTex = nullptr; }
@@ -80,7 +81,8 @@ public:
 
     // Poll hotkeys once per base frame (only when this game process owns the foreground window).
     // Returns true if any setting in `cfg` changed (caller should apply & save to INI).
-    bool pollInput(HWND gameHwnd, OverlaySettings& cfg, int detectedMonHz) {
+    bool pollInput(HWND gameHwnd, OverlaySettings& cfg, int detectedMonHz, bool* outToggleBench = nullptr) {
+        if (outToggleBench) *outToggleBench = false;
         HWND fg = GetForegroundWindow();
         if (fg) {
             DWORD fgPid = 0;
@@ -118,6 +120,10 @@ public:
         if (rising(VK_HOME, m_prevHome)) {
             if (m_menuOpen) commitTyping(changed);
             m_menuOpen = !m_menuOpen;
+        }
+        if (rising(VK_F7, m_prevF7)) {
+            if (outToggleBench) *outToggleBench = true;
+            m_toastUntilTick = GetTickCount64() + 2800ULL;
         }
         if (rising(VK_F8, m_prevF8)) {
             m_compactBadge = !m_compactBadge;
@@ -285,7 +291,7 @@ public:
     }
 
     bool shouldDraw() const {
-        if (m_menuOpen || m_compactBadge) return true;
+        if (m_menuOpen || m_compactBadge || m_benchRecVisual) return true;
         return GetTickCount64() < m_toastUntilTick;
     }
 
@@ -302,8 +308,13 @@ public:
         float outFps,
         float baseMs,
         float outMs,
-        float jitterMs)
+        float jitterMs,
+        float mlfgGpuMs = 0.0f,
+        float gpuUtilPct = 0.0f,
+        bool benchRec = false,
+        double benchSec = 0.0)
     {
+        m_benchRecVisual = benchRec;
         if (!dev || !cl || !backBuffer || !shouldDraw()) return;
 
         D3D12_RESOURCE_DESC bbDesc = backBuffer->GetDesc();
@@ -334,15 +345,22 @@ public:
 
         char line[64];
         if (compact) {
-            if (fgActive) {
+            if (benchRec) {
+                int sec = (int)benchSec;
+                if (fgActive) {
+                    snprintf(line, sizeof(line), "REC %02d:%02d | %dX %3.0f->%3.0f", sec / 60, sec % 60, activeMult, baseFps, outFps);
+                } else {
+                    snprintf(line, sizeof(line), "REC %02d:%02d | OFF %3.0f FPS", sec / 60, sec % 60, baseFps);
+                }
+            } else if (fgActive) {
                 if (cfg.selectedMode == MODE_DFG) {
                     snprintf(line, sizeof(line), "DFG(%dX) | %3.0f->%3.0f FPS", activeMult, baseFps, outFps);
                 } else {
                     snprintf(line, sizeof(line), "MLFG %dX | %3.0f->%3.0f FPS", activeMult, baseFps, outFps);
                 }
             } else {
-                if (cfg.selectedMode == MODE_DFG) snprintf(line, sizeof(line), "DFG(%dX) | FG STANDBY", activeMult);
-                else snprintf(line, sizeof(line), "MLFG %dX | FG STANDBY", activeMult);
+                if (cfg.selectedMode == MODE_DFG) snprintf(line, sizeof(line), "DFG(%dX) | OFF %3.0f FPS", activeMult, baseFps);
+                else snprintf(line, sizeof(line), "MLFG %dX | OFF %3.0f FPS", activeMult, baseFps);
             }
             writeRow(cb, 0, line);
         } else {
@@ -378,22 +396,27 @@ public:
                 writeRow(cb, 4, line);
                 snprintf(line, sizeof(line), "OUT : %5.1f FPS (%5.1f MS) [%dX]", outFps, outMs, activeMult);
                 writeRow(cb, 5, line);
-                snprintf(line, sizeof(line), "JIT : %4.2f MS   MON: %3dHZ", jitterMs, detectedMonHz > 0 ? detectedMonHz : effHz);
+                if (mlfgGpuMs > 0.05f) {
+                    snprintf(line, sizeof(line), "JIT:%4.2fMS GPU:%3.0f%% MLFG:%4.2fMS", jitterMs, gpuUtilPct, mlfgGpuMs);
+                } else {
+                    snprintf(line, sizeof(line), "JIT:%4.2fMS GPU:%3.0f%% MON:%3dHZ", jitterMs, gpuUtilPct, detectedMonHz > 0 ? detectedMonHz : effHz);
+                }
                 writeRow(cb, 6, line);
             } else {
-                writeRow(cb, 4, "STATUS: FG STANDBY (MENU)");
+                snprintf(line, sizeof(line), "STATUS: FG OFF (%5.1f FPS)", baseFps);
+                writeRow(cb, 4, line);
                 if (cfg.selectedMode == MODE_DFG) {
                     snprintf(line, sizeof(line), "NEXT: DFG TARGET %d FPS", cfg.dfgAuto ? vrrOutInt : cfg.dfgTargetFps);
                 } else {
                     snprintf(line, sizeof(line), "NEXT: FIXED %dX FRAME GEN", cfg.selectedMode);
                 }
                 writeRow(cb, 5, line);
-                snprintf(line, sizeof(line), "MON : %3dHZ   ENABLE FSR FG", detectedMonHz > 0 ? detectedMonHz : effHz);
+                snprintf(line, sizeof(line), "GPU :%3.0f%%  MON:%3dHZ  [F7] BENCH", gpuUtilPct, detectedMonHz > 0 ? detectedMonHz : effHz);
                 writeRow(cb, 6, line);
             }
 
             writeRow(cb, 7, "[UP/DN] ROW  [SPACE] AUTO/OFF/MAN  [L/R] ADJUST");
-            writeRow(cb, 8, "[1-6] MODE   [0-9/BKSP] TYPE HZ/FPS [SHIFT] STEP");
+            writeRow(cb, 8, "[1-6] MODE   [F7] BENCH REC/CSV   [SHIFT] STEP");
             writeRow(cb, 9, "[F12]DFG [F9-11]2-4X [SH+F10/11]5/6X [HOME]HIDE");
         }
 

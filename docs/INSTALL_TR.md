@@ -11,7 +11,7 @@ Bu proje **AMD RDNA 4** (`RX 9060 / 9070 / 9070 XT` — %100 doğal FP8 WMMA, s�
 
 ## 1. Oyuncular İçin Hızlı Kurulum (Derleyici / `g++` Gerekmez!)
 
-1. **`rdna-fsr4-mfg-v1.4.9-release.zip`** dosyasını bilgisayarınızda bir klasöre çıkarın (ör. `C:\RDNA-MLFG\`).
+1. **`rdna-fsr4-mfg-v1.5.0-release.zip`** dosyasını bilgisayarınızda bir klasöre çıkarın (ör. `C:\RDNA-MLFG\`).
 2. **GPU Neslinize Göre Otomatik Kurulum:**
    - **RDNA 4 (`RX 9060 / 9070 / 9070 XT`) Kullanıcıları:** **`setup_shaders.bat` çalıştırmanıza GEREK YOKTUR!** Kartınız donanımsal FP8 WMMA'yı doğal desteklediği için hiçbir FP8→FP16 emülasyonu veya yerel `.bin` shader paketi kullanılmaz; doğrudan 3. adıma geçip oyun klasörünü `install_game.bat` üzerine bırakabilirsiniz. (Sadece oyun eski FSR `3.1.x / 4.0.1` ile geliyorsa tek seferlik resmi FSR 4.0.2 DLL yolu sorulur.)
    - **RDNA 3 / 3.5 (`RX 7000`, ROG Ally `780M / 890M / 8060S`) ve RDNA 2 (`RX 6000`) Kullanıcıları — İlk seferde sadece 1 kez `setup_shaders.bat` dosyasını çift tıklayın:**
@@ -43,7 +43,7 @@ Bu proje **AMD RDNA 4** (`RX 9060 / 9070 / 9070 XT` — %100 doğal FP8 WMMA, s�
 | **`Space` / `Enter`** | **`VRR CAP`** 3 durum arasında geçir (**`AUTO → OFF (UNCAPPED MAX) → MANUEL`**) veya **`DFG TARGET`** için `AUTO ↔ MANUEL` değiştir |
 | **`1–6` / `0–9` / `Backspace`** | `MODE` satırında `1–6` ile anında `DFG / 2×–6×` seç veya manuel Hz (`30–600`) / DFG hedef FPS (`40–600`) yaz |
 | **`F12` / `F9–F11` / `Shift+F10–F11`** | Doğrudan hızlı geçiş: **`F12`**=`DFG`, **`F9`**=`2×`, **`F10`**=`3×`, **`F11`**=`4×`, **`Shift+F10`**=`5×`, **`Shift+F11`**=`6×` (`rdna3_mlfg.ini`'ye kaydedilir) |
-| **`F8`** | Küçük durum rozetini aç / kapat |
+| **`F8` / `F7`** | **`F8`**: küçük durum rozetini aç/kapat; **`F7`**: canlı benchmark kaydını başlat/durdur (otomatik özet rapor + kare bazlı `.csv` kaydeder) |
 
 ---
 

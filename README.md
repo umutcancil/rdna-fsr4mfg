@@ -57,13 +57,13 @@ For RX 7800 XT 1440p benchmarks comparing FSR 4.0.2 MLFG vs FSR 3.1.6, see [docs
 | **`Space` / `Enter`** | Cycle **`VRR CAP`** (`AUTO → OFF (UNCAPPED) → MANUAL`) or toggle **`DFG TARGET`** (`AUTO ↔ MANUAL`) |
 | **`1–6` / `0–9` / `Backspace`** | Press `1–6` on `MODE` for `DFG / 2×–6×`, or type exact manual Hz (`30–600`) / DFG target FPS (`40–600`) |
 | **`F12` / `F9–F11` / `Shift+F10–F11`** | Direct global hotkeys: **`F12`**=`DFG`, **`F9`**=`2×`, **`F10`**=`3×`, **`F11`**=`4×`, **`Shift+F10`**=`5×`, **`Shift+F11`**=`6×` (auto-saved) |
-| **`F8`** | Toggle compact status badge |
+| **`F8` / `F7`** | **`F8`**: toggle compact status badge; **`F7`**: start/stop live multi-mode benchmark recorder (exports full report + PresentMon-style `.csv`) |
 
 ---
 
 ## Quick Installation (Players — No Compiler Required!)
 
-1. Download **`rdna-fsr4-mfg-v1.4.9-release.zip`** and extract it to any folder (e.g. `C:\RDNA-MLFG\`).
+1. Download **`rdna-fsr4-mfg-v1.5.0-release.zip`** and extract it to any folder (e.g. `C:\RDNA-MLFG\`).
 2. **GPU-Automatic Setup:**
    - **RDNA 4 (`RX 9060 / 9070 / 9070 XT`):** **No shader packs or `setup_shaders.bat` needed!** Because RDNA 4 runs 100% Native AMD FP8 MLFG with zero emulation, simply drag & drop your game folder directly onto **`install_game.bat`** (only requires an official FSR 4.0.2 DLL if the game shipped with an older FSR `3.1.x / 4.0.1` DLL).
    - **RDNA 3 / 3.5 (`RX 7000`, ROG Ally `780M / 890M / 8060S`) & RDNA 2 (`RX 6000`) — One-time global setup:** Double-click **`setup_shaders.bat`** once:

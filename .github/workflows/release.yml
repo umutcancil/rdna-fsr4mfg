@@ -101,16 +101,16 @@ jobs:
           > [!IMPORTANT]
           > **Zero Proprietary Binaries / Zero Derived Shaders**: Built directly from source on GitHub Actions with **zero AMD dependencies** and audited via ``objdump -p`` for zero MinGW/pthread runtime DLLs. On **RDNA 4**, zero local shader packs are needed. On **RDNA 3/3.5 & RDNA 2**, local shader packs (``rdna3_island.bin`` / ``rdna2_shaders.bin``) are generated locally on your PC via ``setup_shaders.bat`` from your own official AMD FSR 4.0.2 (``4.0.2.4555``, ``~28.3 MB``) DLL.
 
-          ## What's New in $tag — 5× & 6× MFG + 1-Click GUI Setup Wizards
-          - **``5×`` & ``6×`` Multi-Frame Generation + Dynamic MFG (``2× ↔ 6×``)**:
-            - Expanded parametric optical-flow ``pass190(t)`` synthesis to **11** exact time kernels (adding ``t = 0.20, 0.40, 0.60, 0.80`` for ``5×`` and ``t = 1/6, 5/6`` reusing ``1/3, 1/2, 2/3`` for ``6×``).
-            - Unified ``1/N`` AMD pacer formula (``2×..6×``), 12-backbuffer DXGI SwapChain depth (with automatic ``12 → 8 → orig`` fallback), 48-slot non-stalling present ring, **lazy per-mode VRAM ring allocation** (zero extra VRAM in ``2×/3×/4×``!), and full Anti-Lag 2 ``0x0C`` tagging across ``G1..G4``.
-            - Upgraded the ``[Home]`` DX12 overlay to ``480×256`` with color-coded **``[DFG] [2X] [3X] [4X] [5X] [6X]``** pills, direct ``1–6`` selection, ``Shift+F10`` (``5×``) / ``Shift+F11`` (``6×``) global hotkeys, and ``30–600 Hz / FPS`` VRR & DFG target range.
-          - **Foolproof Double-Click Setup & Game Installer Wizards**:
-            - ``setup_shaders.bat`` & ``install_game.bat`` now auto-scan Steam libraries (``libraryfolders.vdf``), Downloads, and Desktop for your official ``~28.3 MB`` AMD FSR 4.0.2 DLL, open native Windows File / Folder Picker dialogs when double-clicked, and strictly reject accidental selection of our own ``~2 MB`` proxy DLL with a clear bilingual warning.
+          ## What's New in $tag — Hardware GPU Telemetry, Universal Graphics Profile & Live Benchmark Suite
+          - **PresentMon-Grade DX12 Telemetry & Benchmark Engine (``src/mfg_telemetry.h``)**:
+            - **Real Hardware DX12 GPU Timestamps (``ID3D12QueryHeap``)**: Measures exact zero-stall hardware GPU duration of MLFG + ``pass190(t)`` (``mlfgGpuMs``) on Direct & Async Compute command lists, displayed live in the ``[Home]`` overlay and logs.
+            - **Full System, Driver & VRAM Fingerprinting**: Automatically logs GPU model, UMD + AMD Adrenalin driver version, CPU/threads, RAM, Windows Build, and live VRAM Usage / Budget / Shared Spillover (``IDXGIAdapter3::QueryVideoMemoryInfo``).
+            - **Universal Graphics & Display Profile (Every DX12 Game)**: Automatically captures Display/Render resolution, Upscaler quality ratio (``Native / Quality / Balanced / Performance / DRS``), HDR10 PQ / scRGB / SDR + Max Nits, VSync, Tearing, Fullscreen, Async Compute, HUDLess, Anti-Lag 2, FOV, plus read-only game settings summaries (Cyberpunk 2077 ``UserSettings.json``, Unreal Engine 4/5 ``GameUserSettings.ini``, etc.).
+            - **Always-On ``FG=OFF`` + Multi-Mode Auto-Benchmark & ``[F7]`` Live Recorder**: Logs live FPS/GPU/VRAM even while **FG is OFF**, automatically outputs a side-by-side **``FG=OFF`` vs ``2X–6X`` vs ``DFG``** comparison table (Avg / 1% Low / 0.1% Low / P99 / Jitter / MLFG GPU ms / GPU% / CPU ms / Peak VRAM / Bottleneck) on exit (``rdna3_mlfg_benchmark_report.txt``), and lets you press **``F7``** anytime in-game to record & export a timestamped report + frame-by-frame ``.csv``!
+          - **``5×`` & ``6×`` Multi-Frame Generation + Zero-Jitter ``DFG (2×–6×)`` + 1-Click GUI Installers (``v1.4.9``)**:
+            - Includes 11 parametric ``pass190(t)`` kernels, lazy VRAM ring allocation, pure ``0.00 ms`` ``1/N`` pacer, DVFS Headroom Probe for ``DFG``, ``480×256`` 6-pill overlay, and double-click GUI wizards with Steam auto-scan & ``~2 MB`` proxy protection.
           - **Native RDNA 4 FP8 (MFG-Only), RDNA 3/3.5 & RDNA 2 (``v1.4.5–v1.4.8``)**:
-            - RDNA 4 (``RX 9060 / 9070 / 9070 XT``) runs 100% native AMD FP8 MLFG (zero emulation, zero ``.bin`` packs, native ``>4K`` ``mlfi_8k``) with full ``DFG / 2×–6×`` MFG.
-            - Includes all RDNA 3/3.5 (``v1.4.6`` ``-11.7%``), RDNA 2 (``v1.4.5`` ``-29.9%``), and live ``VRR : OFF (UNCAPPED MAX)`` (``v1.4.7``) upgrades.
+            - Full 3-generation RDNA support + live ``VRR : OFF (UNCAPPED MAX)`` toggle.
 
           ## Quick Installation
           1. Extract ``$zipName`` to any folder (e.g. ``C:\RDNA-MLFG\``).
@@ -118,7 +118,7 @@ jobs:
           3. **RDNA 3 / 3.5 & RDNA 2**:
              - **Once per PC**: Double-click **``setup_shaders.bat``** with your official **AMD FSR 4.0.2 (``4.0.2.4555``)** DLL (~15 seconds — caches shader packs + ``fsr402_core.dll`` globally in ``%LOCALAPPDATA%\RDNA3-MLFG\``).
              - **For each game (or to upgrade an existing install)**: Drag & drop the game folder onto **``install_game.bat``**.
-          4. Launch the game, enable FSR Frame Generation, and press **``Home``** for ``DFG / 2× / 3× / 4×`` and ``VRR CAP``.
+          4. Launch the game, enable FSR Frame Generation, and press **``Home``** for ``DFG / 2× / 3× / 4× / 5× / 6×`` and ``VRR CAP`` (or **``F7``** anytime to record a live benchmark + ``.csv``).
 
           ## Checksums (SHA-256)
           ``````text

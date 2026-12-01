@@ -181,7 +181,7 @@ Invoke-Checked $Gxx @(
     (Join-Path $RepoRoot "src\wrapper.cpp"),
     (Join-Path $RepoRoot "src\exports.def"),
     $ResObj,
-    "-ld3d12", "-ldxgi", "-luser32", "-lgdi32",
+    "-ld3d12", "-ldxgi", "-luser32", "-lgdi32", "-ladvapi32",
     "-static", "-static-libgcc", "-static-libstdc++",
     "-o", $OutDll
 )
@@ -230,7 +230,7 @@ if ($RunTests) {
         "-I", $GenDir,
         "-I", (Join-Path $RepoRoot "third_party\ffx_sdk"),
         (Join-Path $RepoRoot "tests\test_mfg_swapchain.cpp"),
-        "-ld3d12", "-ldxgi", "-luser32", "-lgdi32",
+        "-ld3d12", "-ldxgi", "-luser32", "-lgdi32", "-ladvapi32",
         "-static", "-static-libgcc", "-static-libstdc++",
         "-o", $TestExe
     )

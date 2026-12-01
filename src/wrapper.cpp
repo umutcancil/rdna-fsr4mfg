@@ -533,14 +533,13 @@ static void ensureLoaded() {
                 g_logLocal = fopen(localLog.c_str(), "w");
             }
         }
-        mfg::initEngine(logMsg, iniPath, initOverlayCfg);
-
         char exePath[MAX_PATH] = {};
         GetModuleFileNameA(nullptr, exePath, MAX_PATH);
-        const char* kBanner = "v1.4.9-RDNA-MLFG-MFG-6X-Universal";
+        const char* kBanner = "v1.5.0-RDNA-MLFG-MFG-6X-Telemetry";
         logMsg("[RDNA3-MLFG] %s Initializing (mode=%s self=%s pid=%lu exe=%s dir=%s scratchTarget=%llu B)\n",
             kBanner, g_monolithicMode ? "MONOLITHIC(amd_fidelityfx_dx12)" : "MODULAR(framegeneration)",
             selfFileName.c_str(), (unsigned long)GetCurrentProcessId(), exePath, dir.c_str(), (unsigned long long)NEW_SCRATCH_SIZE);
+        mfg::initEngine(logMsg, iniPath, initOverlayCfg, dir, g_localDir, exePath);
         logMsg("[RDNA3-MLFG] Config: FrameGenMultiplier=%dx AutoVrrCap=%d ForceSyncPacing=%d TargetBaseFps=%d EnablePacingStats=%d DebugPacingLines=%d ForceRDNA2=%d AllowAbove4K=%d DisableLog=%d (ini=%s)\n",
             g_cfgFrameGenMultiplier, (int)g_cfgAutoVrrCap, (int)g_cfgForceSync, g_cfgTargetBaseFps, (int)g_cfgEnablePacingStats, (int)g_cfgDebugPacingLines,
             (int)g_cfgForceRdna2, (int)g_cfgAllowAbove4K, (int)g_cfgDisableLog, iniPath.c_str());
@@ -1238,8 +1237,11 @@ ffxReturnCode_t ffxCreateContext(ffxContext* context, ffxApiHeader* desc, const 
     }
 
     // ffxCreateContextDescFrameGeneration layout: header(16) + flags(4) + displaySize{w(4),h(4)} + maxRenderSize{w(4),h(4)}
-    const uint32_t dispW = *(const uint32_t*)((const uint8_t*)fgDesc + 20);
-    const uint32_t dispH = *(const uint32_t*)((const uint8_t*)fgDesc + 24);
+    const uint32_t dispW    = *(const uint32_t*)((const uint8_t*)fgDesc + 20);
+    const uint32_t dispH    = *(const uint32_t*)((const uint8_t*)fgDesc + 24);
+    const uint32_t maxRendW = *(const uint32_t*)((const uint8_t*)fgDesc + 28);
+    const uint32_t maxRendH = *(const uint32_t*)((const uint8_t*)fgDesc + 32);
+    mfg::onTeleFgCreate(dispW, dispH, maxRendW, maxRendH);
     const FfxOverrideVersionDesc* ovDesc = findOverrideVersion(desc);
     const uint64_t reqVer = ovDesc ? ovDesc->versionId : 0ULL;
     const bool isExplicit316 = (reqVer == 0xF600000000C01006ULL);
@@ -1345,9 +1347,11 @@ ffxReturnCode_t ffxCreateContext(ffxContext* context, ffxApiHeader* desc, const 
     }
     VirtualProtect(vt, 32 * sizeof(void*), oldP, &oldP);
 
+    const char* pathLabel = (g_gpuPath == GpuPath::RDNA4_NATIVE) ? "RDNA4_NATIVE" : (g_gpuPath == GpuPath::RDNA3_FP16 ? "RDNA3_FP16" : "RDNA2_SWM");
+    mfg::setTeleBackendPath(pathLabel);
+    mfg::onTeleDeviceBound(dev);
     logMsg("[RDNA3-MLFG] ffxCreateContext rc=%u ctx=%p path=%s replacedPSOs=%d initDef=%p initUp=%p\n",
-        rc, context ? *context : nullptr,
-        g_gpuPath == GpuPath::RDNA4_NATIVE ? "RDNA4_NATIVE" : (g_gpuPath == GpuPath::RDNA3_FP16 ? "RDNA3_FP16" : "RDNA2_SWM"),
+        rc, context ? *context : nullptr, pathLabel,
         g_replacedPsoCount, g_lastInitDefRes, g_lastInitUpRes);
 
     // Pre-unpack 262,016 B of FP8 E4M3FN weights -> 524,032 B of IEEE FP16 at offset 10,657,152 in upload buffer!
@@ -1448,6 +1452,7 @@ ffxReturnCode_t ffxConfigure(ffxContext* context, const ffxApiHeader* desc) {
         void* hudRes = *(void* const*)(raw + 64);
         bool onlyGen = raw[116] != 0;
         mfg::onConfigureFg(fgEn, pCb != nullptr);
+        mfg::onTeleFgConfigure(asyncW, hudRes != nullptr);
         uint32_t origFlags = *(const uint32_t*)(raw + 112);
         if (g_cfgLogCount < 8) {
             g_cfgLogCount++;
@@ -1522,6 +1527,14 @@ ffxReturnCode_t ffxDispatch(ffxContext* context, const ffxApiHeader* desc) {
         return g_hostDispatch ? g_hostDispatch(context, desc) : 1;
     }
     if (g_origDispatch && !g_isFsr402Core) return g_origDispatch(context, desc);
+    // Capture live renderSize & FOV from PREPARE / PREPARE_V2 (0x00020004 / 0x0002000C) for universal graphics telemetry
+    if (desc && (desc->type == 0x00020004ULL || desc->type == 0x0002000CULL)) {
+        const uint8_t* pr = (const uint8_t*)desc;
+        uint32_t rW = *(const uint32_t*)(pr + 40);
+        uint32_t rH = *(const uint32_t*)(pr + 44);
+        float fovRad = *(const float*)(pr + 80);
+        mfg::onTelePrepDispatch(rW, rH, fovRad);
+    }
     // Lock-free hot path once InitializerBuffer FP16 tail is uploaded (zero mutex at 2x!)
     if (g_origDispatch && g_pendingTailUploads.load(std::memory_order_acquire) == 0) {
         if (desc && desc->type == 0x00020003ULL) {
@@ -1611,6 +1624,7 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID) {
         g_selfMod = hinst;
         DisableThreadLibraryCalls(hinst);
     } else if (reason == DLL_PROCESS_DETACH) {
+        mfg::flushSessionBenchmark("dll-detach");
         if (g_cfgEnablePacingStats) flushPacingReport("detach", true);
         shutdownWinmmHighResTimer();
         if (g_log) { fclose(g_log); g_log = nullptr; }

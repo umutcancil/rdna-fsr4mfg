@@ -24,6 +24,7 @@
 
 #include "mfg_pass190_shaders.h"
 #include "mfg_overlay.h"
+#include "mfg_telemetry.h"
 
 namespace mfg {
 
@@ -209,8 +210,11 @@ struct EngineState {
     std::atomic<bool> hasPresentCb{false};
     int64_t lastRealPresentQpc = 0;
 
-    // Overlay renderer
+    // Overlay renderer & comprehensive DX12 telemetry/benchmark engine
     OverlayRenderer overlay;
+    TelemetryEngine tele;
+    std::atomic<ID3D12Device*> lastFgDevice{nullptr};
+    int64_t lastOutPresentQpc = 0;
 
     // Saved original vtable pointers for realSC & proxySC
     HRESULT (STDMETHODCALLTYPE *origPresent)(IDXGISwapChain*, UINT, UINT) = nullptr;
@@ -628,8 +632,11 @@ static void notifyAmdAntiLag2Interpolated(IDXGISwapChain* sc) {
             if (vt && vt[3]) {
                 HRESULT hr = ((PfnMark)vt[3])(pExt, pkt);
                 uint64_t cnt = g_mfg.antiLag2TagCount.fetch_add(1, std::memory_order_relaxed) + 1;
-                if (cnt == 1 && g_mfg.log) {
-                    g_mfg.log("[RDNA3-MLFG] MFG: Detected AMD Anti-Lag 2 on SwapChain (ext=%p hr=0x%08lX) -> tagging G1/G2 sub-frames as INTERPOLATED (0x0C)!\n", pExt, hr);
+                if (cnt == 1) {
+                    g_mfg.tele.onAntiLag2Detected();
+                    if (g_mfg.log) {
+                        g_mfg.log("[RDNA3-MLFG] MFG: Detected AMD Anti-Lag 2 on SwapChain (ext=%p hr=0x%08lX) -> tagging G1..G4 sub-frames as INTERPOLATED (0x0C)!\n", pExt, hr);
+                    }
                 }
             }
         }
@@ -642,7 +649,10 @@ static void notifyAmdAntiLag2Interpolated(IDXGISwapChain* sc) {
     }
 }
 
-static void initEngine(LogFn logFn, const std::string& iniPath, const OverlaySettings& initialCfg) {
+static void initEngine(
+    LogFn logFn, const std::string& iniPath, const OverlaySettings& initialCfg,
+    const std::string& dllDir = "", const std::string& localDir = "", const std::string& exePath = "")
+{
     g_mfg.log = logFn;
     g_mfg.iniPath = iniPath;
     OverlaySettings cfg = initialCfg;
@@ -659,7 +669,17 @@ static void initEngine(LogFn logFn, const std::string& iniPath, const OverlaySet
     g_mfg.multiplier.store(startMult, std::memory_order_release);
     QueryPerformanceFrequency(&g_mfg.qpcFreq);
     refreshMonitorHz(nullptr, true);
+    if (!exePath.empty()) {
+        g_mfg.tele.init(logFn, dllDir, localDir, exePath);
+    }
 }
+
+static void setTeleBackendPath(const char* p) { g_mfg.tele.setBackendPath(p); }
+static void onTeleDeviceBound(ID3D12Device* dev) { g_mfg.tele.bindAdapterFromDevice(dev); }
+static void onTeleFgCreate(uint32_t dW, uint32_t dH, uint32_t rW, uint32_t rH) { g_mfg.tele.onFgCreate(dW, dH, rW, rH); }
+static void onTeleFgConfigure(bool asyncW, bool hudless) { g_mfg.tele.onFgConfigure(asyncW, hudless); }
+static void onTelePrepDispatch(uint32_t rW, uint32_t rH, float fovRad) { g_mfg.tele.onPrepDispatch(rW, rH, fovRad); }
+static void flushSessionBenchmark(const char* reason) { g_mfg.tele.flushSessionReport(reason); }
 
 static void onConfigureFg(bool enabled, bool hasPresentCb) {
     bool prev = g_mfg.fgConfiguredEnabled.exchange(enabled, std::memory_order_acq_rel);
@@ -749,12 +769,14 @@ static void drainPresentQueueGpu() {
 static void releasePresentGpuResources() {
     drainPresentQueueGpu();
     g_mfg.overlay.releaseGpu();
+    g_mfg.tele.gpuTs.release();
     releaseExtraTextures();
     {
         std::lock_guard<std::mutex> qlk(g_mfg.queueMtx);
         g_mfg.presentQueueFifo.clear();
     }
     g_mfg.haveRealTarget = false;
+    g_mfg.lastOutPresentQpc = 0;
 }
 
 static void unhookSwapChainsLocked() {
@@ -792,6 +814,8 @@ static void waitForActivePresentsZero(DWORD maxMs) {
 
 static void releaseAllPresentObjects() {
     releasePresentGpuResources();
+    g_mfg.tele.releaseGpu();
+    g_mfg.lastFgDevice.store(nullptr, std::memory_order_release);
     for (int i = 0; i < CMD_RING_SLOTS; i++) {
         if (g_mfg.cmdList[i])  { g_mfg.cmdList[i]->Release();  g_mfg.cmdList[i] = nullptr; }
         if (g_mfg.cmdAlloc[i]) { g_mfg.cmdAlloc[i]->Release(); g_mfg.cmdAlloc[i] = nullptr; }
@@ -832,6 +856,7 @@ static void commitCreateContextPsos(void* ctx) {
     if (ctx && g_mfg.pendingCreatePsos.psoStock190) {
         auto it = g_mfg.ctxPsos.find(ctx);
         if (it != g_mfg.ctxPsos.end()) releaseContextPsos(it->second);
+        g_mfg.lastFgDevice.store(g_mfg.pendingCreatePsos.fgDevice, std::memory_order_release);
         g_mfg.ctxPsos[ctx] = g_mfg.pendingCreatePsos;
         g_mfg.pendingCreatePsos = {};
     } else {
@@ -854,6 +879,7 @@ static void beginDestroyContext(void* ctx) {
     if (isSc) {
         // Wait until any in-flight handleRealPresent / handleProxyPresent has cleanly exited!
         waitForActivePresentsZero(500);
+        g_mfg.tele.flushSessionReport("swapchain-destroy");
         std::lock_guard<std::mutex> lk(g_mfg.mtx);
         if (g_mfg.log) {
             g_mfg.log("[RDNA3-MLFG] MFG: Destroying SwapChain ctx=%p (totalRealPresents=%llu, totalMfgBursts=%llu, pacerHits=%llu, pacerResets=%llu, al2Tags=%llu)\n",
@@ -1090,7 +1116,11 @@ static void submitSubFrameBlitAsync(
             g_mfg.liveOutFps.load(std::memory_order_relaxed),
             g_mfg.liveBaseMs.load(std::memory_order_relaxed),
             g_mfg.liveOutMs.load(std::memory_order_relaxed),
-            g_mfg.liveJitterMs.load(std::memory_order_relaxed));
+            g_mfg.liveJitterMs.load(std::memory_order_relaxed),
+            g_mfg.tele.gpuTs.liveMlfgGpuMs.load(std::memory_order_relaxed),
+            g_mfg.liveGpuUtilPct.load(std::memory_order_relaxed),
+            g_mfg.tele.benchRecording.load(std::memory_order_relaxed),
+            g_mfg.tele.getBenchElapsedSec());
     }
 
     submitPresentCmdAsync(slot);
@@ -1270,11 +1300,12 @@ static HRESULT handleProxyPresent(
     }
     const int monHz = g_mfg.cachedMonitorHz.load(std::memory_order_relaxed);
 
-    // 2. Poll Home / Arrows / Space / Digits / F8-F12 hotkeys FIRST so changes apply immediately!
+    // 2. Poll Home / Arrows / Space / Digits / F7-F12 hotkeys FIRST so changes apply immediately!
     int curMult = g_mfg.multiplier.load(std::memory_order_acquire);
     OverlaySettings cfg{};
     { std::lock_guard<std::mutex> lk(g_mfg.cfgMtx); cfg = g_mfg.uiCfg; }
-    if (g_mfg.overlay.pollInput(g_mfg.gameHwnd, cfg, monHz)) {
+    bool toggleBench = false;
+    if (g_mfg.overlay.pollInput(g_mfg.gameHwnd, cfg, monHz, &toggleBench)) {
         bool multChanged = false;
         if (cfg.selectedMode != MODE_DFG && curMult != cfg.selectedMode) {
             curMult = cfg.selectedMode;
@@ -1289,6 +1320,10 @@ static HRESULT handleProxyPresent(
         g_mfg.dfgProbeReadySinceTick = 0;
         g_mfg.dfgProbeFailUtil = 0.0;
         saveSettingsToIni(cfg, curMult, multChanged);
+    }
+    if (toggleBench) {
+        bool nowRec = g_mfg.tele.toggleManualBenchmark();
+        g_mfg.overlay.m_benchRecVisual = nowRec;
     }
 
     const bool fgOn = g_mfg.fgConfiguredEnabled.load(std::memory_order_acquire) &&
@@ -1477,6 +1512,13 @@ static HRESULT handleProxyPresent(
             g_mfg.liveBaseFps.store(baseFps, std::memory_order_relaxed);
             g_mfg.liveOutFps.store(baseFps * (float)mShow, std::memory_order_relaxed);
             g_mfg.liveOutMs.store((float)(g_mfg.dispEmaBaseDtMs / (double)mShow), std::memory_order_relaxed);
+
+            // Feed comprehensive per-mode session & F7 telemetry (captures BOTH FG=OFF and FG=ON!)
+            g_mfg.tele.recordBaseFrame(
+                fgOn, cfg.selectedMode, curMult,
+                (float)dtMs, (float)rawRenderMs,
+                g_mfg.liveGpuUtilPct.load(std::memory_order_relaxed),
+                (float)vrrWaitMs, syncInterval);
         }
     }
     g_mfg.lastGamePresentQpc = now.QuadPart;
@@ -1539,10 +1581,27 @@ static HRESULT handleRealPresent(
 {
     auto callOrig = [&](UINT si, UINT fl) -> HRESULT {
         g_mfg.totalRealPresents.fetch_add(1, std::memory_order_relaxed);
+        HRESULT hrP;
         if (present1Params && g_mfg.origPresent1) {
-            return g_mfg.origPresent1((IDXGISwapChain1*)sc, si, fl, present1Params);
+            hrP = g_mfg.origPresent1((IDXGISwapChain1*)sc, si, fl, present1Params);
+        } else {
+            hrP = g_mfg.origPresent(sc, si, fl);
         }
-        return g_mfg.origPresent(sc, si, fl);
+        // Record true PresentMon-grade present-to-present output frametime across ALL presents (FG=OFF & FG=ON!)
+        if (SUCCEEDED(hrP) && !(fl & DXGI_PRESENT_TEST) && g_mfg.qpcFreq.QuadPart > 0) {
+            LARGE_INTEGER pq{};
+            QueryPerformanceCounter(&pq);
+            if (g_mfg.lastOutPresentQpc > 0) {
+                float outDtMs = (float)(1000.0 * double(pq.QuadPart - g_mfg.lastOutPresentQpc) / double(g_mfg.qpcFreq.QuadPart));
+                const bool fgNow = g_mfg.fgConfiguredEnabled.load(std::memory_order_relaxed) &&
+                                   (GetTickCount64() - g_mfg.lastFgDispatchTick.load(std::memory_order_relaxed) < 500ULL);
+                int selM = 2;
+                { std::lock_guard<std::mutex> clk(g_mfg.cfgMtx); selM = g_mfg.uiCfg.selectedMode; }
+                g_mfg.tele.recordOutputPresent(fgNow, selM, g_mfg.multiplier.load(std::memory_order_relaxed), outDtMs);
+            }
+            g_mfg.lastOutPresentQpc = pq.QuadPart;
+        }
+        return hrP;
     };
 
     if (sc != (IDXGISwapChain*)g_mfg.realSC || g_mfg.inRealPresent || (flags & DXGI_PRESENT_TEST) ||
@@ -1681,9 +1740,13 @@ static HRESULT handleRealPresent(
             uint64_t burst = g_mfg.totalMfgBursts.fetch_add(1, std::memory_order_relaxed) + 1;
             if (burst == 1 || burst == 10 || (burst % 300) == 0) {
                 if (g_mfg.log) {
-                    g_mfg.log("[RDNA3-MLFG] MFG LIVE %dx: burst#%llu | realPresents=%llu | Base=%.1f FPS -> Out=%.1f FPS (subDt=%.2f ms, gpu=%.0f%%)\n",
+                    g_mfg.log("[RDNA3-MLFG] MFG LIVE %dx: burst#%llu | realPresents=%llu | Base=%.1f FPS -> Out=%.1f FPS (subDt=%.2f ms, mlfgGpu=%.2f ms, gpu=%.0f%%, VRAM=%u/%u MB)\n",
                         mult, (unsigned long long)burst, (unsigned long long)g_mfg.totalRealPresents.load(),
-                        g_mfg.liveBaseFps.load(), g_mfg.liveOutFps.load(), subDtMs, g_mfg.liveGpuUtilPct.load());
+                        g_mfg.liveBaseFps.load(), g_mfg.liveOutFps.load(), subDtMs,
+                        g_mfg.tele.gpuTs.liveMlfgGpuMs.load(std::memory_order_relaxed),
+                        g_mfg.liveGpuUtilPct.load(),
+                        g_mfg.tele.liveVramUsedMB.load(std::memory_order_relaxed),
+                        g_mfg.tele.liveVramBudgetMB.load(std::memory_order_relaxed));
                 }
             }
 
@@ -1841,10 +1904,23 @@ static void hookRealSwapChain(IDXGISwapChain4* realSC, ID3D12CommandQueue* prese
     DXGI_SWAP_CHAIN_DESC1 sd1{};
     UINT prevLat = 0, newLat = 0;
     HRESULT hrLat = S_FALSE;
-    if (SUCCEEDED(realSC->GetDesc1(&sd1)) && (sd1.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT)) {
-        realSC->GetMaximumFrameLatency(&prevLat);
-        hrLat = realSC->SetMaximumFrameLatency(MIN_REAL_SWAPCHAIN_BUFFERS);
-        realSC->GetMaximumFrameLatency(&newLat);
+    if (SUCCEEDED(realSC->GetDesc1(&sd1))) {
+        BOOL isFs = FALSE;
+        realSC->GetFullscreenState(&isFs, nullptr);
+        g_mfg.tele.onSwapChainInfo(sd1.Width, sd1.Height, sd1.Format, sd1.BufferCount, sd1.Flags,
+            g_mfg.cachedMonitorHz.load(std::memory_order_relaxed), isFs != FALSE);
+        if (sd1.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) {
+            realSC->GetMaximumFrameLatency(&prevLat);
+            hrLat = realSC->SetMaximumFrameLatency(MIN_REAL_SWAPCHAIN_BUFFERS);
+            realSC->GetMaximumFrameLatency(&newLat);
+        }
+    }
+    if (presentQueue) {
+        ID3D12Device* qDev = nullptr;
+        if (SUCCEEDED(presentQueue->GetDevice(IID_PPV_ARGS(&qDev))) && qDev) {
+            g_mfg.tele.bindAdapterFromDevice(qDev);
+            qDev->Release();
+        }
     }
 
     void** vt = *(void***)realSC;
@@ -2023,30 +2099,37 @@ static uint32_t dispatchFrameGenMfg(
 
     const uint8_t* raw = (const uint8_t*)desc;
     const bool isResetFrame = (raw[268] != 0);
-    if (mult <= 2 || isResetFrame || !contextPtr ||
-        g_mfg.scShuttingDown.load(std::memory_order_acquire) ||
-        g_mfg.scResizing.load(std::memory_order_acquire)) {
-        LARGE_INTEGER d0{}, d1{};
-    QueryPerformanceCounter(&d0);
-    uint32_t rc = origDispatch(contextPtr, desc);
-    QueryPerformanceCounter(&d1);
-    if (g_mfg.qpcFreq.QuadPart > 0) {
-        g_mfg.lastDispatchMs.store(1000.0 * double(d1.QuadPart - d0.QuadPart) / double(g_mfg.qpcFreq.QuadPart), std::memory_order_relaxed);
-    }
-        if (rc == 0) pushFgPair(2, -1, 0);
-        return rc;
+    // Capture HDR transfer function & luminance metadata cleanly once/when changed
+    {
+        static uint32_t sLastTf = 0xFFFFFFFFu;
+        static float sLastMaxL = -1.0f;
+        uint32_t tf = *(const uint32_t*)(raw + 272);
+        float minL  = *(const float*)(raw + 276);
+        float maxL  = *(const float*)(raw + 280);
+        if (tf != sLastTf || fabsf(maxL - sLastMaxL) > 1.0f) {
+            sLastTf = tf; sLastMaxL = maxL;
+            g_mfg.tele.onFgDispatchMeta(tf, minL, maxL);
+        }
     }
 
     auto* cl = *(ID3D12GraphicsCommandList* const*)(raw + 16);
     auto* out0 = *(ID3D12Resource* const*)(raw + 72);
-    if (!cl || !out0) {
+
+    if (mult <= 2 || isResetFrame || !contextPtr || !cl || !out0 ||
+        g_mfg.scShuttingDown.load(std::memory_order_acquire) ||
+        g_mfg.scResizing.load(std::memory_order_acquire)) {
+        ID3D12Device* tsDev = g_mfg.lastFgDevice.load(std::memory_order_acquire);
+        int tsSlot = (!isResetFrame && tsDev && cl && !g_mfg.scShuttingDown.load(std::memory_order_acquire) &&
+                      !g_mfg.scResizing.load(std::memory_order_acquire))
+            ? g_mfg.tele.gpuTs.beginMlfg(tsDev, g_mfg.presentQueue, cl) : -1;
         LARGE_INTEGER d0{}, d1{};
-    QueryPerformanceCounter(&d0);
-    uint32_t rc = origDispatch(contextPtr, desc);
-    QueryPerformanceCounter(&d1);
-    if (g_mfg.qpcFreq.QuadPart > 0) {
-        g_mfg.lastDispatchMs.store(1000.0 * double(d1.QuadPart - d0.QuadPart) / double(g_mfg.qpcFreq.QuadPart), std::memory_order_relaxed);
-    }
+        QueryPerformanceCounter(&d0);
+        uint32_t rc = origDispatch(contextPtr, desc);
+        QueryPerformanceCounter(&d1);
+        g_mfg.tele.gpuTs.endMlfg(cl, tsSlot);
+        if (g_mfg.qpcFreq.QuadPart > 0) {
+            g_mfg.lastDispatchMs.store(1000.0 * double(d1.QuadPart - d0.QuadPart) / double(g_mfg.qpcFreq.QuadPart), std::memory_order_relaxed);
+        }
         if (rc == 0) pushFgPair(2, -1, 0);
         return rc;
     }
@@ -2060,12 +2143,12 @@ static uint32_t dispatchFrameGenMfg(
         !ensureExtraTextures(it->second.fgDevice, out0, mult - 2))
     {
         LARGE_INTEGER d0{}, d1{};
-    QueryPerformanceCounter(&d0);
-    uint32_t rc = origDispatch(contextPtr, desc);
-    QueryPerformanceCounter(&d1);
-    if (g_mfg.qpcFreq.QuadPart > 0) {
-        g_mfg.lastDispatchMs.store(1000.0 * double(d1.QuadPart - d0.QuadPart) / double(g_mfg.qpcFreq.QuadPart), std::memory_order_relaxed);
-    }
+        QueryPerformanceCounter(&d0);
+        uint32_t rc = origDispatch(contextPtr, desc);
+        QueryPerformanceCounter(&d1);
+        if (g_mfg.qpcFreq.QuadPart > 0) {
+            g_mfg.lastDispatchMs.store(1000.0 * double(d1.QuadPart - d0.QuadPart) / double(g_mfg.qpcFreq.QuadPart), std::memory_order_relaxed);
+        }
         if (rc == 0) pushFgPair(2, -1, 0);
         return rc;
     }
@@ -2082,10 +2165,12 @@ static uint32_t dispatchFrameGenMfg(
         g_mfg.curDispatchCl.store(cl, std::memory_order_release);
     }
 
+    int tsSlot = g_mfg.tele.gpuTs.beginMlfg(it->second.fgDevice, g_mfg.presentQueue, cl);
     LARGE_INTEGER d0{}, d1{};
     QueryPerformanceCounter(&d0);
     uint32_t rc = origDispatch(contextPtr, desc);
     QueryPerformanceCounter(&d1);
+    g_mfg.tele.gpuTs.endMlfg(cl, tsSlot);
 
     g_mfg.curDispatchCl.store(nullptr, std::memory_order_release);
 
