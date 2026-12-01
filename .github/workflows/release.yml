@@ -101,7 +101,10 @@ jobs:
           > [!IMPORTANT]
           > **Zero Proprietary Binaries / Zero Derived Shaders**: Built directly from source on GitHub Actions with **zero AMD dependencies** and audited via ``objdump -p`` for zero MinGW/pthread runtime DLLs. On **RDNA 4**, zero local shader packs are needed. On **RDNA 3/3.5 & RDNA 2**, local shader packs (``rdna3_island.bin`` / ``rdna2_shaders.bin``) are generated locally on your PC via ``setup_shaders.bat`` from your own official AMD FSR 4.0.2 (``4.0.2.4555``, ``~28.3 MB``) DLL.
 
-          ## What's New in $tag — Overlay Backend Mode Indicator, Telemetry & RDNA 2 Pacer Fix
+          ## What's New in $tag — COLLECT LOG Snapshot, Telemetry Controls & Overlay Refinement
+          - **Privacy-Safe ``COLLECT LOG [ENTER]`` Snapshot & Telemetry Toggles (``v1.5.1.1``)**:
+            - Added ``COLLECT LOG [ENTER]`` in the bottom-right shortcut bar of the ``[Home]`` overlay (matching the bottom shortcut font & color, selectable via ``↑/↓`` + ``Enter``/``Space``, dimmed/disabled when ``Telemetry=0``). Exports a non-blocking background snapshot (``mlfg_log_YYYYMMDD_HHMMSS.txt``) with GPU/driver/backend/INI/30s frametime & jitter samples and ``%USERPROFILE%`` path sanitization.
+            - Added ``Telemetry=1`` and ``GpuTimestamps=1`` switches in ``rdna3_mlfg.ini``, moved ``IDXGIAdapter3::QueryVideoMemoryInfo`` out of the telemetry mutex lock, added ``[SESSION-HDR]`` + CSV metadata headers, symmetric metric alignment on the overlay, and ``.github/ISSUE_TEMPLATE/bug_report.yml``.
           - **Discreet Active Architecture Mode Indicator on ``[Home]`` Overlay (``v1.5.1``)**:
             - Replaces the right-side header subtitle next to ``RDNA MLFG 4.0.2`` with a subtle, non-distracting active backend indicator so you can immediately verify which MFG execution path initialized:
               - **RDNA 4 Native**: ``RDNA4 MODE (NATIVE FP8)``

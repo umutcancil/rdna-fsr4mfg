@@ -11,7 +11,7 @@ Bu proje **AMD RDNA 4** (`RX 9060 / 9070 / 9070 XT` — %100 doğal FP8 WMMA, s�
 
 ## 1. Oyuncular İçin Hızlı Kurulum (Derleyici / `g++` Gerekmez!)
 
-1. **`rdna-fsr4-mfg-v1.5.1-release.zip`** dosyasını bilgisayarınızda bir klasöre çıkarın (ör. `C:\RDNA-MLFG\`).
+1. **`rdna-fsr4-mfg-v1.5.1.1-release.zip`** dosyasını bilgisayarınızda bir klasöre çıkarın (ör. `C:\RDNA-MLFG\`).
 2. **GPU Neslinize Göre Otomatik Kurulum:**
    - **RDNA 4 (`RX 9060 / 9070 / 9070 XT`) Kullanıcıları:** **`setup_shaders.bat` çalıştırmanıza GEREK YOKTUR!** Kartınız donanımsal FP8 WMMA'yı doğal desteklediği için hiçbir FP8→FP16 emülasyonu veya yerel `.bin` shader paketi kullanılmaz; doğrudan 3. adıma geçip oyun klasörünü `install_game.bat` üzerine bırakabilirsiniz. (Sadece oyun eski FSR `3.1.x / 4.0.1` ile geliyorsa tek seferlik resmi FSR 4.0.2 DLL yolu sorulur.)
    - **RDNA 3 / 3.5 (`RX 7000`, ROG Ally `780M / 890M / 8060S`) ve RDNA 2 (`RX 6000`) Kullanıcıları — İlk seferde sadece 1 kez `setup_shaders.bat` dosyasını çift tıklayın:**

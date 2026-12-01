@@ -686,7 +686,7 @@ static void notifyAmdAntiLag2Interpolated(IDXGISwapChain* sc) {
 static void initEngine(
     LogFn logFn, const std::string& iniPath, const OverlaySettings& initialCfg,
     const std::string& dllDir = "", const std::string& localDir = "", const std::string& exePath = "",
-    const char* version = "1.5.1", bool enableTelemetry = true, bool enableGpuTimestamps = true)
+    const char* version = "1.5.1.1", bool enableTelemetry = true, bool enableGpuTimestamps = true)
 {
     g_mfg.log = logFn;
     g_mfg.iniPath = iniPath;

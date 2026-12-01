@@ -79,7 +79,7 @@ For benchmarks comparing FSR 4.0.2 MLFG vs FSR 3.1.6 *(measured exclusively on R
 
 ## Quick Installation (Players — No Compiler Required!)
 
-1. Download **`rdna-fsr4-mfg-v1.5.1-release.zip`** and extract it to any folder (e.g. `C:\RDNA-MLFG\`).
+1. Download **`rdna-fsr4-mfg-v1.5.1.1-release.zip`** and extract it to any folder (e.g. `C:\RDNA-MLFG\`).
 2. **GPU-Automatic Setup:**
    - **RDNA 4 (`RX 9060 / 9070 / 9070 XT`):** **No shader packs or `setup_shaders.bat` needed!** Because RDNA 4 runs 100% Native AMD FP8 MLFG with zero emulation, simply drag & drop your game folder directly onto **`install_game.bat`** (only requires an official FSR 4.0.2 DLL if the game shipped with an older FSR `3.1.x / 4.0.1` DLL).
    - **RDNA 3 / 3.5 (`RX 7000`, ROG Ally `780M / 890M / 8060S`) & RDNA 2 (`RX 6000`) — One-time global setup:** Double-click **`setup_shaders.bat`** once:
