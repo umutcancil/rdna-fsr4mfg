@@ -2,7 +2,7 @@
 
 > [!NOTE]
 > **Preview Pre-Release (`__TAG__`)**: This preview build introduces our **RDNA 2 INT8 DP4A (`dot4add_i8packed`)** speed profiles (**`NATIVE` / `BALANCED` / `FAST`**), an interactive top-right profile switcher in the `[Home]` overlay, **16B-contiguous PreQ FasterNet**, lossless **8-channel `pass154`**, and the **DFG `dvfs-probe` ping-pong fix**.
-> **Help us finalize `v1.5.4` Stable:** Please test on **RX 6000 / RX 7000 / RX 9000**, press **`Home -> COLLECT LOG [ENTER]`** (or **`[F7]`** benchmark), and attach your `mlfg_log_*.txt` / `rdna_mlfg_benchmark_report.txt` in [Issues](https://github.com/umutcancil/rdna-fsr4mfg/issues) so we can fix any edge cases for the full `v1.5.4` release!
+> **Help us finalize `v1.5.4` Stable:** Please test on **RX 6000 / RX 7000 / RX 9000**, press **`Home -> COLLECT LOG [ENTER]`** (or **`[F7]`** benchmark), and attach your `mlfg_log_*.txt` / `rdna_mlfg_benchmark_report.txt` in [Issues](https://github.com/versodv/rdna-fsr4mfg/issues) so we can fix any edge cases for the full `v1.5.4` release!
 
 > [!CAUTION]
 > **Single-Player Only — Anti-Cheat Warning**: Do NOT use this project in online or multiplayer games protected by Anti-Cheat (EAC, BattlEye, Ricochet, Vanguard, VAC, etc.).

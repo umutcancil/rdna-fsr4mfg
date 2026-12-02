@@ -12,5 +12,5 @@
 If you discover a security issue (for example, unsafe path handling, DLL hijacking outside the game folder, installer privilege issue, or unintended telemetry path disclosure):
 
 1. **Do not** open a public GitHub issue with exploit details.
-2. Please use GitHub's **Private Vulnerability Reporting** (if enabled under the **Security** tab) or contact the maintainer (`@umutcancil`) directly so the issue can be investigated and patched before public disclosure.
+2. Please use GitHub's **Private Vulnerability Reporting** (if enabled under the **Security** tab) or contact the maintainer (`@versodv`) directly so the issue can be investigated and patched before public disclosure.
 3. Attach any sanitized log snippets (`mlfg_log_YYYYMMDD_HHMMSS.txt` with user paths masked as `%USERPROFILE%`), reproduction steps, and affected release tag (e.g., `v1.5.1.1`).
