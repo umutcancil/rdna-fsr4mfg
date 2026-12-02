@@ -27,6 +27,7 @@ static constexpr uint32_t INT8_ARENA_BASE     = 11181568u; // 256-byte aligned r
 
 // Static per-tensor activation ranges (calibrated strictly on Scene 0 Normal SDR;
 // clamping to [-127, +127] ensures safe saturation with zero wraparound on OOD inputs).
+static constexpr float K_SCALE_RES192   =  8.0f;
 static constexpr float K_SCALE_RES128   =  4.0f;
 static constexpr float K_SCALE_RES96    = 16.0f;
 static constexpr float K_SCALE_RES48    = 12.0f;
@@ -115,7 +116,7 @@ static inline std::vector<TensorSpec> buildTensorSpecs(bool staticMode = false) 
     v.push_back({154, 0, KIND_TILED_16x16, 10354560u,              staticMode ? 2u  : (2u * 2u * 3u), staticMode ? 18u : 3u,  2u, sAct(K_SCALE_P154_IN)});
     v.push_back({156, 0, KIND_TILED_16x16, 10373120u,              staticMode ? 3u  : (3u * 2u),      staticMode ?  8u : 4u,  3u, sAct(K_SCALE_P154_OUT)});
     v.push_back({166, 0, KIND_TILED_16x16, initFp16Off(10434816u), staticMode ? 4u  : (4u * 3u),      staticMode ? 12u : 4u,  4u, sAct(K_SCALE_FN48)});
-    v.push_back({186, 0, KIND_UPSAMPLE_2x2, initFp16Off(10641536u), 2u * 4u,                          3u,                     2u, sAct(K_SCALE_FN48)});
+    v.push_back({186, 0, KIND_UPSAMPLE_2x2, initFp16Off(10641536u), 2u * 4u,                          3u,                     2u, 1.0f}); // dynamic in both INT8 profiles (faster & 0% clip!)
 
     // kUpsample2x2 (50, 79, 108)
     v.push_back({ 50, 0, KIND_UPSAMPLE_2x2, 5745152u,  6u * 4u, 12u, 6u, sAct(K_SCALE_PLANAR)});
@@ -164,6 +165,15 @@ static inline std::vector<TensorSpec> buildTensorSpecs(bool staticMode = false) 
     };
     for (const auto& p : kR128) {
         v.push_back({p.id, 0, KIND_TILED_16x16, p.w0, staticMode ? 8u : (8u * 8u * 3u), staticMode ? 72u : 3u, 8u, sAct(K_SCALE_RES128)});
+    }
+
+    // kRes192 (26..47: 8x 192->192 3x3 ResBlocks — highest arithmetic intensity in entire network!)
+    static const struct { int id; uint32_t w0; } kR192[] = {
+        {26,  430592u}, {29, 1094912u}, {32, 1759232u}, {35, 2423552u},
+        {38, 3087872u}, {41, 3752192u}, {44, 4416512u}, {47, 5080832u},
+    };
+    for (const auto& p : kR192) {
+        v.push_back({p.id, 0, KIND_TILED_16x16, p.w0, staticMode ? 12u : (12u * 12u * 3u), staticMode ? 108u : 3u, 12u, sAct(K_SCALE_RES192)});
     }
 
     return v;
