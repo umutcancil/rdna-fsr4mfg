@@ -1603,29 +1603,36 @@ int main(int argc, char** argv) {
                 code = gen64_int8(p, arena, readPreQ, writePreQ);
             }
         } else {
-            // Static v6: 0-Bank-Conflict PreQ INT8 chains on FN48 (158->160->162->164 & 178->180->182->184) + Full Static PreQ on FN64!
+            // Static v6 Hybrid:
+            //  - FN48-down (158..164): FP16 (prevents 1000-nit HDR encoder & skip-connection clipping)
+            //  - FN64 (168..176)     : Dynamic INT8 PreQ (zero HDR/FastMotion clipping, keeps -24% DP4A speedup)
+            //  - FN48-up (178..184)  : Static INT8 0-BC PreQ chain (178->180->182->184)
             if (!p.is64) {
-                bool readPreQ  = (p.passId != 158 && p.passId != 178);
-                bool writePreQ = (p.passId != 164 && p.passId != 184);
-                code = gen48_int8_static_bcf(p, arena, readPreQ, writePreQ);
+                if (p.passId <= 164) {
+                    code = gen48(p);
+                } else {
+                    bool readPreQ  = (p.passId != 178);
+                    bool writePreQ = (p.passId != 184);
+                    code = gen48_int8_static_bcf(p, arena, readPreQ, writePreQ);
+                }
             } else {
                 bool readPreQ  = (p.passId != 168);
                 bool writePreQ = true;
-                code = gen64_int8_static(p, arena, readPreQ, writePreQ);
+                code = gen64_int8(p, arena, readPreQ, writePreQ);
             }
         }
         std::ofstream f(outDir + "mlfi_4k_pass" + std::to_string(p.passId) + "_rdna2.hlsl", std::ios::binary);
         f.write(code.data(), code.size());
     }
     {
-        std::string code = (int8Mode == 2) ? gen176_int8_static(arena) : ((int8Mode == 1) ? gen176_int8(arena) : gen176());
+        std::string code = (int8Mode == 0) ? gen176() : gen176_int8(arena);
         std::ofstream f(outDir + "mlfi_4k_pass176_rdna2.hlsl", std::ios::binary);
         f.write(code.data(), code.size());
     }
     if (int8Mode == 2) {
-        // Emit 10 lightweight no-op border-zeroers for interior PreQ INT8 chain passes (borders are zeroed inline
-        // in contiguous 16B/pixel layout so stock FP16 border-zeroers cannot clobber interior INT8 data!).
-        static const int kPreQOddPasses[] = {159, 161, 163, 169, 171, 173, 175, 179, 181, 183};
+        // Emit 3 lightweight no-op border-zeroers for interior Static PreQ INT8 chain passes (FN48-up: 179, 181, 183).
+        // FN48-down (158..164) is FP16 and FN64 (168..176) is 32B/px Dynamic INT8, so their stock odd passes stay active.
+        static const int kPreQOddPasses[] = {179, 181, 183};
         for (int pn : kPreQOddPasses) {
             std::ostringstream no;
             no << "[numthreads(32, 1, 1)]\nvoid mlfi_4k_pass" << pn << "() {}\n";

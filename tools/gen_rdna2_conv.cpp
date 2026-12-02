@@ -3396,13 +3396,13 @@ int main(int argc, char** argv) {
     };
     if (int8Mode == 2) {
         const auto arena = rdna2_int8::buildArenaLayout(true);
-        writeS(22,  gen22_static(arena));
-        writeS(24,  gen24_static(arena));
+        writeS(22,  gen22());   // Keep FP16: avoids -3.8 dB FastMotion cliff (~0.5 us delta)
+        writeS(24,  gen24());   // Keep FP16: avoids FastMotion pyramid-entry cliff
         writeS(115, gen115_static(arena));
         writeS(145, gen145_static(arena));
         writeS(154, gen154());
         writeS(156, gen156());
-        writeS(166, gen166_static(arena));
+        writeS(166, gen166());  // Keep FP16: avoids -3.9 dB HDR 1000-nit Softmax clipping
         writeS(186, gen186_int8(arena));
         writeS(188, gen188());
         for (const auto& p : kPlanarStride2) writeS(p.passId, genPlanarStride2_static(p, arena));

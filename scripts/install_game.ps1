@@ -212,8 +212,8 @@ $isRdna4 = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue
     ($_.Name -match "RX 90\d\d") -or ($_.PNPDeviceID -match "VEN_1002&DEV_75[5-9][0-9A-Fa-f]")
 }).Count -gt 0
 
-# Verify global cache (%LOCALAPPDATA%\RDNA3-MLFG\) has fsr402_core.dll + (for RDNA 3/2) up-to-date v1.5.4-preview shader packs
-$ShaderPackVer = "v1.5.4-preview"
+# Verify global cache (%LOCALAPPDATA%\RDNA3-MLFG\) has fsr402_core.dll + (for RDNA 3/2) up-to-date v1.5.4-preview.2 shader packs
+$ShaderPackVer = "v1.5.4-preview.2"
 $coreCache     = Join-Path $LocalCache "fsr402_core.dll"
 $r3Cache       = Join-Path $LocalCache "rdna3_island.bin"
 $r2Cache       = Join-Path $LocalCache "rdna2_shaders.bin"

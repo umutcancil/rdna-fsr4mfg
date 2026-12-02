@@ -703,6 +703,9 @@ static std::string genConv32(const Conv32& p) {
     os << "        WM bias = LoadBiasAcc(" << p.Bias0 << "u + (oc << 6u));\n";
     os << "        c0 = LeakyRelu02Acc(AddAcc(AddAcc(c0, p0), bias));\n";
     os << "        c1 = LeakyRelu02Acc(AddAcc(AddAcc(c1, p1), bias));\n";
+    if (p.passId == 117) {
+        os << "        if (oc == 1u) { c0.r4=0u; c0.r5=0u; c0.r6=0u; c0.r7=0u; c1.r4=0u; c1.r5=0u; c1.r6=0u; c1.r7=0u; }\n";
+    }
     os << "        uint4 tsz = tensorSizes[" << p.cbIdx << "u];\n";
     os << "        uint px0 = (gx << 5u) | (gtid & 15u), px1 = ((gx << 5u) + 16u) | (gtid & 15u);\n";
     os << "        bool oob0 = (px0 >= tsz.x) || (gy >= tsz.y), oob1 = (px1 >= tsz.x) || (gy >= tsz.y);\n";
@@ -906,6 +909,7 @@ static std::string gen115() {
     os << "        WM bias = LoadBiasAcc(9972864u + (oc << 6u));\n";
     os << "        c0 = LeakyRelu02Acc(AddAcc(AddAcc(c0, p0), bias));\n";
     os << "        c1 = LeakyRelu02Acc(AddAcc(AddAcc(c1, p1), bias));\n";
+    os << "        if (oc == 1u) { c0.r4=0u; c0.r5=0u; c0.r6=0u; c0.r7=0u; c1.r4=0u; c1.r5=0u; c1.r6=0u; c1.r7=0u; }\n";
     os << "        uint4 tsz = tensorSizes[56u];\n";
     os << "        uint px0 = (gx << 5u) | (gtid & 15u), px1 = ((gx << 5u) + 16u) | (gtid & 15u);\n";
     os << "        bool oob0 = (px0 >= tsz.x) || (gy >= tsz.y), oob1 = (px1 >= tsz.x) || (gy >= tsz.y);\n";
@@ -913,6 +917,32 @@ static std::string gen115() {
     os << "        StoreScratchB_s(outRow,         64u, AccToB(MaskZeroAcc(c0, oob0)));\n";
     os << "        StoreScratchB_s(outRow + 1024u, 64u, AccToB(MaskZeroAcc(c1, oob1)));\n";
     os << "    }\n";
+    os << "}\n";
+    return os.str();
+}
+
+static std::string gen145() {
+    std::ostringstream os;
+    os << "// Zero-alloca 4-Wave Parallel Subpixel RDNA 3 FP16 WMMA 2x2 Upsample (48->24ch padded to 32ch interleaved) for mlfi_4k_pass145\n";
+    os << "// Fixes stock AMD FSR 4.0.2 RDNA4 lane>15 channel-24..31 mask bug on RDNA 3 (GFX11 interleaved row layout).\n";
+    os << kHwHeader << "\n[WaveSize(32)]\n[numthreads(32, 1, 4)]\n";
+    os << "void mlfi_4k_pass145(uint3 _gid : SV_GroupID, uint3 _tid : SV_DispatchThreadID, uint3 _gtid : SV_GroupThreadID) {\n";
+    os << "    uint gx = _gid.x, gy = _gid.y, gz = _gid.z, gtid = _gtid.x & 31u, sub = WaveReadLaneFirst(_gtid.z);\n";
+    os << "    WM a = LoadBiasAcc(10350208u + (gz << 6u));\n";
+    os << "    uint wSub = (sub == 0u) ? 0u : ((sub == 1u) ? 1024u : ((sub == 2u) ? 512u : 1536u));\n";
+    os << "    uint wBase = 10337920u + gz * 6144u + wSub;\n";
+    os << "    uint inBase = 6150320u + 4160u * (gy + 1u) + ((gx << 9u) | 32u);\n";
+    os << "    [unroll] for (uint ic = 0u; ic < 3u; ++ic) {\n";
+    os << "        a = WmmaAcc(LoadWeightA(wBase + ic * 2048u), LoadScratchB(inBase + ic * 307840u), a);\n";
+    os << "    }\n";
+    os << "    a = LeakyRelu02Acc(a);\n";
+    os << "    if (gz == 1u) { a.r4 = 0u; a.r5 = 0u; a.r6 = 0u; a.r7 = 0u; }\n";
+    os << "    uint4 tsz = tensorSizes[67u];\n";
+    os << "    uint px = (((gtid << 1u) & 30u) | (gx << 5u)) | (sub >> 1u);\n";
+    os << "    uint py = (gy << 1u) + (sub & 1u);\n";
+    os << "    bool oob = (px >= tsz.x) || (py >= tsz.y);\n";
+    os << "    uint outOff = 7073840u + 16512u * (py + 1u) + ((gx << 11u) | 64u) + ((sub >> 1u) * 64u) + (gz << 5u);\n";
+    os << "    StoreScratchB_s(outOff, 128u, AccToB(MaskZeroAcc(a, oob)));\n";
     os << "}\n";
     return os.str();
 }
@@ -931,6 +961,7 @@ int main(int argc, char** argv) {
     writeS(22,  gen22());
     writeS(24,  gen24());
     writeS(115, gen115());
+    writeS(145, gen145());
     writeS(154, gen154());
     writeS(156, gen156());
     writeS(166, gen166());
@@ -943,6 +974,6 @@ int main(int argc, char** argv) {
     for (const auto& p : kStride2)     writeS(p.passId, genStride2(p));
     for (const auto& p : kRes96)       writeS(p.passId, genRes96(p));
     for (const auto& p : kRes128)      writeS(p.passId, genRes128(p));
-    std::printf("Generated 45 zero-alloca Multi-Wave/Split-K RDNA 3 HW-WMMA + 5ch pass188 shaders!\n");
+    std::printf("Generated 46 zero-alloca Multi-Wave/Split-K RDNA 3 HW-WMMA + 5ch pass188 shaders!\n");
     return 0;
 }

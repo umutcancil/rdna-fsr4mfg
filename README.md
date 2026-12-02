@@ -9,7 +9,7 @@
 This project is an open-source DirectX 12 wrapper and Multi-Frame Generation engine (`DFG`, `2×`–`6×`) for AMD FidelityFX FSR 4.0.2 MLFG, built without requiring OptiScaler. It targets single-player PC gamers using AMD RDNA 4, RDNA 3/3.5, and RDNA 2 GPUs on Windows 10 or Windows 11. To use it, you need the release archive (`amd_fidelityfx_framegeneration_dx12.dll`, `~2.2 MB`) and your own user-supplied official AMD FSR 4.0.2 DLL.
 
 > [!NOTE]
-> **`v1.5.4-preview` Pre-Release Available:** Introduces opt-in **RDNA 2 DP4A INT8 profiles (`NATIVE / BALANCED / FAST`)**, an interactive top-right profile switcher in the `[Home]` overlay, lossless 8-channel `pass154`, 16B-contiguous PreQ FasterNet, and the DFG `dvfs-probe` oscillation fix. Download from [Releases](https://github.com/versodv/rdna-fsr4mfg/releases) and share logs via **`Home -> COLLECT LOG [ENTER]`** to help finalize `v1.5.4` Stable!
+> **`v1.5.4-preview.2` Pre-Release Available:** Introduces opt-in **RDNA 2 DP4A INT8 profiles (`NATIVE / BALANCED / FAST`)**, an **RDNA 3 `pass115/117/145` Wave32 fix**, hybrid `FAST` HDR/FastMotion fixes (`+18.2 dB` HDR Softmax, `+5.4 dB` FastMotion), an interactive top-right profile switcher in the `[Home]` overlay, rewritten 8-channel `pass154`, and the DFG `dvfs-probe` backoff update. Download from [Releases](https://github.com/versodv/rdna-fsr4mfg/releases) and share logs via **`Home -> COLLECT LOG [ENTER]`** (`mlfg_log_*.txt`) or **`[F7]`** (`rdna_mlfg_bench_*.csv` / `_report.txt`) to help finalize `v1.5.4` Stable!
 
 > [!CAUTION]
 > **Single-Player Only — Anti-Cheat Warning:** This project uses DLL proxying, DirectX 12 PSO/SwapChain hooking, and runtime in-memory patching. Do not use it in online or multiplayer games protected by anti-cheat software (Easy Anti-Cheat, BattlEye, Ricochet, Vanguard, VAC, etc.), as it may trigger detection and result in a permanent account ban.
@@ -25,7 +25,7 @@ This project is an open-source DirectX 12 wrapper and Multi-Frame Generation eng
 | :--- | :--- |
 | RDNA 4 Native Backend | Detects hardware FP8 WMMA GPUs and runs native AMD MLFG with our `DFG / 2×–6×` MFG layer using no shader packs (untested on hardware). |
 | RDNA 3 / 3.5 Backend | Converts FP8 island weights to FP16 on a shadow buffer and replaces hot passes with hardware FP16 WMMA kernels. |
-| RDNA 2 Backend & INT8 Profiles | Compiles DXIL MLFG passes into Pure SM 6.6 `NATIVE` (lossless FP16 SW-WMMA) plus opt-in DP4A INT8 `BALANCED` (Dynamic) and `FAST` (16B-contiguous PreQ Static) profiles. |
+| RDNA 2 Backend & INT8 Profiles | Compiles DXIL MLFG passes into Pure SM 6.6 `NATIVE` (FP16 SW-WMMA) plus opt-in DP4A INT8 `BALANCED` (Dynamic) and `FAST` (Hybrid Static + Dynamic) profiles. |
 | Multi-Frame Generation (`DFG / 2×–6×`) | Inserts interpolated sub-frames dynamically (`DFG`, with anti-oscillation probe backoff) or at fixed `2×` through `6×` multipliers with lazy VRAM ring allocation. |
 | Uniform `1/N` Early-G0 Pacer | Patches all 5 FSR 4.0.2 SwapChain pacer copies with 12 DXGI backbuffers and Early-G0 deadline pacing to keep frame delivery even. |
 | Auto / Off / Manual VRR Cap | Cycles live between monitor refresh auto-tracking (`AUTO`), uncapped output (`OFF`), and a manual `30–600 Hz` ceiling (`MAN`). |
@@ -63,7 +63,7 @@ See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for RX 7800 XT 1440p measurements c
 
 ## Quick Installation (No Compiler Required)
 
-1. Download the release archive (`rdna-fsr4-mfg-v1.5.4-preview-release.zip` for Preview or `v1.5.3` for Stable) from [Releases](https://github.com/versodv/rdna-fsr4mfg/releases) and extract it to a folder such as `C:\RDNA-MLFG\`.
+1. Download the release archive (`rdna-fsr4-mfg-v1.5.4-preview.2-release.zip` for Preview or `v1.5.3` for Stable) from [Releases](https://github.com/versodv/rdna-fsr4mfg/releases) and extract it to a folder such as `C:\RDNA-MLFG\`.
 2. Prepare shaders according to your GPU:
    - **RDNA 4 (RX 9000):** Skip `setup_shaders.bat` — no local shader packs are used.
    - **RDNA 3 / 3.5 & RDNA 2:** Double-click `setup_shaders.bat` once per PC. Point it to your official AMD FSR 4.0.2 `amd_fidelityfx_framegeneration_dx12.dll` (`~28.3 MB`, not the `~2.5 MB` proxy DLL) to build `rdna3_island.bin`, `rdna2_shaders.bin`, `rdna2_int8_shaders.bin`, `rdna2_int8_static_shaders.bin`, and `fsr402_core.dll` in `%LOCALAPPDATA%\RDNA3-MLFG\`.
@@ -72,15 +72,17 @@ See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for RX 7800 XT 1440p measurements c
 
 > Türkçe kurulum rehberi için: [docs/INSTALL_TR.md](docs/INSTALL_TR.md)
 
-### RDNA 2 Precision / Speed Profiles (`v1.5.4-preview`)
+### RDNA 2 Precision / Speed Profiles (`v1.5.4-preview.2`)
 
-RDNA 4 and RDNA 3/3.5 always run in **`NATIVE`** hardware mode. On **RDNA 2 (RX 6000)**, you can switch between three profiles directly from the top-right button in the `[Home]` overlay (or `RDNA2Int8=0/1/2` in `rdna3_mlfg.ini`):
+RDNA 4 *(untested on hardware)* and RDNA 3/3.5 always run in **`NATIVE`** hardware mode. On **RDNA 2 (RX 6000)**, you can switch between three profiles directly from the top-right button in the `[Home]` overlay (or `RDNA2Int8=0/1/2` in `rdna3_mlfg.ini`):
 
-| Profile (`RDNA2Int8`) | Backend | Quality vs. FP16 (4-Scene OOD) | RX 6800 1440p MLFG GPU (`int8b` -> `v1.5.4-preview`) | Best For |
+| Profile (`RDNA2Int8`) | Backend | OutRGB PSNR vs. `NATIVE` (RX 7800 XT, 1440p) | RX 6800 1440p MLFG GPU (`int8b` baseline) | `v1.5.4-preview.2` RX 6800 Status |
 | :--- | :--- | :---: | :---: | :--- |
-| **`NATIVE`** (`0`, Default) | Lossless FP16 SW-WMMA (`0` INT8 / `93` FP16) | **100% Reference** | `7.46 ms` -> `~6.7–6.9 ms` | Lossless quality / high base FPS |
-| **`BALANCED`** (`1`) | Safe Dynamic INT8 (`18` Dyn INT8 / `75` FP16) | `41.3 dB` SDR · `42.2 dB` Night · **`39.1 dB` HDR** | `6.25 ms` -> `~5.7–5.9 ms` | **HDR displays** & zero-clipping speedup |
-| **`FAST`** (`2`) | Static INT8 PreQ (`59` INT8 / `24` FP16 / `10` no-op) | `29.3 dB` SDR · `32.1 dB` Night · `30.9 dB` HDR | `4.87 ms` (4×) / `4.20 ms` (2×) -> `~3.6–4.1 ms` | **Lowest latency & max FPS** (SDR-focused) |
+| **`NATIVE`** (`0`, Default) | FP16 SW-WMMA (`0` INT8 / `93` FP16) | Reference (`49.3 dB` SDR vs RDNA 3 HW) | `7.46 ms` | Pending RX 6800 verification |
+| **`BALANCED`** (`1`) | Dynamic INT8 (`19` Dyn INT8 / `74` FP16) | `41.3 dB` SDR · `42.2 dB` Night · `39.1 dB` HDR · `21.0 dB` FastMotion | `6.25 ms` (`-16.2%`) | Pending RX 6800 verification |
+| **`FAST`** (`2`) | Hybrid INT8 (`49` Static + `6` Dyn / `35` FP16 / `3` no-op) | `30.1 dB` SDR · `33.2 dB` Night · `33.8 dB` HDR · `16.5 dB` FastMotion | `4.87 ms` (4×) / `4.20 ms` (2×) | Measured: `4.36 ms` (2×) · `4.82 ms` (3×) · `4.98 ms` (4×) · `5.11 ms` (5×) · `5.26 ms` (6×) |
+
+*Quality metrics above report PSNR on 4 synthetic `2560×1440` scenes (`ood_psnr.exe` on RX 7800 XT). SSIM/FLIP, temporal stability, and per-tile PSNR are not yet measured.*
 
 ---
 
@@ -90,10 +92,11 @@ Only configurations backed by evidence in this repository and its benchmark/veri
 
 | GPU Generation | Card | Game / Suite | Version | Status |
 | :--- | :--- | :--- | :--- | :--- |
-| RDNA 3 | AMD Radeon RX 7800 XT | Cyberpunk 2077 (1440p), Crimson Desert (1440p) & DX12 Verification Suite | v1.0.0–v1.5.4-preview | Tested |
+| RDNA 3 | AMD Radeon RX 7800 XT | Cyberpunk 2077 (1440p), Crimson Desert (1440p) & DX12 Verification Suite | v1.0.0–v1.5.4-preview.2 | Tested |
 | RDNA 3 / 3.5 | Other RX 7000 GPUs & 780M / 890M / 8060S APUs | — | — | Untested (`TODO` — reports welcome) |
-| RDNA 2 | AMD Radeon RX 6800 | Cyberpunk 2077 (1440p, `DFG / 2×–6×`, `NATIVE / BALANCED / FAST`) & 1440p Pacing Suite | v1.5.2–v1.5.4-preview | Tested |
-| RDNA 4 | RX 9060 / 9070 / 9070 XT | Native FP8 + MFG-Only hook path | v1.4.8–v1.5.4-preview | Untested — [submit RDNA 4 report](.github/ISSUE_TEMPLATE/rdna4_test_report.yml) |
+| RDNA 2 | AMD Radeon RX 6800 | Cyberpunk 2077 (1440p, `2×–6×` `FAST`, plus `int8b` `NATIVE / BALANCED / FAST`) & 1440p Pacing Suite | v1.5.2–v1.5.4-preview.2 | Tested (`FAST` verified in `v1.5.4-preview.2`; `NATIVE/BALANCED/DFG` pending) |
+| RDNA 2 | AMD Radeon RX 6700 XT | Cyberpunk 2077 | v1.5.3 | Tested |
+| RDNA 4 | RX 9060 / 9070 / 9070 XT | Native FP8 + MFG-Only hook path | v1.4.8–v1.5.4-preview.2 | Untested — [submit RDNA 4 report](.github/ISSUE_TEMPLATE/rdna4_test_report.yml) |
 
 - **VRR-Capped Jitter (`RX 7800 XT`):** `0.03 ms` measured sub-frame jitter in `4×` (`57.9 Base → 231.6 Out FPS` @ 240 Hz).
 - **Uncapped Throughput (`RX 7800 XT`, `VRR: OFF`):** `92.14` avg base FPS reaching `277–325 FPS` in `3×` and `335–412.6 FPS` in `4×` (up to `722.5 FPS` in menus).
@@ -103,7 +106,7 @@ Only configurations backed by evidence in this repository and its benchmark/veri
 
 | Game | API / FSR Layout | Tested GPU | Working Modes | Notes |
 | :--- | :--- | :--- | :--- | :--- |
-| Cyberpunk 2077 | DX12 (`WRAP_DX12`) | RX 7800 XT, RX 6800 | DFG / 2×–6× | Primary test title at 1440p; `Home` overlay, Anti-Lag 2 (`0x0C`) and VRR cap verified |
+| Cyberpunk 2077 | DX12 (`WRAP_DX12`) | RX 7800 XT, RX 6800, RX 6700 XT (`v1.5.3`) | DFG / 2×–6× | Primary test title at 1440p; `Home` overlay, Anti-Lag 2 (`0x0C`) and VRR cap verified |
 | Crimson Desert | DX12 (`Modular FG`) | RX 7800 XT | DFG / 2×–6× | 1440p FSR Quality (`Async=OFF`, `HUDLess=YES`, `Anti-Lag 2`), `fifo=2` verified across `2×–6×` |
 | *Game Name (Template)* | DX12 (`Modular` / `Monolithic`) | `TODO` | `TODO` | Add via PR or [Bug Report](.github/ISSUE_TEMPLATE/bug_report.yml) |
 
@@ -191,7 +194,7 @@ Optional flags: `-DxcPath <path>`, `-MingwBin <dir>`, `-SkipShaders`, `-Jobs <N>
 - **Local metrics collected:** FPS (`Base` / `Out`), frametime, jitter, D3DKMT GPU usage %, optional `ID3D12QueryHeap` MLFG GPU ms, VRAM usage/budget, GPU name and vendor/device ID, backend path, driver/OS/CPU/RAM info, display/render/HDR resolution, and read-only game config summaries.
 - **Zero network calls:** Logs (`rdna_mlfg.log`), benchmark reports (`rdna_mlfg_benchmark_report.txt`), `[F7]` CSVs, and `COLLECT LOG` snapshots (`mlfg_log_*.txt` with `%USERPROFILE%` masked) stay strictly on local storage.
 - **Opt-out in `rdna3_mlfg.ini`:** Set `Telemetry=0` to disable metric collection, reports, CSV export, and `COLLECT LOG`; set `GpuTimestamps=0` to disable `ID3D12QueryHeap` / `ResolveQueryData` calls; set `DisableLog=1` to disable `rdna_mlfg.log`.
-- **Binary Checksums & VirusTotal:** Releases are compiled on GitHub Actions from public source, audited with `objdump -p`, and published with per-release `SHA256SUMS.txt` and automatic VirusTotal scan links in [Releases](https://github.com/versodv/rdna-fsr4mfg/releases) ([`v1.5.4-preview`](https://github.com/versodv/rdna-fsr4mfg/releases/tag/v1.5.4-preview) · [`v1.5.3` Stable](https://github.com/versodv/rdna-fsr4mfg/releases/tag/v1.5.3)). Compare local hashes via `Get-FileHash -Algorithm SHA256 .\amd_fidelityfx_framegeneration_dx12.dll`.
+- **Binary Checksums & VirusTotal:** Releases are compiled on GitHub Actions from public source, audited with `objdump -p`, and published with per-release `SHA256SUMS.txt` and automatic VirusTotal scan links in [Releases](https://github.com/versodv/rdna-fsr4mfg/releases) ([`v1.5.4-preview.2`](https://github.com/versodv/rdna-fsr4mfg/releases/tag/v1.5.4-preview.2) · [`v1.5.3` Stable](https://github.com/versodv/rdna-fsr4mfg/releases/tag/v1.5.3)). Compare local hashes via `Get-FileHash -Algorithm SHA256 .\amd_fidelityfx_framegeneration_dx12.dll`.
   - *Note:* Unsigned Windows proxy DLLs and setup executables bundled in archives can trigger isolated generic heuristic flags; compiling from source via `scripts/build.ps1` produces a verifiable local binary.
 
 ---

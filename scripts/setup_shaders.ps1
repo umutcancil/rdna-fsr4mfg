@@ -444,7 +444,7 @@ try {
             OutFile = $null
         }
     }
-    foreach ($pn in @(159, 161, 163, 169, 171, 173, 175, 179, 181, 183)) {
+    foreach ($pn in @(179, 181, 183)) {
         $r2Int8STasks += [pscustomobject]@{
             Label   = "rdna2-int8-static odd-noop pass$pn"
             Args    = "-T cs_6_6 -E mlfi_4k_pass$pn -O3 -Fo `"$(Join-Path $R2Int8SOddDir "mlfi_4k_pass${pn}_fp16.dxbc")`" `"$(Join-Path $R2Int8SDir "mlfi_4k_pass${pn}_fp16.hlsl")`""
@@ -468,7 +468,7 @@ try {
         if ([IO.Path]::GetFullPath($r2Int8Out) -ne [IO.Path]::GetFullPath($r2Int8Cache))    { Copy-Item $r2Int8Out $r2Int8Cache -Force }
         if ([IO.Path]::GetFullPath($r2Int8SOut) -ne [IO.Path]::GetFullPath($r2Int8SCache))  { Copy-Item $r2Int8SOut $r2Int8SCache -Force }
         if ([IO.Path]::GetFullPath($OrigDllAbs) -ne [IO.Path]::GetFullPath($coreCache))     { Copy-Item $OrigDllAbs $coreCache -Force }
-        Set-Content (Join-Path $LocalCache "shader_pack_ver.txt") "v1.5.4-preview" -NoNewline
+        Set-Content (Join-Path $LocalCache "shader_pack_ver.txt") "v1.5.4-preview.2" -NoNewline
     }
     Write-Host "SUCCESS! Local shader packs & global FSR 4.0.2 core ready:" -ForegroundColor Green
     Write-Host "  - $r3Out" -ForegroundColor Green

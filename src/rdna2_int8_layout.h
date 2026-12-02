@@ -93,21 +93,19 @@ static inline std::vector<TensorSpec> buildTensorSpecs(bool staticMode = false) 
     }
 
     // 2. FasterNet 64 (5 passes: 168, 170, 172, 174, 176)
+    // Always use Dynamic INT8 layout in both INT8 profiles: avoids HDR/FastMotion clipping
+    // while preserving full -24% DP4A speedup over FP16.
     static const struct { int id; uint32_t w0; } kFn64[] = {
         {168, 10447360u}, {170, 10473856u}, {172, 10500352u}, {174, 10526848u},
         {176, 10553344u},
     };
     for (const auto& p : kFn64) {
-        if (staticMode) {
-            v.push_back({p.id, 1, KIND_TILED_16x16, initFp16Off(p.w0),          2u, 18u, 2u, sAct(K_SCALE_FN64)});
-        } else {
-            v.push_back({p.id, 1, KIND_TILED_16x16, initFp16Off(p.w0),         12u,  3u, 4u, 1.0f});
-        }
-        v.push_back({p.id, 2, KIND_TILED_16x16, initFp16Off(p.w0 + 9344u),   8u, 4u, 8u, sAct(K_SCALE_FN64)});
-        v.push_back({p.id, 3, KIND_TILED_16x16, initFp16Off(p.w0 + 18048u),  4u, 8u, 4u, sAct(K_SCALE_FN64_H)});
+        v.push_back({p.id, 1, KIND_TILED_16x16, initFp16Off(p.w0),         12u,  3u, 4u, 1.0f});
+        v.push_back({p.id, 2, KIND_TILED_16x16, initFp16Off(p.w0 + 9344u),  8u,  4u, 8u, 1.0f});
+        v.push_back({p.id, 3, KIND_TILED_16x16, initFp16Off(p.w0 + 18048u), 4u,  8u, 4u, 1.0f});
     }
-    // pass176 Stage 4 (2x2 upsample 64->48)
-    v.push_back({176, 4, KIND_PASS176_STAGE4, initFp16Off(10579840u), 12u, 4u, 3u, sAct(K_SCALE_FN64)});
+    // pass176 Stage 4 (2x2 upsample 64->48, dynamic in both INT8 profiles)
+    v.push_back({176, 4, KIND_PASS176_STAGE4, initFp16Off(10579840u), 12u, 4u, 3u, 1.0f});
 
     // 3. Conv / ResBlocks / Upsample / Stride-2 (all 44 passes except pass188 Softmax)
     // Standalone passes

@@ -20,7 +20,7 @@ BEGIN
             VALUE "LegalCopyright", "MIT License - Zero Derived Shaders / Requires User-Supplied AMD FSR 4.0.2 DLL\0"
             VALUE "OriginalFilename", "amd_fidelityfx_framegeneration_dx12.dll\0"
             VALUE "ProductName", "RDNA MLFG & Multi-Frame Generation Wrapper\0"
-            VALUE "ProductVersion", "1.5.4-preview\0"
+            VALUE "ProductVersion", "1.5.4-preview.2\0"
         END
     END
     BLOCK "VarFileInfo"
