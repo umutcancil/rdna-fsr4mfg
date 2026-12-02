@@ -47,6 +47,9 @@ This project is an open-source DirectX 12 wrapper and Multi-Frame Generation eng
 
 *Side-by-side live `[Home]` overlay captures on RX 7800 XT (`2560×1440`, FSR Quality, Anti-Lag 2 active): **`2×` (`133.2 FPS`, `1.54 ms` MLFG)** · **`4×` (`223.5 FPS`, `1.97 ms` MLFG)** · **`5×` (`281.5 FPS`, `2.23 ms` MLFG)** · **`6×` (`287.4 FPS`, `2.63 ms` MLFG)**.*
 
+> [!NOTE]
+> The animated preview and screenshots above were recorded live via **AMD Radeon ReLive (`1440p @ 120 FPS AV1`)**; real in-game FPS and frame pacing without screen recording overhead are higher, and the embedded WebP preview is compressed to `20 FPS` for GitHub README size limits.
+
 ---
 
 ## Architecture Overview
