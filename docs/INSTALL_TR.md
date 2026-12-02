@@ -25,9 +25,12 @@ Bu proje **AMD RDNA 4** (`RX 9060 / 9070 / 9070 XT` — doğal FP8 WMMA, sadece 
 
 ### RDNA 2 Profil Seçenekleri (`v1.5.4`)
 RDNA 3 ve RDNA 4 kartlarda varsayılan **`NATIVE`** donanım modu kullanılır. **RDNA 2 (RX 6000)** kartlarda `[Home]` menüsünün sağ üstündeki butondan (`↑` ile çıkıp `Enter/Space/←/→` veya fare sol tık) veya `rdna3_mlfg.ini` içindeki `RDNA2Int8` ayarından 3 profil arasında geçebilirsiniz:
-- **`NATIVE` (`RDNA2Int8=0`, Varsayılan):** Deterministik FP16 SW-WMMA (`0` INT8 / `93` FP16 geçiş; RX 7800 XT'de RDNA 3 HW referansına karşı `49.3 dB` SDR / `48.8 dB` HDR).
-- **`BALANCED` (`RDNA2Int8=1`):** Dinamik INT8 DP4A (`19` Dinamik INT8 / `74` FP16 geçiş; `NATIVE`'e karşı `41.3 dB` SDR / `42.2 dB` Night / `39.1 dB` HDR 1000-nit).
-- **`FAST` (`RDNA2Int8=2`):** Hibrit Statik + Dinamik INT8 DP4A (`49` Statik + `6` Dinamik INT8 / `35` FP16 / `3` no-op; `NATIVE`'e karşı `30.1 dB` SDR / `33.2 dB` Night / `33.8 dB` HDR; RX 6800 1440p'de `4.36 ms` 2× / `4.98 ms` 4×).
+- **`NATIVE` (`RDNA2Int8=0`, Varsayılan):** Deterministik FP16 SW-WMMA (`0` INT8 / `93` FP16 geçiş; RX 7800 XT'de RDNA 3 HW referansına karşı `49.3 dB` SDR / `48.8 dB` HDR). RX 6800 1440p (*Cyberpunk 2077*, `v1.5.4-preview`): **`7.17 ms`** (2×) · `DFG AUTO`: **`211.2 FPS`** (`107.9` 1% Low, `0.34 ms` jitter).
+- **`BALANCED` (`RDNA2Int8=1`):** Dinamik INT8 DP4A (`19` Dinamik INT8 / `74` FP16 geçiş; `NATIVE`'e karşı `41.3 dB` SDR / `42.2 dB` Night / `39.1 dB` HDR 1000-nit). RX 6800 1440p (`v1.5.4-preview`): **`5.76 ms`** (2×, **`-%19.7`**) · `DFG AUTO`: **`219.2 FPS`** (**`137.6` 1% Low**, `0.30 ms` jitter).
+- **`FAST` (`RDNA2Int8=2`):** Hibrit Statik + Dinamik INT8 DP4A (`49` Statik + `6` Dinamik INT8 / `35` FP16 / `3` no-op; `NATIVE`'e karşı `30.1 dB` SDR / `33.2 dB` Night / `33.8 dB` HDR). RX 6800 1440p (`v1.5.4-preview`): **`4.40 ms`** (2×, **`-%38.6` / `1.63×`**) · `DFG AUTO`: **`218.3 FPS`** (`127.7` 1% Low, `0.35 ms` jitter; `4×` `4.50–4.56 ms`).
+
+> [!NOTE]
+> Yukarıdaki 3 modlu RX 6800 karşılaştırma sonuçları **ilk önizleme (`v1.5.4-preview`)** sürümünde alınmıştır. **`v1.5.4` Kararlı sürümde** `FAST` profili hibrit Statik + Dinamik INT8 yapısına yükseltilerek görsel kalitesi ciddi biçimde artırılmıştır (**`+18.2 dB` HDR Softmax**, **`+5.4 dB` FastMotion**, sıfır Night NaN) ve hızı neredeyse aynı seviyede (`4.36 ms` 2× / `4.98 ms` 4×) korunmuştur. **`v1.5.4` Kararlı sürüme ait güncel RX 6800 logları yakında paylaşılacaktır.**
 
 ### Manuel Kurulum (İsteğe Bağlı)
 - **Ayrı FG DLL'li oyunlar:** Orijinal `amd_fidelityfx_framegeneration_dx12.dll` → `.dll.old` yapın; bizim `amd_fidelityfx_framegeneration_dx12.dll` ve `rdna3_mlfg.ini` dosyalarını yanına kopyalayın.

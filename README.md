@@ -87,11 +87,16 @@ See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for RX 7800 XT 1440p measurements c
 
 RDNA 4 *(untested on hardware)* and RDNA 3/3.5 always run in **`NATIVE`** hardware mode. On **RDNA 2 (RX 6000)**, you can switch between three profiles directly from the top-right button in the `[Home]` overlay (or `RDNA2Int8=0/1/2` in `rdna3_mlfg.ini`):
 
-| Profile (`RDNA2Int8`) | Backend | OutRGB PSNR vs. `NATIVE` (RX 7800 XT, 1440p) | RX 6800 1440p MLFG GPU (`int8b` baseline) | `v1.5.4` RX 6800 Status |
-| :--- | :--- | :---: | :---: | :--- |
-| **`NATIVE`** (`0`, Default) | FP16 SW-WMMA (`0` INT8 / `93` FP16) | Reference (`49.3 dB` SDR vs RDNA 3 HW) | `7.46 ms` | Pending RX 6800 verification |
-| **`BALANCED`** (`1`) | Dynamic INT8 (`19` Dyn INT8 / `74` FP16) | `41.3 dB` SDR · `42.2 dB` Night · `39.1 dB` HDR · `21.0 dB` FastMotion | `6.25 ms` (`-16.2%`) | Pending RX 6800 verification |
-| **`FAST`** (`2`) | Hybrid INT8 (`49` Static + `6` Dyn / `35` FP16 / `3` no-op) | `30.1 dB` SDR · `33.2 dB` Night · `33.8 dB` HDR · `16.5 dB` FastMotion | `4.87 ms` (4×) / `4.20 ms` (2×) | Measured: `4.36 ms` (2×) · `4.82 ms` (3×) · `4.98 ms` (4×) · `5.11 ms` (5×) · `5.26 ms` (6×) |
+| Profile (`RDNA2Int8`) | Backend | OutRGB PSNR vs. `NATIVE` (`v1.5.4` Stable, 1440p) | RX 6800 1440p — `2×` MLFG GPU (`v1.5.4-preview` v1) | RX 6800 1440p — `DFG AUTO` @ 240 Hz (`v1.5.4-preview` v1) |
+| :--- | :--- | :---: | :---: | :---: |
+| **`NATIVE`** (`0`, Default) | FP16 SW-WMMA (`0` INT8 / `93` FP16) | Reference (`49.3 dB` SDR vs RDNA 3 HW) | `7.17 ms` (`150.0` avg / `84.7` 1% Low) | `211.2 FPS` (`107.9` 1% Low · `0.34 ms` jitter · `6.96 ms` MLFG) |
+| **`BALANCED`** (`1`) | Dynamic INT8 (`19` Dyn INT8 / `74` FP16) | `41.3 dB` SDR · `42.2 dB` Night · `39.1 dB` HDR · `21.0 dB` FastMotion | **`5.76 ms` (`-19.7%`, `1.24×`)** (`150.3` avg / `85.5` 1% Low) | **`219.2 FPS`** (**`137.6` 1% Low `+27.5%`** · **`0.30 ms`** jitter · `5.80 ms` MLFG) |
+| **`FAST`** (`2`) | Hybrid INT8 (`49` Static + `6` Dyn / `35` FP16 / `3` no-op) | `30.1 dB` SDR · `33.2 dB` Night · `33.8 dB` HDR · `16.5 dB` FastMotion | **`4.40 ms` (`-38.6%`, `1.63×`)** (`156.2` avg / `88.1` 1% Low) | **`218.3 FPS`** (`127.7` 1% Low · `0.35 ms` jitter · `4.90 ms` MLFG; `4.50–4.56 ms` @ `4×`) |
+
+> [!NOTE]
+> - **Test Version Note (`v1.5.4-preview`):** The 3-profile RX 6800 measurements above (*Cyberpunk 2077*, `2560×1440 @ 240 Hz`, FSR 4 Balanced, `RT=OFF`, `Async=ON`, `Anti-Lag 2=0x0C`, `160,877` total presents, `0` errors) were recorded on the **first preview build (`v1.5.4-preview`)**.
+> - **`FAST` Mode Visual Quality Upgrade in `v1.5.4` Stable:** Compared to `v1.5.4-preview` (v1), **`v1.5.4` Stable** upgrades `FAST` to a Hybrid Static + Dynamic INT8 architecture (moving `pass22/24`, `FN48-down`, `pass166` to FP16 and `FN64`/`pass186` to Dynamic INT8 + rewritten 8ch `pass154`), delivering **`+18.2 dB` HDR Softmax** and **`+5.4 dB` FastMotion** visual quality gains (`0` Night NaNs) while preserving virtually the same speed (`4.36 ms` `2×` · `4.82 ms` `3×` · `4.98 ms` `4×` · `5.11 ms` `5×` · `5.26 ms` `6×` on RX 6800).
+> - **Updated `v1.5.4` Stable RX 6800 Logs:** Full 3-profile RX 6800 benchmark logs on `v1.5.4` Stable will be shared soon.
 
 *Quality metrics above report PSNR on 4 synthetic `2560×1440` scenes (`ood_psnr.exe` on RX 7800 XT). SSIM/FLIP, temporal stability, and per-tile PSNR are not yet measured.*
 
@@ -105,7 +110,7 @@ Only configurations backed by evidence in this repository and its benchmark/veri
 | :--- | :--- | :--- | :--- | :--- |
 | RDNA 3 | AMD Radeon RX 7800 XT | Cyberpunk 2077 (1440p), Crimson Desert (1440p, `2×–6×` + `DFG`) & DX12 Verification Suite | v1.0.0–v1.5.4 | Tested |
 | RDNA 3 / 3.5 | Other RX 7000 GPUs & 780M / 890M / 8060S APUs | — | — | Untested (`TODO` — reports welcome) |
-| RDNA 2 | AMD Radeon RX 6800 | Cyberpunk 2077 (1440p, `2×–6×` `FAST`, plus `int8b` `NATIVE / BALANCED / FAST`) & 1440p Pacing Suite | v1.5.2–v1.5.4 | Tested (`FAST` verified in `v1.5.4`; `NATIVE/BALANCED/DFG` pending) |
+| RDNA 2 | AMD Radeon RX 6800 | Cyberpunk 2077 (1440p, `NATIVE / BALANCED / FAST`, `2×–6×` & `DFG AUTO` @ 240 Hz) | v1.5.2–v1.5.4 | Tested (3-profile + `DFG` verified on `v1.5.4-preview`; `v1.5.4` Stable logs coming soon) |
 | RDNA 2 | AMD Radeon RX 6700 XT | Cyberpunk 2077 | v1.5.3 | Tested |
 | RDNA 4 | RX 9060 / 9070 / 9070 XT | Native FP8 + MFG-Only hook path | v1.4.8–v1.5.4 | Untested — [submit RDNA 4 report](.github/ISSUE_TEMPLATE/rdna4_test_report.yml) |
 

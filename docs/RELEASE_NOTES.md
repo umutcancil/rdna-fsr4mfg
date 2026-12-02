@@ -34,9 +34,13 @@
   - **`NATIVE` (`RDNA2Int8=0`, Default):** Deterministic FP16 SW-WMMA (`0` INT8 / `93` FP16 passes), including rewritten 8ch `pass154` (`-21.7%` GPU time) and 32-wide `pass61/90/145`.
   - **`BALANCED` (`RDNA2Int8=1`):** Dynamic INT8 DP4A (`19` dynamic INT8 / `74` FP16 passes). Measured vs `NATIVE`: `41.28 dB` SDR, `42.15 dB` Night, `39.05 dB` HDR 1000-nit, `21.04 dB` FastMotion OutRGB.
   - **`FAST` (`RDNA2Int8=2`):** Hybrid Static + Dynamic INT8 DP4A (`49` static + `6` dynamic INT8 / `35` FP16 / `3` no-op odd passes). Keeps `pass22/24`, `FN48-down`, `pass166` in FP16 and `FN64` + `pass186` in Dynamic INT8 to prevent HDR/FastMotion clipping (`+18.18 dB` HDR Softmax, `+5.41 dB` FastMotion OutRGB, `0` Night NaNs).
-- **RX 6800 1440p Measurements (Cyberpunk 2077, FSR 4 Balanced, Async=ON, Anti-Lag 2):**
-  - **`FAST` (`v1.5.4`, `VRR=OFF`, `145,104` presents, `0` errors):** MLFG GPU **`4.36 ms` (`2×`, jitter `0.63 ms`)** · **`4.82 ms` (`3×`, `0.43 ms`)** · **`4.98 ms` (`4×`, `0.34 ms`, `69.5 → 278.5 FPS`)** · **`5.11 ms` (`5×`, `0.51 ms`)** · **`5.26 ms` (`6×`, `0.56 ms`, `55.4 → 330.2 FPS`)**.
-  - **Earlier `int8b` Profile Comparison (`RX 6800` 1440p):** `7.46 ms` (`NATIVE`) → `6.25 ms` (`BALANCED`, `-16.2%`) → `4.87 ms` (`FAST` 4×, `-34.7%`) / `4.20 ms` (`FAST` 2×). *(Full `v1.5.4` RX 6800 verification for `NATIVE`, `BALANCED`, and `VRR=AUTO` `DFG` welcome via Issues.)*
+- **RX 6800 1440p Measurements (Cyberpunk 2077, `2560×1440 @ 240 Hz`, FSR 4 Balanced, `Async=ON`, `Anti-Lag 2=0x0C`):**
+  - **3-Profile Comparison (`v1.5.4-preview` first preview, `160,877` presents, `0` errors):**
+    - **`NATIVE` (`0`):** `7.17 ms` MLFG (`2×`, `150.0` avg / `84.7` 1% Low) · `DFG AUTO`: `211.2 FPS` (`107.9` 1% Low · `0.34 ms` jitter · `6.96 ms` MLFG).
+    - **`BALANCED` (`1`):** **`5.76 ms` (`-19.7%`, `1.24×`)** (`2×`, `150.3` avg / `85.5` 1% Low) · `DFG AUTO`: **`219.2 FPS`** (**`137.6` 1% Low `+27.5%`** · **`0.30 ms`** jitter · `5.80 ms` MLFG).
+    - **`FAST` (`2`):** **`4.40 ms` (`-38.6%`, `1.63×`)** (`2×`, `156.2` avg / `88.1` 1% Low) · `DFG AUTO`: **`218.3 FPS`** (`127.7` 1% Low · `0.35 ms` jitter · `4.90 ms` MLFG; `4.50–4.56 ms` @ `4×`).
+  - **`FAST` Quality Upgrade in `__TAG__` Stable:** While the 3-profile comparison above was recorded on `v1.5.4-preview` (v1), **`__TAG__` Stable** upgrades `FAST` to Hybrid Static + Dynamic INT8 (`+18.18 dB` HDR Softmax, `+5.41 dB` FastMotion, `0` Night NaNs) while keeping virtually identical speed (`4.36 ms` `2×` · `4.82 ms` `3×` · `4.98 ms` `4×` · `5.11 ms` `5×` · `5.26 ms` `6×` on RX 6800, `145,104` presents, `0` errors).
+  - *Updated `__TAG__` Stable 3-profile RX 6800 benchmark logs will be shared soon.*
 - **RAM-Cached INT8 Weight Arena:** Context recreations drop from `~635 ms → ~1.5 ms`.
 
 ### 4. RDNA 3 / 3.5 (`RX 7000`) `pass115/117/145` Wave32 Lane-Padding Fix
