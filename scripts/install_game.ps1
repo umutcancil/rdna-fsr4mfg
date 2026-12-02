@@ -212,16 +212,18 @@ $isRdna4 = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue
     ($_.Name -match "RX 90\d\d") -or ($_.PNPDeviceID -match "VEN_1002&DEV_75[5-9][0-9A-Fa-f]")
 }).Count -gt 0
 
-# Verify global cache (%LOCALAPPDATA%\RDNA3-MLFG\) has fsr402_core.dll + (for RDNA 3/2) up-to-date v1.5.2 shader packs
-$ShaderPackVer = "v1.5.2"
-$coreCache = Join-Path $LocalCache "fsr402_core.dll"
-$r3Cache   = Join-Path $LocalCache "rdna3_island.bin"
-$r2Cache   = Join-Path $LocalCache "rdna2_shaders.bin"
-$verCache  = Join-Path $LocalCache "shader_pack_ver.txt"
+# Verify global cache (%LOCALAPPDATA%\RDNA3-MLFG\) has fsr402_core.dll + (for RDNA 3/2) up-to-date v1.5.4-int8 shader packs
+$ShaderPackVer = "v1.5.4-int8"
+$coreCache     = Join-Path $LocalCache "fsr402_core.dll"
+$r3Cache       = Join-Path $LocalCache "rdna3_island.bin"
+$r2Cache       = Join-Path $LocalCache "rdna2_shaders.bin"
+$r2Int8Cache   = Join-Path $LocalCache "rdna2_int8_shaders.bin"
+$r2Int8SCache  = Join-Path $LocalCache "rdna2_int8_static_shaders.bin"
+$verCache      = Join-Path $LocalCache "shader_pack_ver.txt"
 
 $hasCore   = Test-OfficialFsr402Dll $coreCache
 $packFresh = $isRdna4 -or ((Test-Path $verCache) -and ((Get-Content $verCache -Raw -ErrorAction SilentlyContinue).Trim() -eq $ShaderPackVer))
-$hasPacks  = $isRdna4 -or ((Test-Path $r3Cache) -and (Test-Path $r2Cache) -and $packFresh)
+$hasPacks  = $isRdna4 -or ((Test-Path $r3Cache) -and (Test-Path $r2Cache) -and (Test-Path $r2Int8Cache) -and (Test-Path $r2Int8SCache) -and $packFresh)
 if ($isRdna4) {
     Write-Host "[ALGILANDI] RDNA 4 (RX 9000) GPU -> Native FP8 MLFG + MFG-Only modu (shader transpilation gerekmiyor!)" -ForegroundColor Green
 }
@@ -289,8 +291,8 @@ if (!$hasCore -or !$hasPacks) {
     }
 }
 
-# If an older install left local rdna2_shaders.bin / rdna3_island.bin inside the game folder, refresh them so the game uses v1.5.2!
-foreach ($oldBin in @("rdna2_shaders.bin", "rdna3_island.bin")) {
+# If an older install left local .bin packs inside the game folder, refresh them so the game uses $ShaderPackVer!
+foreach ($oldBin in @("rdna2_shaders.bin", "rdna2_int8_shaders.bin", "rdna2_int8_static_shaders.bin", "rdna3_island.bin")) {
     $localBin = Join-Path $TargetDir $oldBin
     $cacheBin = Join-Path $LocalCache $oldBin
     if ((Test-Path $localBin) -and (Test-Path $cacheBin)) {
