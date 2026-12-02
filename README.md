@@ -55,16 +55,28 @@ This project is an open-source DirectX 12 wrapper and Multi-Frame Generation eng
 ## Architecture Overview
 
 ```mermaid
-flowchart LR
-    Game["Game Engine (DX12 + FFX API)"] --> Wrapper["src/wrapper.cpp\n(FFX Proxy & D3D12 Hooks)"]
-    Wrapper --> Orig["Official AMD FSR 4.0.2\n(..._orig.dll, user-supplied)"]
-    Wrapper --> R4["RDNA 4 Backend\nNative FP8 (Zero Emulation)"]
-    Wrapper --> R3["RDNA 3/3.5 Backend\nFP8->FP16 Island + HW-WMMA"]
-    Wrapper --> R2["RDNA 2 Backend\nSM 6.6 Software-WMMA"]
-    Wrapper --> MFG["src/mfg_swapchain.h\nDFG / 2x-6x + 5/5 Pacer Hook + Anti-Lag 2"]
-    MFG --> Pass190["Parametric pass190(t)\n11 variants: t = 1/6..5/6"]
-    MFG --> Overlay["src/mfg_overlay.h\nDX12 Compute [Home] UI"]
-    MFG --> DXGI["Real DXGI SwapChain4\n(12 Backbuffers, VRR-Safe)"]
+flowchart TD
+    Game["Game Engine (DX12)"]
+
+    Game -- "FFX API (CreateContext / Dispatch)" --> Wrapper["src/wrapper.cpp\nFFX Proxy, Memory Gates & D3D12 Hooks"]
+    Game -- "DXGI Present()" --> MFG["src/mfg_swapchain.h\nDFG / 2x-6x · All 5 AMD Pacer Copies Patched · Anti-Lag 2"]
+
+    Wrapper -- "Runtime GPU detect (only 1 active)" --> Detect{"Select Backend"}
+    Detect -- "RDNA 4" --> R4["RDNA 4 Backend\nNative FP8 (No Shader Packs)"]
+    Detect -- "RDNA 3 / 3.5" --> R3["RDNA 3/3.5 Backend\nFP8->FP16 Island + HW-WMMA"]
+    Detect -- "RDNA 2" --> R2["RDNA 2 Backend\nSM 6.6 SW-WMMA (FP16 / DP4A INT8)"]
+
+    R4 -- "Pass-through" --> Orig["Official AMD FSR 4.0.2\n(.dll.old / _orig.dll, user-supplied)"]
+    R3 -- "Patch / replace PSOs" --> Orig
+    R2 -- "Patch / replace PSOs" --> Orig
+
+    Orig -- "MLFG optical flow & masks" --> Pass190["Parametric pass190(t)\n11 unique k/N fractions for N=2..6"]
+    Pass190 -- "Extra sub-frames (ring buffers)" --> MFG
+
+    MFG --> Tele["src/mfg_telemetry.h\nGPU Timestamps, F7 Bench CSV & Collect Log"]
+    Tele --> Overlay["src/mfg_overlay.h\nDX12 Compute [Home] UI"]
+    MFG --> Overlay
+    MFG -- "Uniform 1/N Present()" --> DXGI["Real DXGI SwapChain4\n(12 Backbuffers, VRR-Safe)"]
 ```
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for memory layouts, pass/kernel counts, DXIL-to-HLSL lowering, SwapChain hook paths, `bcrypt.dll` verification, and Anti-Lag 2 protocol details.  
