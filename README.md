@@ -55,25 +55,18 @@ This project is an open-source DirectX 12 wrapper and Multi-Frame Generation eng
 ## Architecture Overview
 
 ```mermaid
-flowchart LR
+flowchart TB
     Game["Game Engine (DX12)"]
-    Game -- "FFX API" --> Wrapper["src/wrapper.cpp\nProxy & D3D12 Hooks"]
-    Wrapper -- "GPU detect\n(1 active)" --> Detect{"Backend"}
-    Detect -- "RDNA 4" --> R4["RDNA 4\nNative FP8"]
-    Detect -- "RDNA 3/3.5" --> R3["RDNA 3/3.5\nFP16 HW-WMMA"]
-    Detect -- "RDNA 2" --> R2["RDNA 2\nSM 6.6 FP16/INT8"]
 
-    R4 -- "Pass-through" --> Orig["Official AMD FSR 4.0.2\n(.dll.old / _orig.dll)"]
-    R3 -- "Patch PSOs" --> Orig
-    R2 -- "Patch PSOs" --> Orig
+    Game -- "FFX API" --> Wrap["src/wrapper.cpp\nFFX Proxy & GPU Detect (only 1 active):\nRDNA 4 Native · RDNA 3 FP16 WMMA · RDNA 2 FP16/INT8"]
+    Wrap -- "Patch / hook PSOs" --> Orig["Official AMD FSR 4.0.2 (.dll.old / _orig.dll)\n+ Parametric pass190(t) (11 unique k/N for N=2..6)"]
 
-    Orig -- "Flow & masks" --> Pass190["pass190(t)\n11 unique k/N (N=2..6)"]
-    Pass190 -- "Extra frames" --> MFG
-    Game -- "DXGI Present()" --> MFG["src/mfg_swapchain.h\nDFG/2x-6x · All 5 Pacer Copies · Anti-Lag 2"]
+    Game -- "DXGI Present()" --> MFG["src/mfg_swapchain.h\nDFG / 2x-6x · All 5 AMD Pacer Copies Patched · Anti-Lag 2"]
+    Orig -- "MLFG + extra sub-frames" --> MFG
 
-    MFG -- "1/N Present()" --> DXGI["Real DXGI SwapChain4\n(12 Backbuffers, VRR)"]
-    MFG --> Tele["src/mfg_telemetry.h\nTimestamps · F7 CSV · Logs"]
-    Tele --> Overlay["src/mfg_overlay.h\n[Home] Compute UI"]
+    MFG -- "Uniform 1/N Present()" --> DXGI["Real DXGI SwapChain4\n12 Backbuffers · VRR-Safe"]
+    MFG --> Tele["src/mfg_telemetry.h\nGPU Timestamps · F7 Bench CSV · Logs"]
+    MFG --> UI["src/mfg_overlay.h\nDX12 Compute [Home] UI"]
 ```
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for memory layouts, pass/kernel counts, DXIL-to-HLSL lowering, SwapChain hook paths, `bcrypt.dll` verification, and Anti-Lag 2 protocol details.  
