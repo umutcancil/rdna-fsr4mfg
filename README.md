@@ -9,7 +9,7 @@
 This project is an open-source DirectX 12 wrapper and Multi-Frame Generation engine (`DFG`, `2×`–`6×`) for AMD FidelityFX FSR 4.0.2 MLFG, built without requiring OptiScaler. It targets single-player PC gamers using AMD RDNA 4, RDNA 3/3.5, and RDNA 2 GPUs on Windows 10 or Windows 11. To use it, you need the release archive (`amd_fidelityfx_framegeneration_dx12.dll`, `~2.2 MB`) and your own user-supplied official AMD FSR 4.0.2 DLL.
 
 > [!NOTE]
-> **`v1.5.4-preview.2` Pre-Release Available:** Introduces opt-in **RDNA 2 DP4A INT8 profiles (`NATIVE / BALANCED / FAST`)**, an **RDNA 3 `pass115/117/145` Wave32 fix**, hybrid `FAST` HDR/FastMotion fixes (`+18.2 dB` HDR Softmax, `+5.4 dB` FastMotion), an interactive top-right profile switcher in the `[Home]` overlay, rewritten 8-channel `pass154`, and the DFG `dvfs-probe` backoff update. Download from [Releases](https://github.com/versodv/rdna-fsr4mfg/releases) and share logs via **`Home -> COLLECT LOG [ENTER]`** (`mlfg_log_*.txt`) or **`[F7]`** (`rdna_mlfg_bench_*.csv` / `_report.txt`) to help finalize `v1.5.4` Stable!
+> **`v1.5.4-preview.3` Pre-Release Available:** Adds a guided 2-stage `install_game.bat` flow (auto-runs shader setup first if needed, scans Steam/Epic/GOG/XboxGames/Downloads `.zip`, guides you to AMD's official FidelityFX SDK if 4.0.2 isn't found), plus opt-in **RDNA 2 DP4A INT8 profiles (`NATIVE / BALANCED / FAST`)**, **RDNA 3 `pass115/117/145` Wave32 fix**, hybrid `FAST` HDR/FastMotion fixes (`+18.2 dB` HDR Softmax, `+5.4 dB` FastMotion), `[Home]` profile switcher, rewritten 8ch `pass154`, and DFG `dvfs-probe` backoff. Download from [Releases](https://github.com/versodv/rdna-fsr4mfg/releases) and share logs via **`Home -> COLLECT LOG [ENTER]`** (`mlfg_log_*.txt`) or **`[F7]`** (`rdna_mlfg_bench_*.csv` / `_report.txt`) to help finalize `v1.5.4` Stable!
 
 > [!CAUTION]
 > **Single-Player Only — Anti-Cheat Warning:** This project uses DLL proxying, DirectX 12 PSO/SwapChain hooking, and runtime in-memory patching. Do not use it in online or multiplayer games protected by anti-cheat software (Easy Anti-Cheat, BattlEye, Ricochet, Vanguard, VAC, etc.), as it may trigger detection and result in a permanent account ban.
@@ -63,12 +63,11 @@ See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for RX 7800 XT 1440p measurements c
 
 ## Quick Installation (No Compiler Required)
 
-1. Download the release archive (`rdna-fsr4-mfg-v1.5.4-preview.2-release.zip` for Preview or `v1.5.3` for Stable) from [Releases](https://github.com/versodv/rdna-fsr4mfg/releases) and extract it to a folder such as `C:\RDNA-MLFG\`.
-2. Prepare shaders according to your GPU:
-   - **RDNA 4 (RX 9000):** Skip `setup_shaders.bat` — no local shader packs are used.
-   - **RDNA 3 / 3.5 & RDNA 2:** Double-click `setup_shaders.bat` once per PC. Point it to your official AMD FSR 4.0.2 `amd_fidelityfx_framegeneration_dx12.dll` (`~28.3 MB`, not the `~2.5 MB` proxy DLL) to build `rdna3_island.bin`, `rdna2_shaders.bin`, `rdna2_int8_shaders.bin`, `rdna2_int8_static_shaders.bin`, and `fsr402_core.dll` in `%LOCALAPPDATA%\RDNA3-MLFG\`.
-3. Install into a game by double-clicking `install_game.bat` (or dragging the game folder onto it). It backs up original DLLs to `.dll.old` and installs the proxy DLL plus `rdna3_mlfg.ini`. Run `install_game.ps1 -Uninstall` to restore.
-4. Launch the game, enable FSR Frame Generation in settings, and press `Home` to choose `DFG`, `2×`–`6×`, cycle `VRR CAP` (`AUTO / OFF / MAN`), or press `↑` on RDNA 2 to switch **`NATIVE` / `BALANCED` / `FAST`** (takes effect on game restart).
+1. Download the release archive (`rdna-fsr4-mfg-v1.5.4-preview.3-release.zip` for Preview or `v1.5.3` for Stable) from [Releases](https://github.com/versodv/rdna-fsr4mfg/releases) and extract it to a folder such as `C:\RDNA-MLFG\`.
+2. Double-click `install_game.bat` (or drag your game folder onto it):
+   - **Step 1 (Automatic once per PC):** Checks your GPU and `%LOCALAPPDATA%\RDNA3-MLFG\` cache. On **RDNA 4 (RX 9000)**, shader compilation is skipped automatically. On **RDNA 3/3.5 & RDNA 2**, it automatically scans Steam, Epic Games, GOG, XboxGames, and Downloads/Desktop (`.dll` & AMD SDK `.zip`) for your official AMD FSR 4.0.2 (`~28.3 MB`) DLL, or shows a guided prompt to select a local `.dll` / AMD SDK `.zip` or open AMD's official FidelityFX SDK page in your browser, then builds the local shader packs automatically. *(You can also run `setup_shaders.bat` manually at any time.)*
+   - **Step 2:** Select your game folder. The installer backs up original DLLs to `.dll.old` and installs the proxy DLL plus `rdna3_mlfg.ini`. Run `install_game.ps1 -Uninstall` to restore.
+3. Launch the game, enable FSR Frame Generation in settings, and press `Home` to choose `DFG`, `2×`–`6×`, cycle `VRR CAP` (`AUTO / OFF / MAN`), or press `↑` on RDNA 2 to switch **`NATIVE` / `BALANCED` / `FAST`** (takes effect on game restart).
 
 > Türkçe kurulum rehberi için: [docs/INSTALL_TR.md](docs/INSTALL_TR.md)
 
@@ -194,7 +193,7 @@ Optional flags: `-DxcPath <path>`, `-MingwBin <dir>`, `-SkipShaders`, `-Jobs <N>
 - **Local metrics collected:** FPS (`Base` / `Out`), frametime, jitter, D3DKMT GPU usage %, optional `ID3D12QueryHeap` MLFG GPU ms, VRAM usage/budget, GPU name and vendor/device ID, backend path, driver/OS/CPU/RAM info, display/render/HDR resolution, and read-only game config summaries.
 - **Zero network calls:** Logs (`rdna_mlfg.log`), benchmark reports (`rdna_mlfg_benchmark_report.txt`), `[F7]` CSVs, and `COLLECT LOG` snapshots (`mlfg_log_*.txt` with `%USERPROFILE%` masked) stay strictly on local storage.
 - **Opt-out in `rdna3_mlfg.ini`:** Set `Telemetry=0` to disable metric collection, reports, CSV export, and `COLLECT LOG`; set `GpuTimestamps=0` to disable `ID3D12QueryHeap` / `ResolveQueryData` calls; set `DisableLog=1` to disable `rdna_mlfg.log`.
-- **Binary Checksums & VirusTotal:** Releases are compiled on GitHub Actions from public source, audited with `objdump -p`, and published with per-release `SHA256SUMS.txt` and automatic VirusTotal scan links in [Releases](https://github.com/versodv/rdna-fsr4mfg/releases) ([`v1.5.4-preview.2`](https://github.com/versodv/rdna-fsr4mfg/releases/tag/v1.5.4-preview.2) · [`v1.5.3` Stable](https://github.com/versodv/rdna-fsr4mfg/releases/tag/v1.5.3)). Compare local hashes via `Get-FileHash -Algorithm SHA256 .\amd_fidelityfx_framegeneration_dx12.dll`.
+- **Binary Checksums & VirusTotal:** Releases are compiled on GitHub Actions from public source, audited with `objdump -p`, and published with per-release `SHA256SUMS.txt` and automatic VirusTotal scan links in [Releases](https://github.com/versodv/rdna-fsr4mfg/releases) ([`v1.5.4-preview.3`](https://github.com/versodv/rdna-fsr4mfg/releases/tag/v1.5.4-preview.3) · [`v1.5.3` Stable](https://github.com/versodv/rdna-fsr4mfg/releases/tag/v1.5.3)). Compare local hashes via `Get-FileHash -Algorithm SHA256 .\amd_fidelityfx_framegeneration_dx12.dll`.
   - *Note:* Unsigned Windows proxy DLLs and setup executables bundled in archives can trigger isolated generic heuristic flags; compiling from source via `scripts/build.ps1` produces a verifiable local binary.
 
 ---

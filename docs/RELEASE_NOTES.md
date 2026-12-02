@@ -1,7 +1,8 @@
 # __TAG__ — RDNA 2 DP4A INT8 Profiles (`NATIVE / BALANCED / FAST`), RDNA 3 `pass145` Fix, Interactive Profile Switcher & DFG Backoff Preview
 
 > [!NOTE]
-> **Preview Pre-Release (`__TAG__`)**: Introduces opt-in **RDNA 2 INT8 DP4A (`dot4add_i8packed`)** profiles (**`NATIVE` / `BALANCED` / `FAST`**), a **hybrid `FAST` fix** (+18.2 dB HDR Softmax, +5.4 dB FastMotion), an **RDNA 3 `pass115/117/145` Wave32 lane-padding fix** (+19.1 to +22.1 dB on SDR/Night/HDR), an interactive top-right profile switcher in the `[Home]` overlay, rewritten **8-channel `pass154`**, and the **DFG `dvfs-probe` backoff update**.
+> **Preview Pre-Release (`__TAG__`)**: Builds on `v1.5.4-preview.2` with a **2-stage guided `install_game.bat` flow** (runs global FSR 4.0.2 & shader setup automatically first when needed, expands auto-scan to Steam / Epic / GOG / XboxGames / Downloads `.zip`, shows a clear popup warning with direct official AMD FidelityFX SDK link & `.zip` support if 4.0.2 isn't found, and skips shader compilation on RDNA 4), plus all `preview.2` fixes (**RDNA 2 `NATIVE / BALANCED / FAST`**, **hybrid `FAST` HDR/FastMotion fix**, **RDNA 3 `pass115/117/145` Wave32 fix**, `[Home]` profile switcher, rewritten 8ch `pass154`, and DFG `dvfs-probe` backoff).
+> **Upgrading from `v1.5.4-preview.2`:** No shader rebuild needed — your existing `v1.5.4-preview.2` shader packs are reused automatically!
 > **Help us finalize `v1.5.4` Stable:** Please test on **RX 6000 / RX 7000 / RX 9000**, press **`Home -> COLLECT LOG [ENTER]`** (writes `mlfg_log_*.txt`) or **`[F7]`** (writes `rdna_mlfg_bench_YYYYMMDD_HHMMSS.csv` + `_report.txt`, and `rdna_mlfg_benchmark_report.txt` on exit), and attach logs in [Issues](https://github.com/versodv/rdna-fsr4mfg/issues).
 
 > [!CAUTION]
@@ -70,11 +71,10 @@
 
 ## Quick Installation
 1. Extract `__ZIPNAME__` to any folder (e.g. `C:\RDNA-MLFG\`).
-2. **RDNA 4 (`RX 9000`, untested on physical hardware)**: Skip `setup_shaders.bat` — drag & drop your game folder directly onto **`install_game.bat`**.
-3. **RDNA 3 / 3.5 & RDNA 2**:
-   - **Once per PC (required for `__TAG__`):** Double-click **`setup_shaders.bat`** with your official **AMD FSR 4.0.2 (`4.0.2.4555`)** DLL (~25 seconds — builds RDNA 3 + all 3 RDNA 2 `NATIVE/BALANCED/FAST` shader packs in `%LOCALAPPDATA%\RDNA3-MLFG\`).
-   - **For each game:** Drag & drop the game folder onto **`install_game.bat`**.
-4. Launch the game, enable FSR Frame Generation, press **`Home`**, and press **`↑`** from `MODE` to inspect or switch **`NATIVE / BALANCED / FAST`** on RDNA 2.
+2. Double-click **`install_game.bat`** (or drag & drop your game folder onto it):
+   - **Step 1 (Automatic once per PC):** Checks your GPU and `%LOCALAPPDATA%\RDNA3-MLFG\` cache. On **RDNA 4 (`RX 9000`, untested on physical hardware)**, shader compilation is skipped automatically. On **RDNA 3/3.5 & RDNA 2**, it auto-scans Steam, Epic Games, GOG, XboxGames, and Downloads/Desktop (`.dll` & AMD SDK `.zip`) for your official **AMD FSR 4.0.2 (`~28.3 MB`)** DLL — if not found, a clear popup lets you select a local `.dll` / AMD SDK `.zip` or open AMD's official FidelityFX SDK page in your browser.
+   - **Step 2:** Select your game folder to install the proxy DLL and `rdna3_mlfg.ini`.
+3. Launch the game, enable FSR Frame Generation, press **`Home`**, and press **`↑`** from `MODE` to inspect or switch **`NATIVE / BALANCED / FAST`** on RDNA 2.
 
 ## Checksums (SHA-256) & VirusTotal
 ```text
