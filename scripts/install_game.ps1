@@ -325,7 +325,8 @@ function Find-TargetDir([string]$Root) {
 # =====================================================================
 # ADIM 1/2: Global FSR 4.0.2 & Shader Onbellegi (Gerekiyorsa ilk asamada!)
 # =====================================================================
-$ShaderPackVer = "v1.5.4-preview.2"
+$ShaderPackVer = "v1.5.4"
+$CompatShaderPackVers = @("v1.5.4", "v1.5.4-preview.2", "v1.5.4-preview.3")
 if (!$Uninstall) {
     if ($PreGameDir) { $PreTargetDir = Find-TargetDir $PreGameDir }
 
@@ -342,7 +343,7 @@ if (!$Uninstall) {
     $verCache     = Join-Path $LocalCache "shader_pack_ver.txt"
 
     $hasCore   = Test-OfficialFsr402Dll $coreCache
-    $packFresh = $isRdna4 -or ((Test-Path $verCache) -and ((Get-Content $verCache -Raw -ErrorAction SilentlyContinue).Trim() -eq $ShaderPackVer))
+    $packFresh = $isRdna4 -or ((Test-Path $verCache) -and ($CompatShaderPackVers -contains (Get-Content $verCache -Raw -ErrorAction SilentlyContinue).Trim()))
     $hasPacks  = $isRdna4 -or ((Test-Path $r3Cache) -and (Test-Path $r2Cache) -and (Test-Path $r2Int8Cache) -and (Test-Path $r2Int8SCache) -and $packFresh)
 
     Write-Host "[1/2] Global FSR 4.0.2 cekirdek & shader onbellegi kontrol ediliyor..." -ForegroundColor Cyan
