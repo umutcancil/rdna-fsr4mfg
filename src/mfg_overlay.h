@@ -435,6 +435,8 @@ public:
                 writeRow(cb, 0, "RDNA MLFG 4.0.2  RDNA4 MODE (NATIVE FP8)");
             } else if (backendArchGen == 3) {
                 writeRow(cb, 0, "RDNA MLFG 4.0.2        RDNA3 MODE (FP16)");
+            } else if (backendArchGen == 28) {
+                writeRow(cb, 0, "RDNA MLFG 4.0.2   RDNA2 MODE (INT8 DP4A)");
             } else if (backendArchGen == 2) {
                 writeRow(cb, 0, "RDNA MLFG 4.0.2     RDNA2 MODE (SW-WMMA)");
             } else {

@@ -293,7 +293,8 @@ $All4kLlDir = Join-Path $WorkDir "all_4k_ll"
 $IslandDir  = Join-Path $WorkDir "island"
 $R2RawDir   = Join-Path $WorkDir "rdna2_raw"
 $R2Dir      = Join-Path $WorkDir "rdna2"
-foreach ($d in @($All4kDir, $All4kLlDir, $IslandDir, $R2RawDir, $R2Dir)) {
+$R2Int8Dir  = Join-Path $WorkDir "rdna2_int8"
+foreach ($d in @($All4kDir, $All4kLlDir, $IslandDir, $R2RawDir, $R2Dir, $R2Int8Dir)) {
     New-Item -ItemType Directory -Path $d -Force | Out-Null
 }
 
@@ -405,19 +406,44 @@ try {
     $r2Out = Join-Path $TargetDir "rdna2_shaders.bin"
     Invoke-Checked (Join-Path $ToolsDir "pack_rdna2.exe") @($R2Dir, $IslandDir, $r2Out)
 
+    Write-Host "[3b/4] Building experimental RDNA 2 INT8 DP4A (lossy) shader pack (57 INT8 + 36 FP16 passes)..." -ForegroundColor Cyan
+    Copy-Item (Join-Path $R2Dir "*.dxbc") $R2Int8Dir -Force
+    Invoke-Checked (Join-Path $ToolsDir "gen_rdna2_conv.exe")       @($R2Int8Dir, "--int8")
+    Invoke-Checked (Join-Path $ToolsDir "gen_rdna2_fasternet.exe")  @($R2Int8Dir, "--int8")
+    $r2Int8Passes = @(
+        4,6,12,14,22,24,50,57,59,63,65,67,69,71,73,75,77,79,
+        86,88,92,94,96,98,100,102,104,106,108,115,117,119,
+        121,124,127,130,133,136,139,142,154,156,158,160,162,164,
+        166,168,170,172,174,176,178,180,182,184,186
+    )
+    $r2Int8Tasks = foreach ($pn in $r2Int8Passes) {
+        [pscustomobject]@{
+            Label   = "rdna2-int8 pass$pn"
+            Args    = "-T cs_6_6 -E mlfi_4k_pass$pn -enable-16bit-types -O3 -Fo `"$(Join-Path $R2Int8Dir "mlfi_4k_pass${pn}_rdna2.dxbc")`" `"$(Join-Path $R2Int8Dir "mlfi_4k_pass${pn}_rdna2.hlsl")`""
+            OutFile = $null
+        }
+    }
+    Invoke-DxcBatch $r2Int8Tasks $Jobs
+
+    $r2Int8Out = Join-Path $TargetDir "rdna2_int8_shaders.bin"
+    Invoke-Checked (Join-Path $ToolsDir "pack_rdna2.exe") @($R2Int8Dir, $IslandDir, $r2Int8Out, "--int8")
+
     Write-Host "[4/4] Caching shader packs & FSR 4.0.2 core DLL in $LocalCache (shared across ALL games)..." -ForegroundColor Cyan
     if (!$NoCacheCopy) {
-        $r3Cache   = Join-Path $LocalCache "rdna3_island.bin"
-        $r2Cache   = Join-Path $LocalCache "rdna2_shaders.bin"
-        $coreCache = Join-Path $LocalCache "fsr402_core.dll"
-        if ([IO.Path]::GetFullPath($r3Out) -ne [IO.Path]::GetFullPath($r3Cache)) { Copy-Item $r3Out $r3Cache -Force }
-        if ([IO.Path]::GetFullPath($r2Out) -ne [IO.Path]::GetFullPath($r2Cache)) { Copy-Item $r2Out $r2Cache -Force }
-        if ([IO.Path]::GetFullPath($OrigDllAbs) -ne [IO.Path]::GetFullPath($coreCache)) { Copy-Item $OrigDllAbs $coreCache -Force }
+        $r3Cache     = Join-Path $LocalCache "rdna3_island.bin"
+        $r2Cache     = Join-Path $LocalCache "rdna2_shaders.bin"
+        $r2Int8Cache = Join-Path $LocalCache "rdna2_int8_shaders.bin"
+        $coreCache   = Join-Path $LocalCache "fsr402_core.dll"
+        if ([IO.Path]::GetFullPath($r3Out) -ne [IO.Path]::GetFullPath($r3Cache))         { Copy-Item $r3Out $r3Cache -Force }
+        if ([IO.Path]::GetFullPath($r2Out) -ne [IO.Path]::GetFullPath($r2Cache))         { Copy-Item $r2Out $r2Cache -Force }
+        if ([IO.Path]::GetFullPath($r2Int8Out) -ne [IO.Path]::GetFullPath($r2Int8Cache)) { Copy-Item $r2Int8Out $r2Int8Cache -Force }
+        if ([IO.Path]::GetFullPath($OrigDllAbs) -ne [IO.Path]::GetFullPath($coreCache))  { Copy-Item $OrigDllAbs $coreCache -Force }
         Set-Content (Join-Path $LocalCache "shader_pack_ver.txt") "v1.5.2" -NoNewline
     }
     Write-Host "SUCCESS! Local shader packs & global FSR 4.0.2 core ready:" -ForegroundColor Green
     Write-Host "  - $r3Out" -ForegroundColor Green
     Write-Host "  - $r2Out" -ForegroundColor Green
+    Write-Host "  - $r2Int8Out (Experimental RDNA 2 INT8 DP4A lossy mode: RDNA2Int8=1)" -ForegroundColor Green
     if (!$NoCacheCopy) {
         Write-Host "  - $(Join-Path $LocalCache 'fsr402_core.dll') (enables FSR 4.0.1/3.1.x & single-DLL games!)" -ForegroundColor Green
     }

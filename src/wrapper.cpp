@@ -14,6 +14,7 @@
 #include <algorithm>
 
 #include "rdna3_opt_shaders.h"
+#include "rdna2_int8_layout.h"
 #include "mfg_swapchain.h"
 
 // Native Windows RtlDecompressBufferEx (built into ntdll.dll) for local user-generated shader packs
@@ -35,6 +36,11 @@ static std::vector<uint8_t> g_r2DecompBuf;
 static std::unordered_map<int, ShaderSlice> g_r2Shaders;
 static bool g_r2Loaded = false;
 
+static std::vector<uint8_t> g_r2Int8DecompBuf;
+static std::unordered_map<int, ShaderSlice> g_r2Int8Shaders;
+static bool g_r2Int8Loaded = false;
+static bool g_rdna2Int8Active = false;
+
 static bool g_isFsr402Core = false;
 
 static size_t getModuleImageSize(HMODULE mod) {
@@ -49,6 +55,7 @@ static size_t getModuleImageSize(HMODULE mod) {
 
 static bool loadR3IslandPack();
 static bool loadR2ShaderPack();
+static bool loadR2Int8ShaderPack();
 
 // Official FFX API C types
 typedef uint32_t ffxReturnCode_t;
@@ -99,6 +106,10 @@ static constexpr uint64_t INIT_FP8_END       = 10647680ULL;
 static constexpr uint64_t INIT_FP8_LEN       = INIT_FP8_END - INIT_FP8_START; // 262,016 B
 static constexpr uint64_t EXTRA_INIT_SIZE    = 524288ULL;   // +512 KB (>= 2 * 262,016 B)
 static constexpr uint64_t NEW_INIT_SIZE      = ORIG_INIT_SIZE + EXTRA_INIT_SIZE; // 11,181,440 B
+
+static inline uint64_t activeInitSize() {
+    return g_rdna2Int8Active ? (uint64_t)rdna2_int8::getTotalInitSize() : NEW_INIT_SIZE;
+}
 
 // Logging helper (dual log: DLL directory + %LOCALAPPDATA%\RDNA3-MLFG\last_run.log on C:)
 static FILE* g_log = nullptr;
@@ -216,6 +227,7 @@ static const char* kExpectedOrigSha256 = "E6843252F58B0341A0D80F6A20BC0D840643EE
 // Runtime configuration (loaded from rdna3_mlfg.ini next to DLL, overridable via env vars)
 static bool g_cfgDisableLog       = false;
 static bool g_cfgForceRdna2       = false;
+static bool g_cfgRdna2Int8        = false;
 static bool g_cfgForceSync        = false;
 static bool g_cfgAllowAbove4K     = false;
 static bool g_cfgEnablePacingStats = false;
@@ -471,6 +483,7 @@ static void ensureLoaded() {
         g_dllDir = dir;
         g_cfgDisableLog        = readBoolEnvOrIni("MLFG_DISABLE_LOG",   iniPath.c_str(), "DisableLog",        false);
         g_cfgForceRdna2        = readBoolEnvOrIni("MLFG_FORCE_RDNA2",   iniPath.c_str(), "ForceRDNA2",        false);
+        g_cfgRdna2Int8         = readBoolEnvOrIni("MLFG_RDNA2_INT8",    iniPath.c_str(), "RDNA2Int8",         false);
         g_cfgForceSync         = readBoolEnvOrIni("MLFG_FORCE_SYNC",    iniPath.c_str(), "ForceSyncPacing",   false);
         g_cfgAllowAbove4K      = readBoolEnvOrIni("MLFG_ALLOW_ABOVE_4K", iniPath.c_str(), "AllowAbove4K",     false);
         g_cfgEnablePacingStats = readBoolEnvOrIni("MLFG_PACING_STATS",  iniPath.c_str(), "EnablePacingStats", false);
@@ -545,9 +558,9 @@ static void ensureLoaded() {
             kBanner, g_monolithicMode ? "MONOLITHIC(amd_fidelityfx_dx12)" : "MODULAR(framegeneration)",
             selfFileName.c_str(), (unsigned long)GetCurrentProcessId(), exePath, dir.c_str(), (unsigned long long)NEW_SCRATCH_SIZE);
         mfg::initEngine(logMsg, iniPath, initOverlayCfg, dir, g_localDir, exePath, "1.5.3", g_cfgTelemetry, g_cfgGpuTimestamps);
-        logMsg("[RDNA-MLFG] Config: FrameGenMultiplier=%dx AutoVrrCap=%d ForceSyncPacing=%d TargetBaseFps=%d EnablePacingStats=%d DebugPacingLines=%d ForceRDNA2=%d AllowAbove4K=%d DisableLog=%d GpuTimestamps=%d Telemetry=%d (ini=%s)\n",
+        logMsg("[RDNA-MLFG] Config: FrameGenMultiplier=%dx AutoVrrCap=%d ForceSyncPacing=%d TargetBaseFps=%d EnablePacingStats=%d DebugPacingLines=%d ForceRDNA2=%d RDNA2Int8=%d AllowAbove4K=%d DisableLog=%d GpuTimestamps=%d Telemetry=%d (ini=%s)\n",
             g_cfgFrameGenMultiplier, (int)g_cfgAutoVrrCap, (int)g_cfgForceSync, g_cfgTargetBaseFps, (int)g_cfgEnablePacingStats, (int)g_cfgDebugPacingLines,
-            (int)g_cfgForceRdna2, (int)g_cfgAllowAbove4K, (int)g_cfgDisableLog, (int)g_cfgGpuTimestamps, (int)g_cfgTelemetry, iniPath.c_str());
+            (int)g_cfgForceRdna2, (int)g_cfgRdna2Int8, (int)g_cfgAllowAbove4K, (int)g_cfgDisableLog, (int)g_cfgGpuTimestamps, (int)g_cfgTelemetry, iniPath.c_str());
 
         // In Monolithic mode (amd_fidelityfx_dx12.dll), load the game's original monolithic DLL for Upscaler & non-FG effects
         if (g_monolithicMode) {
@@ -778,6 +791,12 @@ static bool loadR2ShaderPack() {
     return loadExternalShaderPack("rdna2_shaders.bin", 0x48533252u, "RDNA2 Pure-SM6.6 shader pack", g_r2DecompBuf, g_r2Shaders);
 }
 
+static bool loadR2Int8ShaderPack() {
+    if (g_r2Int8Loaded) return !g_r2Int8Shaders.empty();
+    g_r2Int8Loaded = true;
+    return loadExternalShaderPack("rdna2_int8_shaders.bin", 0x38493252u, "RDNA2 INT8-DP4A shader pack (Experimental Lossy)", g_r2Int8DecompBuf, g_r2Int8Shaders);
+}
+
 struct ContextState {
     ID3D12Resource* initDef = nullptr;
     ID3D12Resource* initUp  = nullptr;
@@ -829,15 +848,17 @@ static HRESULT STDMETHODCALLTYPE hook_CreateComputePSO(ID3D12Device* dev, const 
             return g_origCreateComputePSO(dev, desc, riid, pp);
         }
         if (g_gpuPath == GpuPath::RDNA2_SWM) {
-            auto it = g_r2Shaders.find(pn);
-            if (it != g_r2Shaders.end()) {
+            const auto& r2Map = g_rdna2Int8Active ? g_r2Int8Shaders : g_r2Shaders;
+            auto it = r2Map.find(pn);
+            if (it != r2Map.end()) {
                 D3D12_COMPUTE_PIPELINE_STATE_DESC mod = *desc;
                 mod.CS.pShaderBytecode = it->second.data;
                 mod.CS.BytecodeLength  = it->second.size;
                 HRESULT hr = g_origCreateComputePSO(dev, &mod, riid, pp);
                 g_replacedPsoCount++;
                 if (FAILED(hr)) {
-                    logMsg("[RDNA-MLFG] ERROR: RDNA2 PSO mlfi_4k_pass%d FAILED hr=0x%08lX\n", pn, hr);
+                    logMsg("[RDNA-MLFG] ERROR: RDNA2%s PSO mlfi_4k_pass%d FAILED hr=0x%08lX\n",
+                        g_rdna2Int8Active ? "-INT8" : "", pn, hr);
                 }
                 return hr;
             }
@@ -901,18 +922,19 @@ static HRESULT STDMETHODCALLTYPE hook_CreateCommittedResource(
             return hr;
         }
         if (rd->Width == ORIG_INIT_SIZE) {
+            const uint64_t targetInitSize = activeInitSize();
             D3D12_RESOURCE_DESC mod = *rd;
-            mod.Width = NEW_INIT_SIZE;
+            mod.Width = targetInitSize;
             HRESULT hr = g_origCreateCommittedResource(dev, hp, fl, &mod, st, cv, riid, pp);
             if (SUCCEEDED(hr) && pp && *pp) {
                 if (hp->Type == D3D12_HEAP_TYPE_DEFAULT) {
                     g_lastInitDefRes = (ID3D12Resource*)(*pp);
                     logMsg("[RDNA-MLFG] Expanded InitializerBuffer DEFAULT %p: %llu -> %llu B\n",
-                        g_lastInitDefRes, (unsigned long long)ORIG_INIT_SIZE, (unsigned long long)NEW_INIT_SIZE);
+                        g_lastInitDefRes, (unsigned long long)ORIG_INIT_SIZE, (unsigned long long)targetInitSize);
                 } else if (hp->Type == D3D12_HEAP_TYPE_UPLOAD) {
                     g_lastInitUpRes = (ID3D12Resource*)(*pp);
                     logMsg("[RDNA-MLFG] Expanded InitializerBuffer UPLOAD  %p: %llu -> %llu B\n",
-                        g_lastInitUpRes, (unsigned long long)ORIG_INIT_SIZE, (unsigned long long)NEW_INIT_SIZE);
+                        g_lastInitUpRes, (unsigned long long)ORIG_INIT_SIZE, (unsigned long long)targetInitSize);
                 }
             }
             return hr;
@@ -933,7 +955,7 @@ static void STDMETHODCALLTYPE hook_CreateSRV(
         }
         if (res == g_lastInitDefRes && desc->Buffer.NumElements == (UINT)(ORIG_INIT_SIZE / 4)) {
             D3D12_SHADER_RESOURCE_VIEW_DESC mod = *desc;
-            mod.Buffer.NumElements = (UINT)(NEW_INIT_SIZE / 4);
+            mod.Buffer.NumElements = (UINT)(activeInitSize() / 4);
             g_origCreateSRV(dev, res, &mod, h);
             return;
         }
@@ -967,9 +989,10 @@ static void STDMETHODCALLTYPE hook_CopyBufferRegion(
 {
     if (cl == g_activeCopyCl.load(std::memory_order_acquire) &&
         dst == g_activeCopyDst && src == g_activeCopySrc && dstOff == 0 && srcOff == 0 && numBytes == ORIG_INIT_SIZE) {
+        const uint64_t targetInitSize = activeInitSize();
         logMsg("[RDNA-MLFG] Expanded CopyBufferRegion InitializerBuffer: %llu -> %llu B\n",
-            (unsigned long long)numBytes, (unsigned long long)NEW_INIT_SIZE);
-        numBytes = NEW_INIT_SIZE;
+            (unsigned long long)numBytes, (unsigned long long)targetInitSize);
+        numBytes = targetInitSize;
         g_didExpandCopy = true;
     }
     g_origCopyBufferRegion(cl, dst, dstOff, src, srcOff, numBytes);
@@ -1301,8 +1324,17 @@ ffxReturnCode_t ffxCreateContext(ffxContext* context, ffxApiHeader* desc, const 
         return 4; // FFX_API_RETURN_NO_PROVIDER
     }
 
+    g_rdna2Int8Active = false;
     if (g_gpuPath == GpuPath::RDNA2_SWM) {
-        if (!loadR2ShaderPack()) {
+        if (g_cfgRdna2Int8) {
+            if (loadR2Int8ShaderPack()) {
+                g_rdna2Int8Active = true;
+                logMsg("[RDNA-MLFG] Experimental RDNA 2 INT8 DP4A (lossy) mode ACTIVE (RDNA2Int8=1)\n");
+            } else {
+                logMsg("[RDNA-MLFG] WARNING: RDNA2Int8=1 requested but 'rdna2_int8_shaders.bin' not found; falling back to lossless FP16 'rdna2_shaders.bin'. Re-run setup_shaders.bat to build INT8 shaders.\n");
+            }
+        }
+        if (!g_rdna2Int8Active && !loadR2ShaderPack()) {
             logMsg("[RDNA-MLFG] ERROR: RDNA 2 GPU detected but local 'rdna2_shaders.bin' not found; declining MLFG 4.0.2 (fallback to FSR 3.1.6)\n");
             return 4; // FFX_API_RETURN_NO_PROVIDER -> graceful fallback to FSR 3.1.6!
         }
@@ -1360,7 +1392,9 @@ ffxReturnCode_t ffxCreateContext(ffxContext* context, ffxApiHeader* desc, const 
     }
     VirtualProtect(vt, 32 * sizeof(void*), oldP, &oldP);
 
-    const char* pathLabel = (g_gpuPath == GpuPath::RDNA4_NATIVE) ? "RDNA4 native FP8" : (g_gpuPath == GpuPath::RDNA3_FP16 ? "RDNA3 FP16" : "RDNA2 SW-WMMA");
+    const char* pathLabel = (g_gpuPath == GpuPath::RDNA4_NATIVE) ? "RDNA4 native FP8" :
+                            (g_gpuPath == GpuPath::RDNA3_FP16   ? "RDNA3 FP16" :
+                            (g_rdna2Int8Active                  ? "RDNA2 INT8-DP4A" : "RDNA2 SW-WMMA"));
     if (rc == 0) mfg::setTeleBackendPath(pathLabel, g_backendFallbackReason.c_str());
     mfg::onTeleDeviceBound(dev);
     logMsg("[RDNA-MLFG] ffxCreateContext rc=%u ctx=%p path=%s replacedPSOs=%d initDef=%p initUp=%p\n",
@@ -1368,6 +1402,7 @@ ffxReturnCode_t ffxCreateContext(ffxContext* context, ffxApiHeader* desc, const 
         g_replacedPsoCount, g_lastInitDefRes, g_lastInitUpRes);
 
     // Pre-unpack 262,016 B of FP8 E4M3FN weights -> 524,032 B of IEEE FP16 at offset 10,657,152 in upload buffer!
+    // If experimental RDNA2Int8=1 is active, also quantize all INT8 DP4A weight+scale tensors into [INT8_ARENA_BASE..).
     if (rc == 0 && context && *context && g_lastInitUpRes && g_lastInitDefRes) {
         uint8_t* ptr = nullptr;
         HRESULT hr = g_lastInitUpRes->Map(0, nullptr, (void**)&ptr);
@@ -1377,8 +1412,18 @@ ffxReturnCode_t ffxCreateContext(ffxContext* context, ffxApiHeader* desc, const 
             for (uint64_t i = 0; i < INIT_FP8_LEN; i++) {
                 dstFp16[i] = g_fp8Lut[srcFp8[i]];
             }
-            // Zero any trailing padding bytes
+            // Zero any trailing padding bytes in FP16 tail
             memset((uint8_t*)(dstFp16 + INIT_FP8_LEN), 0, (size_t)(EXTRA_INIT_SIZE - INIT_FP8_LEN * 2));
+            if (g_rdna2Int8Active) {
+                LARGE_INTEGER q0{}, q1{};
+                QueryPerformanceCounter(&q0);
+                rdna2_int8::quantizeAllWeights(ptr);
+                QueryPerformanceCounter(&q1);
+                double qMs = (g_qpcFreq.QuadPart > 0) ? (1000.0 * double(q1.QuadPart - q0.QuadPart) / double(g_qpcFreq.QuadPart)) : 0.0;
+                logMsg("[RDNA-MLFG] Quantized RDNA2 INT8 DP4A weight+scale arena at +%u..%u (%u B) in %.2f ms\n",
+                    rdna2_int8::INT8_ARENA_BASE, rdna2_int8::getTotalInitSize(),
+                    rdna2_int8::getTotalInitSize() - rdna2_int8::INT8_ARENA_BASE, qMs);
+            }
             g_lastInitUpRes->Unmap(0, nullptr);
             logMsg("[RDNA-MLFG] Unpacked %llu FP8 E4M3FN weights -> %llu B FP16 at InitializerBuffer+%llu\n",
                 (unsigned long long)INIT_FP8_LEN, (unsigned long long)(INIT_FP8_LEN * 2), (unsigned long long)ORIG_INIT_SIZE);
