@@ -90,8 +90,10 @@ RDNA 4 *(untested on hardware)* and RDNA 3/3.5 always run in **`NATIVE`** hardwa
 | Profile (`RDNA2Int8`) | Backend | OutRGB PSNR vs. `NATIVE` (`v1.5.4` Stable, 1440p) | RX 6800 1440p — `2×` MLFG GPU (`v1.5.4-preview` v1) | RX 6800 1440p — `DFG AUTO` @ 240 Hz (`v1.5.4-preview` v1) |
 | :--- | :--- | :---: | :---: | :---: |
 | **`NATIVE`** (`0`, Default) | FP16 SW-WMMA (`0` INT8 / `93` FP16) | Reference (`49.3 dB` SDR vs RDNA 3 HW) | `7.17 ms` (`150.0` avg / `84.7` 1% Low) | `211.2 FPS` (`107.9` 1% Low · `0.34 ms` jitter · `6.96 ms` MLFG) |
-| **`BALANCED`** (`1`) | Dynamic INT8 (`19` Dyn INT8 / `74` FP16) | `41.3 dB` SDR · `42.2 dB` Night · `39.1 dB` HDR · `21.0 dB` FastMotion | **`5.76 ms` (`-19.7%`, `1.24×`)** (`150.3` avg / `85.5` 1% Low) | **`219.2 FPS`** (**`137.6` 1% Low `+27.5%`** · **`0.30 ms`** jitter · `5.80 ms` MLFG) |
+| **`BALANCED`** (`1`, **Recommended**) | Dynamic INT8 (`19` Dyn INT8 / `74` FP16) | `41.3 dB` SDR · `42.2 dB` Night · `39.1 dB` HDR · `21.0 dB` FastMotion | **`5.76 ms` (`-19.7%`, `1.24×`)** (`150.3` avg / `85.5` 1% Low) | **`219.2 FPS`** (**`137.6` 1% Low `+27.5%`** · **`0.30 ms`** jitter · `5.80 ms` MLFG) |
 | **`FAST`** (`2`) | Hybrid INT8 (`49` Static + `6` Dyn / `35` FP16 / `3` no-op) | `30.1 dB` SDR · `33.2 dB` Night · `33.8 dB` HDR · `16.5 dB` FastMotion | **`4.40 ms` (`-38.6%`, `1.63×`)** (`156.2` avg / `88.1` 1% Low) | **`218.3 FPS`** (`127.7` 1% Low · `0.35 ms` jitter · `4.90 ms` MLFG; `4.50–4.56 ms` @ `4×`) |
+
+**Recommended RDNA 2 profile:** Start with **`BALANCED`** for the best everyday quality/speed sweet spot (near-native `39–42 dB` quality, `-20%` MLFG cost, highest `1% Low`, and lowest `0.30 ms` jitter). Switch to **`FAST`** for maximum GPU headroom (`-39%` cost, `1.63×` faster) on high-Hz (`180–240 Hz`), `4×–6×` modes, or RX 6600–6700 XT GPUs; keep **`NATIVE`** for exact FP16 reference fidelity.
 
 > [!NOTE]
 > - **Test Version Note (`v1.5.4-preview`):** The 3-profile RX 6800 measurements above (*Cyberpunk 2077*, `2560×1440 @ 240 Hz`, FSR 4 Balanced, `RT=OFF`, `Async=ON`, `Anti-Lag 2=0x0C`, `160,877` total presents, `0` errors) were recorded on the **first preview build (`v1.5.4-preview`)**.

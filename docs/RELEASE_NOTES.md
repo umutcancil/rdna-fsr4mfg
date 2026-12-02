@@ -32,8 +32,8 @@
 ### 3. RDNA 2 (RX 6000) DP4A INT8 Profiles — `NATIVE` · `BALANCED` · `FAST`
 - **Three Opt-In RDNA 2 Profiles** (switchable in-game via the top-right `[Home]` button or `RDNA2Int8=0/1/2` in `rdna3_mlfg.ini`; default remains **`NATIVE`** FP16):
   - **`NATIVE` (`RDNA2Int8=0`, Default):** Deterministic FP16 SW-WMMA (`0` INT8 / `93` FP16 passes), including rewritten 8ch `pass154` (`-21.7%` GPU time) and 32-wide `pass61/90/145`.
-  - **`BALANCED` (`RDNA2Int8=1`):** Dynamic INT8 DP4A (`19` dynamic INT8 / `74` FP16 passes). Measured vs `NATIVE`: `41.28 dB` SDR, `42.15 dB` Night, `39.05 dB` HDR 1000-nit, `21.04 dB` FastMotion OutRGB.
-  - **`FAST` (`RDNA2Int8=2`):** Hybrid Static + Dynamic INT8 DP4A (`49` static + `6` dynamic INT8 / `35` FP16 / `3` no-op odd passes). Keeps `pass22/24`, `FN48-down`, `pass166` in FP16 and `FN64` + `pass186` in Dynamic INT8 to prevent HDR/FastMotion clipping (`+18.18 dB` HDR Softmax, `+5.41 dB` FastMotion OutRGB, `0` Night NaNs).
+  - **`BALANCED` (`RDNA2Int8=1`, Recommended):** Dynamic INT8 DP4A (`19` dynamic INT8 / `74` FP16 passes). Best everyday quality/speed sweet spot — measured vs `NATIVE`: `41.28 dB` SDR, `42.15 dB` Night, `39.05 dB` HDR 1000-nit, `21.04 dB` FastMotion OutRGB, with `-19.7%` MLFG cost and the highest `1% Low` / lowest `0.30 ms` jitter on RX 6800.
+  - **`FAST` (`RDNA2Int8=2`):** Hybrid Static + Dynamic INT8 DP4A (`49` static + `6` dynamic INT8 / `35` FP16 / `3` no-op odd passes). Best for maximum GPU headroom (`-38.6%` / `1.63×` faster) on high-Hz (`180–240 Hz`), `4×–6×`, or RX 6600–6700 XT GPUs. Keeps `pass22/24`, `FN48-down`, `pass166` in FP16 and `FN64` + `pass186` in Dynamic INT8 to prevent HDR/FastMotion clipping (`+18.18 dB` HDR Softmax, `+5.41 dB` FastMotion OutRGB, `0` Night NaNs).
 - **RX 6800 1440p Measurements (Cyberpunk 2077, `2560×1440 @ 240 Hz`, FSR 4 Balanced, `Async=ON`, `Anti-Lag 2=0x0C`):**
   - **3-Profile Comparison (`v1.5.4-preview` first preview, `160,877` presents, `0` errors):**
     - **`NATIVE` (`0`):** `7.17 ms` MLFG (`2×`, `150.0` avg / `84.7` 1% Low) · `DFG AUTO`: `211.2 FPS` (`107.9` 1% Low · `0.34 ms` jitter · `6.96 ms` MLFG).
