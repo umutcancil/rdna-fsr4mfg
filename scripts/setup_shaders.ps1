@@ -294,7 +294,8 @@ $IslandDir  = Join-Path $WorkDir "island"
 $R2RawDir   = Join-Path $WorkDir "rdna2_raw"
 $R2Dir      = Join-Path $WorkDir "rdna2"
 $R2Int8Dir  = Join-Path $WorkDir "rdna2_int8"
-foreach ($d in @($All4kDir, $All4kLlDir, $IslandDir, $R2RawDir, $R2Dir, $R2Int8Dir)) {
+$R2Int8SDir = Join-Path $WorkDir "rdna2_int8_static"
+foreach ($d in @($All4kDir, $All4kLlDir, $IslandDir, $R2RawDir, $R2Dir, $R2Int8Dir, $R2Int8SDir)) {
     New-Item -ItemType Directory -Path $d -Force | Out-Null
 }
 
@@ -428,22 +429,41 @@ try {
     $r2Int8Out = Join-Path $TargetDir "rdna2_int8_shaders.bin"
     Invoke-Checked (Join-Path $ToolsDir "pack_rdna2.exe") @($R2Int8Dir, $IslandDir, $r2Int8Out, "--int8")
 
+    Write-Host "[3c/4] Building experimental RDNA 2 INT8-STATIC (aggressive PTQ) shader pack..." -ForegroundColor Cyan
+    Copy-Item (Join-Path $R2Dir "*.dxbc") $R2Int8SDir -Force
+    Invoke-Checked (Join-Path $ToolsDir "gen_rdna2_conv.exe")       @($R2Int8SDir, "--int8-static")
+    Invoke-Checked (Join-Path $ToolsDir "gen_rdna2_fasternet.exe")  @($R2Int8SDir, "--int8-static")
+    $r2Int8STasks = foreach ($pn in $r2Int8Passes) {
+        [pscustomobject]@{
+            Label   = "rdna2-int8-static pass$pn"
+            Args    = "-T cs_6_6 -E mlfi_4k_pass$pn -enable-16bit-types -O3 -Fo `"$(Join-Path $R2Int8SDir "mlfi_4k_pass${pn}_rdna2.dxbc")`" `"$(Join-Path $R2Int8SDir "mlfi_4k_pass${pn}_rdna2.hlsl")`""
+            OutFile = $null
+        }
+    }
+    Invoke-DxcBatch $r2Int8STasks $Jobs
+
+    $r2Int8SOut = Join-Path $TargetDir "rdna2_int8_static_shaders.bin"
+    Invoke-Checked (Join-Path $ToolsDir "pack_rdna2.exe") @($R2Int8SDir, $IslandDir, $r2Int8SOut, "--int8-static")
+
     Write-Host "[4/4] Caching shader packs & FSR 4.0.2 core DLL in $LocalCache (shared across ALL games)..." -ForegroundColor Cyan
     if (!$NoCacheCopy) {
-        $r3Cache     = Join-Path $LocalCache "rdna3_island.bin"
-        $r2Cache     = Join-Path $LocalCache "rdna2_shaders.bin"
-        $r2Int8Cache = Join-Path $LocalCache "rdna2_int8_shaders.bin"
-        $coreCache   = Join-Path $LocalCache "fsr402_core.dll"
-        if ([IO.Path]::GetFullPath($r3Out) -ne [IO.Path]::GetFullPath($r3Cache))         { Copy-Item $r3Out $r3Cache -Force }
-        if ([IO.Path]::GetFullPath($r2Out) -ne [IO.Path]::GetFullPath($r2Cache))         { Copy-Item $r2Out $r2Cache -Force }
-        if ([IO.Path]::GetFullPath($r2Int8Out) -ne [IO.Path]::GetFullPath($r2Int8Cache)) { Copy-Item $r2Int8Out $r2Int8Cache -Force }
-        if ([IO.Path]::GetFullPath($OrigDllAbs) -ne [IO.Path]::GetFullPath($coreCache))  { Copy-Item $OrigDllAbs $coreCache -Force }
-        Set-Content (Join-Path $LocalCache "shader_pack_ver.txt") "v1.5.2" -NoNewline
+        $r3Cache      = Join-Path $LocalCache "rdna3_island.bin"
+        $r2Cache      = Join-Path $LocalCache "rdna2_shaders.bin"
+        $r2Int8Cache  = Join-Path $LocalCache "rdna2_int8_shaders.bin"
+        $r2Int8SCache = Join-Path $LocalCache "rdna2_int8_static_shaders.bin"
+        $coreCache    = Join-Path $LocalCache "fsr402_core.dll"
+        if ([IO.Path]::GetFullPath($r3Out) -ne [IO.Path]::GetFullPath($r3Cache))            { Copy-Item $r3Out $r3Cache -Force }
+        if ([IO.Path]::GetFullPath($r2Out) -ne [IO.Path]::GetFullPath($r2Cache))            { Copy-Item $r2Out $r2Cache -Force }
+        if ([IO.Path]::GetFullPath($r2Int8Out) -ne [IO.Path]::GetFullPath($r2Int8Cache))    { Copy-Item $r2Int8Out $r2Int8Cache -Force }
+        if ([IO.Path]::GetFullPath($r2Int8SOut) -ne [IO.Path]::GetFullPath($r2Int8SCache))  { Copy-Item $r2Int8SOut $r2Int8SCache -Force }
+        if ([IO.Path]::GetFullPath($OrigDllAbs) -ne [IO.Path]::GetFullPath($coreCache))     { Copy-Item $OrigDllAbs $coreCache -Force }
+        Set-Content (Join-Path $LocalCache "shader_pack_ver.txt") "v1.5.4-int8" -NoNewline
     }
     Write-Host "SUCCESS! Local shader packs & global FSR 4.0.2 core ready:" -ForegroundColor Green
     Write-Host "  - $r3Out" -ForegroundColor Green
     Write-Host "  - $r2Out" -ForegroundColor Green
-    Write-Host "  - $r2Int8Out (Experimental RDNA 2 INT8 DP4A lossy mode: RDNA2Int8=1)" -ForegroundColor Green
+    Write-Host "  - $r2Int8Out (Experimental Safe Dynamic INT8 DP4A: RDNA2Int8=1)" -ForegroundColor Green
+    Write-Host "  - $r2Int8SOut (Experimental Aggressive Static INT8 DP4A: RDNA2Int8=2)" -ForegroundColor Green
     if (!$NoCacheCopy) {
         Write-Host "  - $(Join-Path $LocalCache 'fsr402_core.dll') (enables FSR 4.0.1/3.1.x & single-DLL games!)" -ForegroundColor Green
     }

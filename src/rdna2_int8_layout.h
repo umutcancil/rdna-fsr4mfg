@@ -1,9 +1,13 @@
 #pragma once
 // Shared RDNA 2 Experimental INT8 (DP4A / dot4add_i8packed) Weight + Scale Arena Layout.
-// Included by BOTH:
+// Supports TWO distinct opt-in profiles:
+//   - RDNA2Int8=1 (staticMode=false): Safe Dynamic INT8 DP4A (per-row/per-pixel dynamic scale, zero OOD clipping)
+//   - RDNA2Int8=2 (staticMode=true) : Aggressive Static INT8 DP4A v6 (calibrated per-tensor static scales folded
+//                                     into per-OC weight scales -> pure int32 inner loops, ~24 VGPRs, 0 extra barriers)
+// Included by:
 //   - src/wrapper.cpp (CPU FP16 -> INT8 per-row quantization inside ffxCreateContext)
-//   - tools/gen_rdna2_fasternet.cpp --int8 (HLSL generator)
-//   - tools/gen_rdna2_conv.cpp --int8 (HLSL generator)
+//   - tools/gen_rdna2_fasternet.cpp (--int8 / --int8-static)
+//   - tools/gen_rdna2_conv.cpp (--int8 / --int8-static)
 // Guarantees 100% bit-exact offset agreement between CPU quantization and GPU shaders.
 
 #include <cstdint>
@@ -21,6 +25,19 @@ static constexpr uint32_t EXTRA_FP16_SIZE     = 524288u;
 static constexpr uint32_t BASE_NEW_INIT_SIZE  = ORIG_INIT_SIZE + EXTRA_FP16_SIZE; // 11,181,440 B
 static constexpr uint32_t INT8_ARENA_BASE     = 11181568u; // 256-byte aligned right after FP16 island
 
+// Static per-tensor activation ranges (calibrated strictly on Scene 0 Normal SDR;
+// clamping to [-127, +127] ensures safe saturation with zero wraparound on OOD inputs).
+static constexpr float K_SCALE_RES128   =  4.0f;
+static constexpr float K_SCALE_RES96    = 16.0f;
+static constexpr float K_SCALE_RES48    = 12.0f;
+static constexpr float K_SCALE_P154_IN  = 32.0f;
+static constexpr float K_SCALE_P154_OUT = 32.0f;
+static constexpr float K_SCALE_FN48     = 48.0f;
+static constexpr float K_SCALE_FN48_H   = 48.0f;
+static constexpr float K_SCALE_FN64     = 48.0f;
+static constexpr float K_SCALE_FN64_H   = 48.0f;
+static constexpr float K_SCALE_PLANAR   =  8.0f;
+
 static constexpr uint32_t initFp16Off(uint32_t origOff) {
     return FP16_ISLAND_START + 2u * (origOff - FP16_ISLAND_ORIG);
 }
@@ -33,12 +50,13 @@ enum TensorKind : uint32_t {
 
 struct TensorSpec {
     int        passId;
-    int        stage;        // 0 for conv passes, 1..4 for FasterNet stages
+    int        stage;         // 0 for conv passes, 1..4 for FasterNet stages
     TensorKind kind;
     uint32_t   srcFp16Off;
     uint32_t   numGroups;     // number of 16-row scale groups (each scale group = 64 B FP32 scales)
     uint32_t   tilesPerGroup; // number of 16x16 tiles per scale group (each INT8 tile = 256 B)
     uint32_t   numOc;         // used by KIND_UPSAMPLE_2x2 (numGroups == numOc * 4, tilesPerGroup == numIc)
+    float      foldedActScale;// 1.0f for dynamic mode; staticRange/127.0f folded into weight scale for static mode
 };
 
 struct TensorLayout {
@@ -49,9 +67,13 @@ struct TensorLayout {
     uint32_t   scaleBytes;
 };
 
-static inline std::vector<TensorSpec> buildTensorSpecs() {
+static inline std::vector<TensorSpec> buildTensorSpecs(bool staticMode = false) {
     std::vector<TensorSpec> v;
     v.reserve(128);
+
+    auto sAct = [&](float range) -> float {
+        return staticMode ? (range / 127.0f) : 1.0f;
+    };
 
     // 1. FasterNet 48 (8 passes)
     static const struct { int id; uint32_t w0; } kFn48[] = {
@@ -59,9 +81,13 @@ static inline std::vector<TensorSpec> buildTensorSpecs() {
         {178, 10592384u}, {180, 10604672u}, {182, 10616960u}, {184, 10629248u},
     };
     for (const auto& p : kFn48) {
-        v.push_back({p.id, 1, KIND_TILED_16x16, initFp16Off(p.w0),          3u, 3u, 1u}); // 3x3 partial (dy=0..2, dx=0..2)
-        v.push_back({p.id, 2, KIND_TILED_16x16, initFp16Off(p.w0 + 2432u),  6u, 3u, 6u}); // PW1 48->96
-        v.push_back({p.id, 3, KIND_TILED_16x16, initFp16Off(p.w0 + 7424u),  3u, 6u, 3u}); // PW2 96->48
+        if (staticMode) {
+            v.push_back({p.id, 1, KIND_TILED_16x16, initFp16Off(p.w0),          1u, 9u, 1u, sAct(K_SCALE_FN48)});
+        } else {
+            v.push_back({p.id, 1, KIND_TILED_16x16, initFp16Off(p.w0),          3u, 3u, 1u, 1.0f});
+        }
+        v.push_back({p.id, 2, KIND_TILED_16x16, initFp16Off(p.w0 + 2432u),  6u, 3u, 6u, sAct(K_SCALE_FN48)});
+        v.push_back({p.id, 3, KIND_TILED_16x16, initFp16Off(p.w0 + 7424u),  3u, 6u, 3u, sAct(K_SCALE_FN48_H)});
     }
 
     // 2. FasterNet 64 (5 passes: 168, 170, 172, 174, 176)
@@ -70,44 +96,48 @@ static inline std::vector<TensorSpec> buildTensorSpecs() {
         {176, 10553344u},
     };
     for (const auto& p : kFn64) {
-        v.push_back({p.id, 1, KIND_TILED_16x16, initFp16Off(p.w0),          12u, 3u, 4u}); // 3x3 partial (z=0..3, dy=0..2, dx=0..2)
-        v.push_back({p.id, 2, KIND_TILED_16x16, initFp16Off(p.w0 + 9344u),   8u, 4u, 8u}); // PW1 64->128
-        v.push_back({p.id, 3, KIND_TILED_16x16, initFp16Off(p.w0 + 18048u),  4u, 8u, 4u}); // PW2 128->64
+        if (staticMode) {
+            v.push_back({p.id, 1, KIND_TILED_16x16, initFp16Off(p.w0),          2u, 18u, 2u, sAct(K_SCALE_FN64)});
+        } else {
+            v.push_back({p.id, 1, KIND_TILED_16x16, initFp16Off(p.w0),         12u,  3u, 4u, 1.0f});
+        }
+        v.push_back({p.id, 2, KIND_TILED_16x16, initFp16Off(p.w0 + 9344u),   8u, 4u, 8u, sAct(K_SCALE_FN64)});
+        v.push_back({p.id, 3, KIND_TILED_16x16, initFp16Off(p.w0 + 18048u),  4u, 8u, 4u, sAct(K_SCALE_FN64_H)});
     }
     // pass176 Stage 4 (2x2 upsample 64->48)
-    v.push_back({176, 4, KIND_PASS176_STAGE4, initFp16Off(10579840u), 12u, 4u, 3u});
+    v.push_back({176, 4, KIND_PASS176_STAGE4, initFp16Off(10579840u), 12u, 4u, 3u, sAct(K_SCALE_FN64)});
 
     // 3. Conv / ResBlocks / Upsample / Stride-2 (all 44 passes except pass188 Softmax)
     // Standalone passes
-    v.push_back({ 22, 0, KIND_TILED_16x16, 116096u,                6u * 6u * 3u, 3u,  6u}); // 96->96 3x3
-    v.push_back({ 24, 0, KIND_TILED_16x16, 282368u,               12u * 6u,      4u, 12u}); // 96->192 2x2 s2
-    v.push_back({115, 0, KIND_TILED_16x16, 9964672u,               2u * 2u,      4u,  2u}); // 32->32 2x2 s2
-    v.push_back({154, 0, KIND_TILED_16x16, 10354560u,              2u * 2u * 3u, 3u,  2u}); // 32->32 3x3
-    v.push_back({156, 0, KIND_TILED_16x16, 10373120u,              3u * 2u,      4u,  3u}); // 32->48 2x2 s2
-    v.push_back({166, 0, KIND_TILED_16x16, initFp16Off(10434816u), 4u * 3u,      4u,  4u}); // 48->64 2x2 s2
-    v.push_back({186, 0, KIND_UPSAMPLE_2x2, initFp16Off(10641536u), 2u * 4u,     3u,  2u}); // 48->32 2x2 up
+    v.push_back({ 22, 0, KIND_TILED_16x16, 116096u,                staticMode ? 6u  : (6u * 6u * 3u), staticMode ? 54u : 3u,  6u, sAct(K_SCALE_PLANAR)});
+    v.push_back({ 24, 0, KIND_TILED_16x16, 282368u,                staticMode ? 12u : (12u * 6u),     staticMode ? 24u : 4u, 12u, sAct(K_SCALE_PLANAR)});
+    v.push_back({115, 0, KIND_TILED_16x16, 9964672u,               staticMode ? 2u  : (2u * 2u),      staticMode ?  8u : 4u,  2u, sAct(K_SCALE_PLANAR)});
+    v.push_back({154, 0, KIND_TILED_16x16, 10354560u,              staticMode ? 2u  : (2u * 2u * 3u), staticMode ? 18u : 3u,  2u, sAct(K_SCALE_P154_IN)});
+    v.push_back({156, 0, KIND_TILED_16x16, 10373120u,              staticMode ? 3u  : (3u * 2u),      staticMode ?  8u : 4u,  3u, sAct(K_SCALE_P154_OUT)});
+    v.push_back({166, 0, KIND_TILED_16x16, initFp16Off(10434816u), staticMode ? 4u  : (4u * 3u),      staticMode ? 12u : 4u,  4u, sAct(K_SCALE_FN48)});
+    v.push_back({186, 0, KIND_UPSAMPLE_2x2, initFp16Off(10641536u), 2u * 4u,                          3u,                     2u, sAct(K_SCALE_FN48)});
 
     // kUpsample2x2 (50, 79, 108)
-    v.push_back({ 50, 0, KIND_UPSAMPLE_2x2, 5745152u,  6u * 4u, 12u, 6u});
-    v.push_back({ 79, 0, KIND_UPSAMPLE_2x2, 8425472u,  4u * 4u,  8u, 4u});
-    v.push_back({108, 0, KIND_UPSAMPLE_2x2, 9921280u,  3u * 4u,  6u, 3u});
+    v.push_back({ 50, 0, KIND_UPSAMPLE_2x2, 5745152u,  6u * 4u, 12u, 6u, sAct(K_SCALE_PLANAR)});
+    v.push_back({ 79, 0, KIND_UPSAMPLE_2x2, 8425472u,  4u * 4u,  8u, 4u, sAct(K_SCALE_RES128)});
+    v.push_back({108, 0, KIND_UPSAMPLE_2x2, 9921280u,  3u * 4u,  6u, 3u, sAct(K_SCALE_RES96)});
 
     // kConv32 (4, 6, 12, 14, 117)
     static const struct { int id; uint32_t w0; } kC32[] = {
         {4, 4224u}, {6, 22784u}, {12, 49792u}, {14, 68352u}, {117, 9972992u},
     };
     for (const auto& p : kC32) {
-        v.push_back({p.id, 0, KIND_TILED_16x16, p.w0, 2u * 2u * 3u, 3u, 2u});
+        v.push_back({p.id, 0, KIND_TILED_16x16, p.w0, staticMode ? 2u : (2u * 2u * 3u), staticMode ? 18u : 3u, 2u, sAct(K_SCALE_PLANAR)});
     }
 
     // kPlanar3x3 (59, 88)
-    v.push_back({59, 0, KIND_TILED_16x16, 5922048u, 4u * 4u * 3u, 3u, 4u});
-    v.push_back({88, 0, KIND_TILED_16x16, 8512128u, 3u * 3u * 3u, 3u, 3u});
+    v.push_back({59, 0, KIND_TILED_16x16, 5922048u, staticMode ? 4u : (4u * 4u * 3u), staticMode ? 36u : 3u, 4u, sAct(K_SCALE_PLANAR)});
+    v.push_back({88, 0, KIND_TILED_16x16, 8512128u, staticMode ? 3u : (3u * 3u * 3u), staticMode ? 27u : 3u, 3u, sAct(K_SCALE_PLANAR)});
 
     // kStride2 (57, 86, 119)
-    v.push_back({ 57, 0, KIND_TILED_16x16, 5905408u, 4u * 2u, 4u, 4u});
-    v.push_back({ 86, 0, KIND_TILED_16x16, 8499584u, 3u * 2u, 4u, 3u});
-    v.push_back({119, 0, KIND_TILED_16x16, 9991552u, 3u * 2u, 4u, 3u});
+    v.push_back({ 57, 0, KIND_TILED_16x16, 5905408u, staticMode ? 4u : (4u * 2u), staticMode ? 8u : 4u, 4u, sAct(K_SCALE_PLANAR)});
+    v.push_back({ 86, 0, KIND_TILED_16x16, 8499584u, staticMode ? 3u : (3u * 2u), staticMode ? 8u : 4u, 3u, sAct(K_SCALE_PLANAR)});
+    v.push_back({119, 0, KIND_TILED_16x16, 9991552u, staticMode ? 3u : (3u * 2u), staticMode ? 8u : 4u, 3u, sAct(K_SCALE_PLANAR)});
 
     // kRes48 (121..142)
     static const struct { int id; uint32_t w0; } kR48[] = {
@@ -115,7 +145,7 @@ static inline std::vector<TensorSpec> buildTensorSpecs() {
         {133, 10171008u}, {136, 10212736u}, {139, 10254464u}, {142, 10296192u},
     };
     for (const auto& p : kR48) {
-        v.push_back({p.id, 0, KIND_TILED_16x16, p.w0, 3u * 3u * 3u, 3u, 3u});
+        v.push_back({p.id, 0, KIND_TILED_16x16, p.w0, staticMode ? 3u : (3u * 3u * 3u), staticMode ? 27u : 3u, 3u, sAct(K_SCALE_RES48)});
     }
 
     // kRes96 (92..106)
@@ -124,7 +154,7 @@ static inline std::vector<TensorSpec> buildTensorSpecs() {
         {100, 9256192u}, {102, 9422464u}, {104, 9588736u}, {106, 9755008u},
     };
     for (const auto& p : kR96) {
-        v.push_back({p.id, 0, KIND_TILED_16x16, p.w0, 6u * 6u * 3u, 3u, 6u});
+        v.push_back({p.id, 0, KIND_TILED_16x16, p.w0, staticMode ? 6u : (6u * 6u * 3u), staticMode ? 54u : 3u, 6u, sAct(K_SCALE_RES96)});
     }
 
     // kRes128 (63..77)
@@ -133,7 +163,7 @@ static inline std::vector<TensorSpec> buildTensorSpecs() {
         {71, 7243776u}, {73, 7539200u}, {75, 7834624u}, {77, 8130048u},
     };
     for (const auto& p : kR128) {
-        v.push_back({p.id, 0, KIND_TILED_16x16, p.w0, 8u * 8u * 3u, 3u, 8u});
+        v.push_back({p.id, 0, KIND_TILED_16x16, p.w0, staticMode ? 8u : (8u * 8u * 3u), staticMode ? 72u : 3u, 8u, sAct(K_SCALE_RES128)});
     }
 
     return v;
@@ -155,9 +185,9 @@ struct ArenaLayout {
     }
 };
 
-static inline ArenaLayout buildArenaLayout() {
+static inline ArenaLayout buildArenaLayout(bool staticMode = false) {
     ArenaLayout out;
-    auto specs = buildTensorSpecs();
+    auto specs = buildTensorSpecs(staticMode);
     out.tensors.reserve(specs.size());
     uint32_t cur = INT8_ARENA_BASE;
     for (const auto& s : specs) {
@@ -177,9 +207,10 @@ static inline ArenaLayout buildArenaLayout() {
     return out;
 }
 
-static inline uint32_t getTotalInitSize() {
-    static const uint32_t kTotal = buildArenaLayout().totalInitSize;
-    return kTotal;
+static inline uint32_t getTotalInitSize(bool staticMode = false) {
+    static const uint32_t kDyn    = buildArenaLayout(false).totalInitSize;
+    static const uint32_t kStatic = buildArenaLayout(true).totalInitSize;
+    return staticMode ? kStatic : kDyn;
 }
 
 // IEEE-754 half (FP16) -> float32 (exact for all normals, subnormals, zero)
@@ -192,8 +223,7 @@ static inline float fp16ToFp32(uint16_t h) {
         if (mant == 0) {
             bits = sign;
         } else {
-            // subnormal
-            float v = (float)mant * (1.0f / 16777216.0f); // mant * 2^-24
+            float v = (float)mant * (1.0f / 16777216.0f);
             return sign ? -v : v;
         }
     } else if (exp == 31) {
@@ -215,16 +245,14 @@ static inline int8_t quantSymI8(float w, float invScale) {
 
 // Quantizes all configured tensors from FP16 regions in `initBuf` [0..BASE_NEW_INIT_SIZE)
 // into the INT8 + FP32 scale arena [INT8_ARENA_BASE..totalInitSize).
-// NOTE: `initBuf` is a D3D12 UPLOAD heap (Write-Combined uncached memory); reading strided
-// FP16 directly from WC memory is ~30x slower than sequential memcpy -> cached system RAM.
-static inline void quantizeAllWeights(uint8_t* initBuf) {
-    const ArenaLayout layout = buildArenaLayout();
+static inline void quantizeAllWeights(uint8_t* initBuf, bool staticMode = false) {
+    const ArenaLayout layout = buildArenaLayout(staticMode);
     std::vector<uint8_t> sysSrc(BASE_NEW_INIT_SIZE);
     memcpy(sysSrc.data(), initBuf, BASE_NEW_INIT_SIZE);
     std::vector<uint8_t> sysArena(layout.totalInitSize - INT8_ARENA_BASE, 0u);
 
     std::vector<float> rowTmp;
-    rowTmp.reserve(256);
+    rowTmp.reserve(1280);
 
     for (const auto& tl : layout.tensors) {
         const auto& s = tl.spec;
@@ -254,7 +282,7 @@ static inline void quantizeAllWeights(uint8_t* initBuf) {
                     }
                     float scale = (maxAbs > 1e-12f) ? (maxAbs / 127.0f) : 0.0f;
                     float invS  = (maxAbs > 1e-12f) ? (127.0f / maxAbs) : 0.0f;
-                    gScl[r] = scale;
+                    gScl[r] = scale * s.foldedActScale;
                     for (uint32_t t = 0; t < tpg; ++t) {
                         int8_t* rowI8 = gDst + t * 256u + r * 16u;
                         for (uint32_t k = 0; k < 16u; ++k) {
@@ -264,7 +292,6 @@ static inline void quantizeAllWeights(uint8_t* initBuf) {
                 }
             }
         } else if (s.kind == KIND_UPSAMPLE_2x2) {
-            // Source layout: oc * (nIc * 2048) + ic * 2048 + subOff[sub], where subOff = {0, 1024, 512, 1536}
             static const uint32_t kSubOff[4] = {0u, 1024u, 512u, 1536u};
             const uint32_t nOc = s.numOc;
             const uint32_t nIc = s.tilesPerGroup;
@@ -290,7 +317,7 @@ static inline void quantizeAllWeights(uint8_t* initBuf) {
                         }
                         float scale = (maxAbs > 1e-12f) ? (maxAbs / 127.0f) : 0.0f;
                         float invS  = (maxAbs > 1e-12f) ? (127.0f / maxAbs) : 0.0f;
-                        gScl[r] = scale;
+                        gScl[r] = scale * s.foldedActScale;
                         for (uint32_t ic = 0; ic < nIc; ++ic) {
                             int8_t* rowI8 = gDst + ic * 256u + r * 16u;
                             for (uint32_t k = 0; k < 16u; ++k) {
@@ -301,8 +328,6 @@ static inline void quantizeAllWeights(uint8_t* initBuf) {
                 }
             }
         } else if (s.kind == KIND_PASS176_STAGE4) {
-            // Source: sy*12288 + sx*6144 + pl*2048 + r*128 + ic*32 + k*2
-            // Dest group g = (sy*2 + sx)*3 + pl, tiles ic = 0..3
             const uint8_t* srcBase = sysSrc.data() + s.srcFp16Off;
             for (uint32_t sy = 0; sy < 2u; ++sy) {
                 for (uint32_t sx = 0; sx < 2u; ++sx) {
@@ -324,7 +349,7 @@ static inline void quantizeAllWeights(uint8_t* initBuf) {
                             }
                             float scale = (maxAbs > 1e-12f) ? (maxAbs / 127.0f) : 0.0f;
                             float invS  = (maxAbs > 1e-12f) ? (127.0f / maxAbs) : 0.0f;
-                            gScl[r] = scale;
+                            gScl[r] = scale * s.foldedActScale;
                             for (uint32_t ic = 0; ic < 4u; ++ic) {
                                 int8_t* rowI8 = gDst + ic * 256u + r * 16u;
                                 for (uint32_t k = 0; k < 16u; ++k) {

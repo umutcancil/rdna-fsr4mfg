@@ -1135,6 +1135,62 @@ void Conv2x2TapsInt8(uint o00, uint o01, uint o10, uint o11, uint stride, uint l
     Gemm16Int8(wIc + 768u, QuantU8ToI8(u11_0, u11_1, invS), ia);
     DequantAdd16(sIc, actS, ia, c);
 }
+
+// --- Static-Scale PTQ (v6) saturating helpers (zero dynamic barriers, folded actScale) ---
+uint4 QuantClampU8ToI8(uint4 u0, uint4 u1, float invS) {
+    float16_t2 hInv = float16_t2(float16_t(invS), float16_t(invS));
+    float16_t2 lo = float16_t2(-127.0h, -127.0h), hi = float16_t2(127.0h, 127.0h);
+    int16_t2 a0 = int16_t2(clamp(round(U2H2(u0.x) * hInv), lo, hi));
+    int16_t2 a1 = int16_t2(clamp(round(U2H2(u0.y) * hInv), lo, hi));
+    int16_t2 a2 = int16_t2(clamp(round(U2H2(u0.z) * hInv), lo, hi));
+    int16_t2 a3 = int16_t2(clamp(round(U2H2(u0.w) * hInv), lo, hi));
+    int16_t2 b0 = int16_t2(clamp(round(U2H2(u1.x) * hInv), lo, hi));
+    int16_t2 b1 = int16_t2(clamp(round(U2H2(u1.y) * hInv), lo, hi));
+    int16_t2 b2 = int16_t2(clamp(round(U2H2(u1.z) * hInv), lo, hi));
+    int16_t2 b3 = int16_t2(clamp(round(U2H2(u1.w) * hInv), lo, hi));
+    return uint4(
+        pack_s8(int4(a0.x, a0.y, a1.x, a1.y)),
+        pack_s8(int4(a2.x, a2.y, a3.x, a3.y)),
+        pack_s8(int4(b0.x, b0.y, b1.x, b1.y)),
+        pack_s8(int4(b2.x, b2.y, b3.x, b3.y)));
+}
+
+uint4 QuantClampAcc16ToI8(WM16 c, float invS) {
+    uint p0 = pack_s8(int4(clamp(round(float4(c.r0,  c.r1,  c.r2,  c.r3)  * invS), -127.0f, 127.0f)));
+    uint p1 = pack_s8(int4(clamp(round(float4(c.r4,  c.r5,  c.r6,  c.r7)  * invS), -127.0f, 127.0f)));
+    uint p2 = pack_s8(int4(clamp(round(float4(c.r8,  c.r9,  c.r10, c.r11) * invS), -127.0f, 127.0f)));
+    uint p3 = pack_s8(int4(clamp(round(float4(c.r12, c.r13, c.r14, c.r15) * invS), -127.0f, 127.0f)));
+    return uint4(p0, p1, p2, p3);
+}
+
+void DequantAdd16Static(uint scaleOff, IM16 ia, inout WM16 c) {
+    float4 s0 = asfloat(InitializerBuffer.Load4(scaleOff +  0u));
+    float4 s1 = asfloat(InitializerBuffer.Load4(scaleOff + 16u));
+    float4 s2 = asfloat(InitializerBuffer.Load4(scaleOff + 32u));
+    float4 s3 = asfloat(InitializerBuffer.Load4(scaleOff + 48u));
+    c.r0  += float(ia.r0)  * s0.x; c.r1  += float(ia.r1)  * s0.y; c.r2  += float(ia.r2)  * s0.z; c.r3  += float(ia.r3)  * s0.w;
+    c.r4  += float(ia.r4)  * s1.x; c.r5  += float(ia.r5)  * s1.y; c.r6  += float(ia.r6)  * s1.z; c.r7  += float(ia.r7)  * s1.w;
+    c.r8  += float(ia.r8)  * s2.x; c.r9  += float(ia.r9)  * s2.y; c.r10 += float(ia.r10) * s2.z; c.r11 += float(ia.r11) * s2.w;
+    c.r12 += float(ia.r12) * s3.x; c.r13 += float(ia.r13) * s3.y; c.r14 += float(ia.r14) * s3.z; c.r15 += float(ia.r15) * s3.w;
+}
+
+void StoreScratchI8Static(uint byteOff, uint lane, WM16 c, float invS) {
+    ScratchBuffer.Store4(byteOff + lane * 32u, QuantClampAcc16ToI8(c, invS));
+}
+
+WM16 LoadScratchI8StaticAsAcc16(uint byteOff, uint lane, float actS) {
+    uint4 q = ScratchBuffer.Load4(byteOff + lane * 32u);
+    WM16 o;
+    o.r0  = float(asint(q.x << 24u) >> 24) * actS; o.r1  = float(asint(q.x << 16u) >> 24) * actS;
+    o.r2  = float(asint(q.x <<  8u) >> 24) * actS; o.r3  = float(asint(q.x)        >> 24) * actS;
+    o.r4  = float(asint(q.y << 24u) >> 24) * actS; o.r5  = float(asint(q.y << 16u) >> 24) * actS;
+    o.r6  = float(asint(q.y <<  8u) >> 24) * actS; o.r7  = float(asint(q.y)        >> 24) * actS;
+    o.r8  = float(asint(q.z << 24u) >> 24) * actS; o.r9  = float(asint(q.z << 16u) >> 24) * actS;
+    o.r10 = float(asint(q.z <<  8u) >> 24) * actS; o.r11 = float(asint(q.z)        >> 24) * actS;
+    o.r12 = float(asint(q.w << 24u) >> 24) * actS; o.r13 = float(asint(q.w << 16u) >> 24) * actS;
+    o.r14 = float(asint(q.w <<  8u) >> 24) * actS; o.r15 = float(asint(q.w)        >> 24) * actS;
+    return o;
+}
 )HLSL";
 
 static std::string gen154_int8(const rdna2_int8::ArenaLayout& arena) {
@@ -2065,23 +2121,659 @@ static std::string genRes128_preq(const ResBlock128& p, const rdna2_int8::ArenaL
     return os.str();
 }
 
+// ============================================================================
+// Experimental INT8 DP4A v6 STATIC (Pure-INT32 Loops, int32 Split-K, ~24 VGPRs!)
+// ============================================================================
+static void emitSplitKStoreI16(std::ostringstream& os, const char* ind, const std::string& baseExpr) {
+    os << ind << "uint base = " << baseExpr << ";\n";
+    os << ind << "g_splitK[base +   0u] = ia.r0;  g_splitK[base +  32u] = ia.r1;  g_splitK[base +  64u] = ia.r2;  g_splitK[base +  96u] = ia.r3;\n";
+    os << ind << "g_splitK[base + 128u] = ia.r4;  g_splitK[base + 160u] = ia.r5;  g_splitK[base + 192u] = ia.r6;  g_splitK[base + 224u] = ia.r7;\n";
+    os << ind << "g_splitK[base + 256u] = ia.r8;  g_splitK[base + 288u] = ia.r9;  g_splitK[base + 320u] = ia.r10; g_splitK[base + 352u] = ia.r11;\n";
+    os << ind << "g_splitK[base + 384u] = ia.r12; g_splitK[base + 416u] = ia.r13; g_splitK[base + 448u] = ia.r14; g_splitK[base + 480u] = ia.r15;\n";
+}
+
+static void emitSplitKAddI16(std::ostringstream& os, const char* ind, const std::string& baseExpr) {
+    os << ind << "uint base = " << baseExpr << ";\n";
+    os << ind << "ia.r0  += g_splitK[base +   0u]; ia.r1  += g_splitK[base +  32u]; ia.r2  += g_splitK[base +  64u]; ia.r3  += g_splitK[base +  96u];\n";
+    os << ind << "ia.r4  += g_splitK[base + 128u]; ia.r5  += g_splitK[base + 160u]; ia.r6  += g_splitK[base + 192u]; ia.r7  += g_splitK[base + 224u];\n";
+    os << ind << "ia.r8  += g_splitK[base + 256u]; ia.r9  += g_splitK[base + 288u]; ia.r10 += g_splitK[base + 320u]; ia.r11 += g_splitK[base + 352u];\n";
+    os << ind << "ia.r12 += g_splitK[base + 384u]; ia.r13 += g_splitK[base + 416u]; ia.r14 += g_splitK[base + 448u]; ia.r15 += g_splitK[base + 480u];\n";
+}
+
+static std::string gen154_static(const rdna2_int8::ArenaLayout& arena) {
+    const auto* tl = arena.find(154, 0);
+    const float invS = 127.0f / rdna2_int8::K_SCALE_P154_IN;
+    std::ostringstream os;
+    os.precision(9);
+    os << "// Experimental INT8 DP4A v6 STATIC (2-Barrier Pure-INT32, 544B LDS) for mlfi_4k_pass154\n";
+    os << kRdna2ConvHeader << kRdna2ConvInt8Extra;
+    os << "\ngroupshared uint4 sTileQ[34];\n\n[WaveSize(32)]\n[numthreads(32, 1, 2)]\n";
+    os << "void mlfi_4k_pass154(uint3 _gid : SV_GroupID, uint3 _tid : SV_DispatchThreadID, uint3 _gtid : SV_GroupThreadID) {\n";
+    os << "    uint gx = _gid.x, gy = _gid.y, gz = _gid.z, lane = _gtid.x & 31u, z = WaveReadLaneFirst(_gtid.z);\n";
+    os << "    uint oc = (gz << 1u) + z;\n";
+    os << "    IM16 ia = ZeroIAcc16();\n";
+    os << "    uint xBase = gx * 1536u;\n";
+    os << "    uint wBase = " << tl->dstWeightOff << "u + oc * 4608u;\n";
+    os << "    uint pIdx = (z << 5u) + lane;\n";
+    os << "    [loop] for (uint dy = 0u; dy < 3u; ++dy) {\n";
+    os << "        uint row = 46176u * (gy + dy) + xBase;\n";
+    os << "        uint wRow = wBase + dy * 768u;\n";
+    os << "        [loop] for (uint ic = 0u; ic < 2u; ++ic) {\n";
+    os << "            if (pIdx < 34u) {\n";
+    os << "                uint sOff = row + ic * 32u + pIdx * 48u;\n";
+    os << "                sTileQ[pIdx] = QuantClampU8ToI8(ScratchBuffer.Load4(sOff), ScratchBuffer.Load4(sOff + 16u), " << invS << "f);\n";
+    os << "            }\n";
+    os << "            GroupMemoryBarrierWithGroupSync();\n";
+    os << "            uint wIc = wRow + ic * 2304u;\n";
+    os << "            [loop] for (uint dx = 0u; dx < 3u; ++dx) Gemm16Int8(wIc + dx * 256u, sTileQ[lane + dx], ia);\n";
+    os << "            GroupMemoryBarrierWithGroupSync();\n";
+    os << "        }\n";
+    os << "    }\n";
+    os << "    WM16 c = LoadBiasAcc16(10372992u + (oc << 6u));\n";
+    os << "    DequantAdd16Static(" << tl->dstScaleOff << "u + oc * 64u, ia, c);\n";
+    os << "    uint4 tsz = tensorSizes[73u];\n";
+    os << "    uint px = (gx << 5u) | lane;\n";
+    os << "    bool oob = (px >= tsz.x) || (gy >= tsz.y);\n";
+    os << "    uint outRow = 25027392u + 30784u * (gy + 1u) + ((gx << 10u) | 32u) + oc * 16684928u;\n";
+    os << "    StoreScratch16(outRow, lane, MaskZeroAcc16(ReluAcc16(c), oob));\n";
+    os << "}\n";
+    return os.str();
+}
+
+static std::string gen156_static(const rdna2_int8::ArenaLayout& arena) {
+    const auto* tl = arena.find(156, 0);
+    const float invS = 127.0f / rdna2_int8::K_SCALE_P154_OUT;
+    std::ostringstream os;
+    os.precision(9);
+    os << "// Experimental INT8 DP4A v6 STATIC Pure-INT32 2x2 Stride-2 Conv for mlfi_4k_pass156\n";
+    os << kRdna2ConvHeader << kRdna2ConvInt8Extra << "\n[WaveSize(32)]\n[numthreads(32, 1, 3)]\n";
+    os << "void mlfi_4k_pass156(uint3 _gid : SV_GroupID, uint3 _tid : SV_DispatchThreadID, uint3 _gtid : SV_GroupThreadID) {\n";
+    os << "    uint gx = _gid.x, gy = _gid.y, gz = _gid.z, lane = _gtid.x & 31u;\n";
+    os << "    uint oc = gz * 3u + WaveReadLaneFirst(_gtid.z);\n";
+    os << "    IM16 ia = ZeroIAcc16();\n";
+    os << "    uint y0 = (gy << 1u) | 1u;\n";
+    os << "    uint x0 = (gx << 11u) | 32u;\n";
+    os << "    uint wBase = " << tl->dstWeightOff << "u + oc * 2048u;\n";
+    os << "    [loop] for (uint dy = 0u; dy < 2u; ++dy) {\n";
+    os << "        uint r = 30784u * (y0 + dy) + x0 + lane * 64u;\n";
+    os << "        uint wDy = wBase + dy * 512u;\n";
+    os << "        [loop] for (uint dx = 0u; dx < 2u; ++dx) {\n";
+    os << "            [loop] for (uint ic = 0u; ic < 2u; ++ic) {\n";
+    os << "                uint sOff = r + (ic == 0u ? 25027392u : 41712320u) + dx * 32u;\n";
+    os << "                uint4 q = QuantClampU8ToI8(ScratchBuffer.Load4(sOff), ScratchBuffer.Load4(sOff + 16u), " << invS << "f);\n";
+    os << "                Gemm16Int8(wDy + ic * 1024u + dx * 256u, q, ia);\n";
+    os << "            }\n";
+    os << "        }\n";
+    os << "    }\n";
+    os << "    WM16 c = LoadBiasAcc16(10385408u + oc * 64u);\n";
+    os << "    DequantAdd16Static(" << tl->dstScaleOff << "u + oc * 64u, ia, c);\n";
+    os << "    uint4 tsz = tensorSizes[74u];\n";
+    os << "    uint px = (gx << 5u) | lane;\n";
+    os << "    bool oob = (px >= tsz.x) || (gy >= tsz.y);\n";
+    os << "    uint outRow = 7712u * (gy + 1u) + ((gx << 9u) | 16u) + oc * 2097664u;\n";
+    os << "    StoreScratch16(ScrFp16(outRow), lane, MaskZeroAcc16(c, oob));\n";
+    os << "}\n";
+    return os.str();
+}
+
+static std::string gen166_static(const rdna2_int8::ArenaLayout& arena) {
+    const auto* tl = arena.find(166, 0);
+    const float invS = 127.0f / rdna2_int8::K_SCALE_FN48;
+    std::ostringstream os;
+    os.precision(9);
+    os << "// Experimental INT8 DP4A v6 STATIC Pure-INT32 2x2 Stride-2 Conv for mlfi_4k_pass166\n";
+    os << kRdna2ConvHeader << kRdna2ConvInt8Extra << "\n[WaveSize(32)]\n[numthreads(32, 1, 4)]\n";
+    os << "void mlfi_4k_pass166(uint3 _gid : SV_GroupID, uint3 _tid : SV_DispatchThreadID, uint3 _gtid : SV_GroupThreadID) {\n";
+    os << "    uint gx = _gid.x, gy = _gid.y, gz = _gid.z, lane = _gtid.x & 31u;\n";
+    os << "    uint oc = (gz << 2u) + WaveReadLaneFirst(_gtid.z);\n";
+    os << "    IM16 ia = ZeroIAcc16();\n";
+    os << "    uint y0 = (gy << 1u) | 1u;\n";
+    os << "    uint x0 = (gx << 10u) | 16u;\n";
+    os << "    uint wBase = " << tl->dstWeightOff << "u + oc * 3072u;\n";
+    os << "    [loop] for (uint dy = 0u; dy < 2u; ++dy) {\n";
+    os << "        uint r = 7712u * (y0 + dy) + x0;\n";
+    os << "        uint wDy = wBase + dy * 512u;\n";
+    os << "        [loop] for (uint dx = 0u; dx < 2u; ++dx) {\n";
+    os << "            [loop] for (uint ic = 0u; ic < 3u; ++ic) {\n";
+    os << "                uint sOff = ScrFp16(r + ic * 2097664u + dx * 16u) + lane * 64u;\n";
+    os << "                uint4 q = QuantClampU8ToI8(ScratchBuffer.Load4(sOff), ScratchBuffer.Load4(sOff + 16u), " << invS << "f);\n";
+    os << "                Gemm16Int8(wDy + ic * 1024u + dx * 256u, q, ia);\n";
+    os << "            }\n";
+    os << "        }\n";
+    os << "    }\n";
+    os << "    WM16 c = LoadBiasAcc16(10447104u + oc * 64u);\n";
+    os << "    DequantAdd16Static(" << tl->dstScaleOff << "u + oc * 64u, ia, c);\n";
+    os << "    uint4 tsz = tensorSizes[79u];\n";
+    os << "    uint px = (gx << 5u) | lane;\n";
+    os << "    bool oob = (px >= tsz.x) || (gy >= tsz.y);\n";
+    os << "    uint outRow = 6292992u + 4128u * (gy + 1u) + ((gx << 9u) | 16u) + oc * 565536u;\n";
+    os << "    StoreScratch16(ScrFp16(outRow), lane, MaskZeroAcc16(c, oob));\n";
+    os << "}\n";
+    return os.str();
+}
+
+static std::string gen186_static(const rdna2_int8::ArenaLayout& arena) {
+    const auto* tl = arena.find(186, 0);
+    const float invS = 127.0f / rdna2_int8::K_SCALE_FN48;
+    std::ostringstream os;
+    os.precision(9);
+    os << "// Experimental INT8 DP4A v6 STATIC 1-Barrier 4-Wave 2x2 Upsample for mlfi_4k_pass186\n";
+    os << kRdna2ConvHeader << kRdna2ConvInt8Extra;
+    os << "\ngroupshared uint4 sInQ[3][32];\n\n[WaveSize(32)]\n[numthreads(32, 1, 4)]\n";
+    os << "void mlfi_4k_pass186(uint3 _gid : SV_GroupID, uint3 _tid : SV_DispatchThreadID, uint3 _gtid : SV_GroupThreadID) {\n";
+    os << "    uint gx = _gid.x;\n";
+    os << "    if ((gx & 1u) != 0u) return;\n";
+    os << "    uint gy = _gid.y, gz = _gid.z, lane = _gtid.x & 31u, sub = WaveReadLaneFirst(_gtid.z);\n";
+    os << "    uint inOff = 7712u * (gy + 1u) + ((gx << 8u) | 16u) + 6292992u;\n";
+    os << "    if (sub < 3u) {\n";
+    os << "        uint bOff = ScrFp16(inOff + sub * 2097664u) + lane * 32u;\n";
+    os << "        sInQ[sub][lane] = QuantClampU8ToI8(ScratchBuffer.Load4(bOff), ScratchBuffer.Load4(bOff + 16u), " << invS << "f);\n";
+    os << "    }\n";
+    os << "    GroupMemoryBarrierWithGroupSync();\n";
+    os << "    uint g = (gz << 2u) + sub;\n";
+    os << "    uint wBase = " << tl->dstWeightOff << "u + g * 768u;\n";
+    os << "    IM16 ia = ZeroIAcc16();\n";
+    os << "    [loop] for (uint ic = 0u; ic < 3u; ++ic) Gemm16Int8(wBase + ic * 256u, sInQ[ic][lane], ia);\n";
+    os << "    WM16 a = LoadBiasAcc16(10647680u + (gz << 6u));\n";
+    os << "    DequantAdd16Static(" << tl->dstScaleOff << "u + g * 64u, ia, a);\n";
+    os << "    uint4 tsz = tensorSizes[89u];\n";
+    os << "    bool inGrid = (lane < 16u) || (((gx + 1u) << 5u) < tsz.x);\n";
+    os << "    if (inGrid) {\n";
+    os << "        uint px = ((gx << 5u) + (lane << 1u)) | (sub >> 1u);\n";
+    os << "        uint py = (gy << 1u) + (sub & 1u);\n";
+    os << "        bool oob = (px >= tsz.x) || (py >= tsz.y);\n";
+    os << "        uint outOff = 12585984u + gz * 16684928u + 30784u * (py + 1u) + ((gx << 10u) | 32u) + ((sub >> 1u) * 32u);\n";
+    os << "        StoreScratch16_s(outOff, 64u, lane, MaskZeroAcc16(a, oob));\n";
+    os << "    }\n";
+    os << "}\n";
+    return os.str();
+}
+
+static std::string genUpsample2x2_static(const Upsample2x2& p, const rdna2_int8::ArenaLayout& arena) {
+    const auto* tl = arena.find(p.passId, 0);
+    uint32_t wSubStride = (uint32_t)p.nIc * 256u;
+    float range = (p.passId == 79) ? rdna2_int8::K_SCALE_RES128 : ((p.passId == 108) ? rdna2_int8::K_SCALE_RES96 : rdna2_int8::K_SCALE_PLANAR);
+    float invS = 127.0f / range;
+    std::ostringstream os;
+    os.precision(9);
+    os << "// Experimental INT8 DP4A v6 STATIC 1-Barrier 4-Wave 2x2 Upsample for mlfi_4k_pass" << p.passId << "\n";
+    os << kRdna2ConvHeader << kRdna2ConvInt8Extra;
+    os << "\ngroupshared uint4 sInQ[" << p.nIc << "][32];\n\n[WaveSize(32)]\n[numthreads(32, 1, 4)]\n";
+    os << "void mlfi_4k_pass" << p.passId << "(uint3 _gid : SV_GroupID, uint3 _tid : SV_DispatchThreadID, uint3 _gtid : SV_GroupThreadID) {\n";
+    os << "    uint gx = _gid.x;\n";
+    os << "    if ((gx & 1u) != 0u) return;\n";
+    os << "    uint gy = _gid.y, gz = _gid.z, lane = _gtid.x & 31u, sub = WaveReadLaneFirst(_gtid.z);\n";
+    os << "    uint inBase = " << p.inBase << "u + " << p.inRowStride << "u * (gy + 1u) + ((gx << 9u) | 32u);\n";
+    os << "    [loop] for (uint ic = sub; ic < " << p.nIc << "u; ic += 4u) {\n";
+    os << "        uint bOff = inBase + ic * " << p.inPlaneStride << "u + lane * 32u;\n";
+    os << "        sInQ[ic][lane] = QuantClampU8ToI8(ScratchBuffer.Load4(bOff), ScratchBuffer.Load4(bOff + 16u), " << invS << "f);\n";
+    os << "    }\n";
+    os << "    GroupMemoryBarrierWithGroupSync();\n";
+    os << "    uint g = (gz << 2u) + sub;\n";
+    os << "    uint wBase = " << tl->dstWeightOff << "u + g * " << wSubStride << "u;\n";
+    os << "    IM16 ia = ZeroIAcc16();\n";
+    os << "    [loop] for (uint ic = 0u; ic < " << p.nIc << "u; ++ic) Gemm16Int8(wBase + ic * 256u, sInQ[ic][lane], ia);\n";
+    os << "    WM16 a = LoadBiasAcc16(" << p.Bias0 << "u + (gz << 6u));\n";
+    os << "    DequantAdd16Static(" << tl->dstScaleOff << "u + g * 64u, ia, a);\n";
+    os << "    a = LeakyRelu02Acc16(a);\n";
+    os << "    uint4 tsz = tensorSizes[" << p.cbIdx << "u];\n";
+    os << "    bool inGrid = (lane < 16u) || (((gx + 1u) << 5u) < tsz.x);\n";
+    os << "    if (inGrid) {\n";
+    os << "        uint px = ((gx << 5u) + (lane << 1u)) | (sub >> 1u);\n";
+    os << "        uint py = (gy << 1u) + (sub & 1u);\n";
+    os << "        bool oob = (px >= tsz.x) || (py >= tsz.y);\n";
+    os << "        uint outOff = " << p.outBase << "u + " << p.outPlaneStride << "u * gz + " << p.outRowStride << "u * (py + 1u) + ((gx << 10u) | 32u) + ((sub >> 1u) * 32u);\n";
+    os << "        StoreScratch16_s(outOff, 64u, lane, MaskZeroAcc16(a, oob));\n";
+    os << "    }\n";
+    os << "}\n";
+    return os.str();
+}
+
+static std::string genPlanar3x3_static(const PlanarConv3x3& p, const rdna2_int8::ArenaLayout& arena) {
+    const auto* tl = arena.find(p.passId, 0);
+    uint32_t wOcStride = (uint32_t)p.nIc * 2304u;
+    const float invS = 127.0f / rdna2_int8::K_SCALE_PLANAR;
+    std::ostringstream os;
+    os.precision(9);
+    os << "// Experimental INT8 DP4A v6 STATIC (2-Barrier Pure-INT32, 544B LDS) 3x3 Conv for mlfi_4k_pass" << p.passId << "\n";
+    os << kRdna2ConvHeader << kRdna2ConvInt8Extra;
+    os << "\ngroupshared uint4 sTileQ[34];\n\n[WaveSize(32)]\n[numthreads(32, 1, " << p.nOc << ")]\n";
+    os << "void mlfi_4k_pass" << p.passId << "(uint3 _gid : SV_GroupID, uint3 _tid : SV_DispatchThreadID, uint3 _gtid : SV_GroupThreadID) {\n";
+    os << "    uint gx = _gid.x, gy = _gid.y, gz = _gid.z, lane = _gtid.x & 31u, z = WaveReadLaneFirst(_gtid.z);\n";
+    os << "    uint oc = gz * " << p.nOc << "u + z;\n";
+    os << "    IM16 ia = ZeroIAcc16();\n";
+    os << "    uint row0 = " << p.rowStride << "u * gy + (gx << 10u);\n";
+    os << "    uint wBase = " << tl->dstWeightOff << "u + oc * " << wOcStride << "u;\n";
+    os << "    uint pIdx = (z << 5u) + lane;\n";
+    os << "    [loop] for (uint dy = 0u; dy < 3u; ++dy) {\n";
+    os << "        uint row = row0 + dy * " << p.rowStride << "u + " << p.inBase << "u;\n";
+    os << "        uint wDy = wBase + dy * 768u;\n";
+    os << "        [loop] for (uint ic = 0u; ic < " << p.nIc << "u; ++ic) {\n";
+    os << "            uint sIc = row + ic * " << p.planeStride << "u;\n";
+    os << "            if (pIdx < 34u) {\n";
+    os << "                uint sOff = sIc + pIdx * 32u;\n";
+    os << "                sTileQ[pIdx] = QuantClampU8ToI8(ScratchBuffer.Load4(sOff), ScratchBuffer.Load4(sOff + 16u), " << invS << "f);\n";
+    os << "            }\n";
+    os << "            GroupMemoryBarrierWithGroupSync();\n";
+    os << "            uint wIc = wDy + ic * 2304u;\n";
+    os << "            [loop] for (uint dx = 0u; dx < 3u; ++dx) Gemm16Int8(wIc + dx * 256u, sTileQ[lane + dx], ia);\n";
+    os << "            GroupMemoryBarrierWithGroupSync();\n";
+    os << "        }\n";
+    os << "    }\n";
+    os << "    WM16 c = LoadBiasAcc16(" << p.Bias0 << "u + oc * 64u);\n";
+    os << "    DequantAdd16Static(" << tl->dstScaleOff << "u + oc * 64u, ia, c);\n";
+    os << "    uint4 tsz = tensorSizes[" << p.cbIdx << "u];\n";
+    os << "    uint px = (gx << 5u) | lane;\n";
+    os << "    bool oob = (px >= tsz.x) || (gy >= tsz.y);\n";
+    os << "    uint outRow = " << p.outBase << "u + row0 + " << p.rowStride << "u + 32u + oc * " << p.planeStride << "u;\n";
+    os << "    StoreScratch16(outRow, lane, MaskZeroAcc16(LeakyRelu02Acc16(c), oob));\n";
+    os << "}\n";
+    return os.str();
+}
+
+static std::string genConv32_static(const Conv32& p, const rdna2_int8::ArenaLayout& arena) {
+    const auto* tl = arena.find(p.passId, 0);
+    const float invS = 127.0f / rdna2_int8::K_SCALE_PLANAR;
+    std::ostringstream os;
+    os.precision(9);
+    os << "// Experimental INT8 DP4A v6 STATIC (2-Barrier Pure-INT32 + int32 Split-K) 32->32 3x3 Conv for mlfi_4k_pass" << p.passId << "\n";
+    os << kRdna2ConvHeader << kRdna2ConvInt8Extra;
+    os << "\ngroupshared int g_splitK[1024];\ngroupshared uint4 sRowQ[2][34];\n\n[WaveSize(32)]\n[numthreads(32, 1, 4)]\n";
+    os << "void mlfi_4k_pass" << p.passId << "(uint3 _gid : SV_GroupID, uint3 _tid : SV_DispatchThreadID, uint3 _gtid : SV_GroupThreadID) {\n";
+    os << "    uint gx = _gid.x, gy = _gid.y, gz = _gid.z, lane = _gtid.x & 31u, z = WaveReadLaneFirst(_gtid.z);\n";
+    os << "    uint ocRel = z & 1u, kz = z >> 1u;\n";
+    os << "    uint oc = (gz << 1u) + ocRel;\n";
+    os << "    IM16 ia = ZeroIAcc16();\n";
+    if (!p.interleaved) {
+        os << "    uint sIc = 8256u * gy + (gx << 10u) + " << p.inBase << "u + kz * 1205376u;\n";
+    } else {
+        os << "    uint sIc = 16512u * gy + (gx << 11u) + " << p.inBase << "u + (kz << 5u);\n";
+    }
+    os << "    uint wIc = " << tl->dstWeightOff << "u + oc * 4608u + kz * 2304u;\n";
+    os << "    uint pIdx = (ocRel << 5u) + lane;\n";
+    os << "    [loop] for (uint dy = 0u; dy < 3u; ++dy) {\n";
+    if (!p.interleaved) {
+        os << "        uint sRow = sIc + dy * 8256u;\n";
+        os << "        uint pixStride = 32u;\n";
+    } else {
+        os << "        uint sRow = sIc + dy * 16512u;\n";
+        os << "        uint pixStride = 64u;\n";
+    }
+    os << "        if (pIdx < 34u) {\n";
+    os << "            uint sOff = sRow + pIdx * pixStride;\n";
+    os << "            sRowQ[kz][pIdx] = QuantClampU8ToI8(ScratchBuffer.Load4(sOff), ScratchBuffer.Load4(sOff + 16u), " << invS << "f);\n";
+    os << "        }\n";
+    os << "        GroupMemoryBarrierWithGroupSync();\n";
+    os << "        uint wRow = wIc + dy * 768u;\n";
+    os << "        [loop] for (uint dx = 0u; dx < 3u; ++dx) Gemm16Int8(wRow + dx * 256u, sRowQ[kz][lane + dx], ia);\n";
+    os << "        GroupMemoryBarrierWithGroupSync();\n";
+    os << "    }\n";
+    os << "    if (kz == 1u) {\n";
+    emitSplitKStoreI16(os, "        ", "ocRel * 512u + lane");
+    os << "    }\n";
+    os << "    GroupMemoryBarrierWithGroupSync();\n";
+    os << "    if (kz == 0u) {\n";
+    emitSplitKAddI16(os, "        ", "ocRel * 512u + lane");
+    os << "        WM16 c = LoadBiasAcc16(" << p.Bias0 << "u + (oc << 6u));\n";
+    os << "        DequantAdd16Static(" << tl->dstScaleOff << "u + oc * 64u, ia, c);\n";
+    os << "        c = LeakyRelu02Acc16(c);\n";
+    os << "        uint4 tsz = tensorSizes[" << p.cbIdx << "u];\n";
+    os << "        uint px = (gx << 5u) | lane;\n";
+    os << "        bool oob = (px >= tsz.x) || (gy >= tsz.y);\n";
+    if (!p.interleaved) {
+        os << "        uint outRow = " << p.outBase << "u + 1205376u * oc + 8256u * (gy + 1u) + ((gx << 10u) | 32u);\n";
+        os << "        StoreScratch16(outRow, lane, MaskZeroAcc16(c, oob));\n";
+    } else {
+        os << "        uint outRow = " << p.outBase << "u + 16512u * (gy + 1u) + ((gx << 11u) | 64u) + (oc << 5u);\n";
+        os << "        StoreScratch16_s(outRow, 64u, lane, MaskZeroAcc16(c, oob));\n";
+    }
+    os << "    }\n";
+    os << "}\n";
+    return os.str();
+}
+
+static std::string gen22_static(const rdna2_int8::ArenaLayout& arena) {
+    const auto* tl = arena.find(22, 0);
+    const float invS = 127.0f / rdna2_int8::K_SCALE_PLANAR;
+    std::ostringstream os;
+    os.precision(9);
+    os << "// Experimental INT8 DP4A v6 STATIC Pure-INT32 Split-K=6 Paired-GX 96->96 3x3 Conv for mlfi_4k_pass22\n";
+    os << kRdna2ConvHeader << kRdna2ConvInt8Extra << "\ngroupshared int g_splitK[2560];\n\n[WaveSize(32)]\n[numthreads(32, 1, 6)]\n";
+    os << "void mlfi_4k_pass22(uint3 _gid : SV_GroupID, uint3 _tid : SV_DispatchThreadID, uint3 _gtid : SV_GroupThreadID) {\n";
+    os << "    uint gx = _gid.x;\n";
+    os << "    if ((gx & 1u) != 0u) return;\n";
+    os << "    uint gy = _gid.y, gz = _gid.z, lane = _gtid.x & 31u, kz = WaveReadLaneFirst(_gtid.z);\n";
+    os << "    IM16 ia = ZeroIAcc16();\n";
+    os << "    uint sIc = 2112u * gy + (gx << 9u) + 5378400u + kz * 80256u + lane * 32u;\n";
+    os << "    uint wIc = " << tl->dstWeightOff << "u + gz * 13824u + kz * 2304u;\n";
+    os << "    [loop] for (uint dy = 0u; dy < 3u; ++dy) {\n";
+    os << "        uint sRow = sIc + dy * 2112u;\n";
+    os << "        uint wRow = wIc + dy * 768u;\n";
+    os << "        [loop] for (uint dx = 0u; dx < 3u; ++dx) {\n";
+    os << "            uint off = sRow + dx * 32u;\n";
+    os << "            uint4 q = QuantClampU8ToI8(ScratchBuffer.Load4(off), ScratchBuffer.Load4(off + 16u), " << invS << "f);\n";
+    os << "            Gemm16Int8(wRow + dx * 256u, q, ia);\n";
+    os << "        }\n";
+    os << "    }\n";
+    os << "    if (kz > 0u) {\n";
+    emitSplitKStoreI16(os, "        ", "(kz - 1u) * 512u + lane");
+    os << "    }\n";
+    os << "    GroupMemoryBarrierWithGroupSync();\n";
+    os << "    if (kz == 0u) {\n";
+    os << "        [unroll] for (uint s = 0u; s < 5u; ++s) {\n";
+    emitSplitKAddI16(os, "            ", "s * 512u + lane");
+    os << "        }\n";
+    os << "        WM16 c = LoadBiasAcc16(281984u + (gz << 6u));\n";
+    os << "        DequantAdd16Static(" << tl->dstScaleOff << "u + gz * 64u, ia, c);\n";
+    os << "        c = LeakyRelu02Acc16(c);\n";
+    os << "        uint4 tsz = tensorSizes[12u];\n";
+    os << "        bool inGrid = (lane < 16u) || (((gx + 1u) << 4u) < tsz.x);\n";
+    os << "        if (inGrid) {\n";
+    os << "            uint px = (gx << 4u) + lane;\n";
+    os << "            bool oob = (px >= tsz.x) || (gy >= tsz.y);\n";
+    os << "            uint outRow = 5859936u + 80256u * gz + 2112u * (gy + 1u) + ((gx << 9u) | 32u);\n";
+    os << "            StoreScratch16(outRow, lane, MaskZeroAcc16(c, oob));\n";
+    os << "        }\n";
+    os << "    }\n";
+    os << "}\n";
+    return os.str();
+}
+
+static std::string genRes48_static(const ResBlock48& p, const rdna2_int8::ArenaLayout& arena, bool readPreQ, bool writePreQ) {
+    const auto* tl = arena.find(p.passId, 0);
+    const float invS = 127.0f / rdna2_int8::K_SCALE_RES48;
+    const float actS = rdna2_int8::K_SCALE_RES48 / 127.0f;
+    std::ostringstream os;
+    os.precision(9);
+    if (!readPreQ) {
+        // First pass of chain: fast FP16 conv -> StoreScratchI8Static (faster & lossless input!)
+        os << "// Experimental INT8 DP4A v6 STATIC Chain-Entry FP16->PreQ 48->48 ResBlock for mlfi_4k_pass" << p.passId << "\n";
+        os << kRdna2ConvHeader << kRdna2ConvInt8Extra << "\ngroupshared float g_splitK[1024];\n\n[WaveSize(32)]\n[numthreads(32, 1, 3)]\n";
+        os << "void mlfi_4k_pass" << p.passId << "(uint3 _gid : SV_GroupID, uint3 _tid : SV_DispatchThreadID, uint3 _gtid : SV_GroupThreadID) {\n";
+        os << "    uint gx = _gid.x, gy = _gid.y, gz = _gid.z, lane = _gtid.x & 31u, kz = WaveReadLaneFirst(_gtid.z);\n";
+        os << "    WM16 c = ZeroAcc16();\n";
+        os << "    uint sIc = 4160u * gy + (gx << 10u) + " << p.inBase << "u + kz * 307840u;\n";
+        os << "    uint wIc = " << p.W0 << "u + gz * 13824u + kz * 4608u;\n";
+        os << "    [loop] for (uint dy = 0u; dy < 3u; ++dy) {\n";
+        os << "        uint sRow = sIc + dy * 4160u; uint wRow = wIc + dy * 1536u;\n";
+        os << "        [loop] for (uint dx = 0u; dx < 3u; ++dx) Gemm16Scalar(wRow + dx * 512u, LoadScratchTileB(sRow + dx * 32u, lane), c);\n";
+        os << "    }\n";
+        os << "    if (kz > 0u) {\n";
+        emitSplitKStore16(os, "        ", "(kz - 1u) * 512u + lane");
+        os << "    }\n    GroupMemoryBarrierWithGroupSync();\n    if (kz == 0u) {\n";
+        os << "        [unroll] for (uint s = 0u; s < 2u; ++s) {\n";
+        emitSplitKAdd16(os, "            ", "s * 512u + lane");
+        os << "        }\n";
+        os << "        WM16 bias = LoadBiasAcc16(" << p.Bias0 << "u + (gz << 6u));\n";
+        os << "        uint centerRel = 307840u * gz + 4160u * (gy + 1u) + ((gx << 10u) | 32u);\n";
+        os << "        c = LeakyRelu02Acc16(AddAcc16(AddAcc16(c, bias), LoadScratchAcc16(centerRel + " << p.inBase << "u, lane)));\n";
+        os << "        uint4 tsz = tensorSizes[" << p.cbIdx << "u]; uint px = (gx << 5u) | lane; bool oob = (px >= tsz.x) || (gy >= tsz.y);\n";
+        os << "        StoreScratchI8Static(centerRel + " << p.outBase << "u, lane, MaskZeroAcc16(c, oob), " << invS << "f);\n";
+        os << "    }\n}\n";
+        return os.str();
+    }
+    os << "// Experimental INT8 DP4A v6 STATIC Pure-INT32 Split-K=3 (~24 VGPRs!) 48->48 3x3 ResBlock for mlfi_4k_pass" << p.passId << "\n";
+    os << kRdna2ConvHeader << kRdna2ConvInt8Extra;
+    os << "\ngroupshared int g_splitK[1024];\n\n[WaveSize(32)]\n[numthreads(32, 1, 3)]\n";
+    os << "void mlfi_4k_pass" << p.passId << "(uint3 _gid : SV_GroupID, uint3 _tid : SV_DispatchThreadID, uint3 _gtid : SV_GroupThreadID) {\n";
+    os << "    uint gx = _gid.x, gy = _gid.y, gz = _gid.z, lane = _gtid.x & 31u, kz = WaveReadLaneFirst(_gtid.z);\n";
+    os << "    IM16 ia = ZeroIAcc16();\n";
+    os << "    uint sIc = 4160u * gy + (gx << 10u) + " << p.inBase << "u + kz * 307840u + lane * 32u;\n";
+    os << "    uint wIc = " << tl->dstWeightOff << "u + gz * 6912u + kz * 2304u;\n";
+    os << "    [loop] for (uint dy = 0u; dy < 3u; ++dy) {\n";
+    os << "        uint sRow = sIc + dy * 4160u;\n";
+    os << "        uint wRow = wIc + dy * 768u;\n";
+    os << "        [loop] for (uint dx = 0u; dx < 3u; ++dx) {\n";
+    if (readPreQ) {
+        os << "            Gemm16Int8(wRow + dx * 256u, ScratchBuffer.Load4(sRow + dx * 32u), ia);\n";
+    } else {
+        os << "            uint off = sRow + dx * 32u;\n";
+        os << "            uint4 q = QuantClampU8ToI8(ScratchBuffer.Load4(off), ScratchBuffer.Load4(off + 16u), " << invS << "f);\n";
+        os << "            Gemm16Int8(wRow + dx * 256u, q, ia);\n";
+    }
+    os << "        }\n";
+    os << "    }\n";
+    os << "    if (kz > 0u) {\n";
+    emitSplitKStoreI16(os, "        ", "(kz - 1u) * 512u + lane");
+    os << "    }\n";
+    os << "    GroupMemoryBarrierWithGroupSync();\n";
+    os << "    if (kz == 0u) {\n";
+    os << "        [unroll] for (uint s = 0u; s < 2u; ++s) {\n";
+    emitSplitKAddI16(os, "            ", "s * 512u + lane");
+    os << "        }\n";
+    os << "        WM16 c = LoadBiasAcc16(" << p.Bias0 << "u + (gz << 6u));\n";
+    os << "        DequantAdd16Static(" << tl->dstScaleOff << "u + gz * 64u, ia, c);\n";
+    os << "        uint centerRel = 307840u * gz + 4160u * (gy + 1u) + ((gx << 10u) | 32u);\n";
+    if (readPreQ) {
+        os << "        c = LeakyRelu02Acc16(AddAcc16(c, LoadScratchI8StaticAsAcc16(centerRel + " << p.inBase << "u, lane, " << actS << "f)));\n";
+    } else {
+        os << "        c = LeakyRelu02Acc16(AddAcc16(c, LoadScratchAcc16(centerRel + " << p.inBase << "u, lane)));\n";
+    }
+    os << "        uint4 tsz = tensorSizes[" << p.cbIdx << "u];\n";
+    os << "        uint px = (gx << 5u) | lane;\n";
+    os << "        bool oob = (px >= tsz.x) || (gy >= tsz.y);\n";
+    if (writePreQ) {
+        os << "        StoreScratchI8Static(centerRel + " << p.outBase << "u, lane, MaskZeroAcc16(c, oob), " << invS << "f);\n";
+    } else {
+        os << "        StoreScratch16(centerRel + " << p.outBase << "u, lane, MaskZeroAcc16(c, oob));\n";
+    }
+    os << "    }\n";
+    os << "}\n";
+    return os.str();
+}
+
+static std::string genRes96_static(const ResBlock96& p, const rdna2_int8::ArenaLayout& arena, bool readPreQ, bool writePreQ) {
+    const auto* tl = arena.find(p.passId, 0);
+    const float invS = 127.0f / rdna2_int8::K_SCALE_RES96;
+    const float actS = rdna2_int8::K_SCALE_RES96 / 127.0f;
+    std::ostringstream os;
+    os.precision(9);
+    if (!readPreQ) {
+        os << "// Experimental INT8 DP4A v6 STATIC Chain-Entry FP16->PreQ 96->96 ResBlock for mlfi_4k_pass" << p.passId << "\n";
+        os << kRdna2ConvHeader << kRdna2ConvInt8Extra << "\ngroupshared float g_splitK[512];\n\n[WaveSize(32)]\n[numthreads(32, 1, 2)]\n";
+        os << "void mlfi_4k_pass" << p.passId << "(uint3 _gid : SV_GroupID, uint3 _tid : SV_DispatchThreadID, uint3 _gtid : SV_GroupThreadID) {\n";
+        os << "    uint gx = _gid.x, gy = _gid.y, gz = _gid.z, lane = _gtid.x & 31u, kz = WaveReadLaneFirst(_gtid.z);\n";
+        os << "    WM16 c = ZeroAcc16();\n";
+        os << "    uint row0 = 4160u * gy + (gx << 10u) + " << p.inBase << "u;\n";
+        os << "    uint wBase = " << p.W0 << "u + gz * 27648u; uint icStart = kz * 3u;\n";
+        os << "    [loop] for (uint k = 0u; k < 3u; ++k) {\n";
+        os << "        uint ic = icStart + k; uint sIc = row0 + ic * 307840u; uint wIc = wBase + ic * 4608u;\n";
+        os << "        [loop] for (uint dy = 0u; dy < 3u; ++dy) {\n";
+        os << "            uint sRow = sIc + dy * 4160u; uint wRow = wIc + dy * 1536u;\n";
+        os << "            [loop] for (uint dx = 0u; dx < 3u; ++dx) Gemm16Scalar(wRow + dx * 512u, LoadScratchTileB(sRow + dx * 32u, lane), c);\n";
+        os << "        }\n    }\n";
+        os << "    if (kz == 1u) {\n";
+        emitSplitKStore16(os, "        ", "lane");
+        os << "    }\n    GroupMemoryBarrierWithGroupSync();\n    if (kz == 0u) {\n";
+        emitSplitKAdd16(os, "        ", "lane");
+        os << "        WM16 bias = LoadBiasAcc16(" << p.Bias0 << "u + (gz << 6u));\n";
+        os << "        uint centerRel = 307840u * gz + 4160u * (gy + 1u) + ((gx << 10u) | 32u);\n";
+        os << "        c = LeakyRelu02Acc16(AddAcc16(AddAcc16(c, bias), LoadScratchAcc16(centerRel + " << p.inBase << "u, lane)));\n";
+        os << "        uint4 tsz = tensorSizes[" << p.cbIdx << "u]; uint px = (gx << 5u) | lane; bool oob = (px >= tsz.x) || (gy >= tsz.y);\n";
+        os << "        StoreScratchI8Static(centerRel + " << p.outBase << "u, lane, MaskZeroAcc16(c, oob), " << invS << "f);\n";
+        os << "    }\n}\n";
+        return os.str();
+    }
+    os << "// Experimental INT8 DP4A v6 STATIC Pure-INT32 Split-K=2 (~24 VGPRs!) 96->96 3x3 ResBlock for mlfi_4k_pass" << p.passId << "\n";
+    os << kRdna2ConvHeader << kRdna2ConvInt8Extra;
+    os << "\ngroupshared int g_splitK[512];\n\n[WaveSize(32)]\n[numthreads(32, 1, 2)]\n";
+    os << "void mlfi_4k_pass" << p.passId << "(uint3 _gid : SV_GroupID, uint3 _tid : SV_DispatchThreadID, uint3 _gtid : SV_GroupThreadID) {\n";
+    os << "    uint gx = _gid.x, gy = _gid.y, gz = _gid.z, lane = _gtid.x & 31u, kz = WaveReadLaneFirst(_gtid.z);\n";
+    os << "    IM16 ia = ZeroIAcc16();\n";
+    os << "    uint row0 = 4160u * gy + (gx << 10u) + " << p.inBase << "u + lane * 32u;\n";
+    os << "    uint wBase = " << tl->dstWeightOff << "u + gz * 13824u;\n";
+    os << "    uint icStart = kz * 3u;\n";
+    os << "    [loop] for (uint k = 0u; k < 3u; ++k) {\n";
+    os << "        uint ic = icStart + k;\n";
+    os << "        uint sIc = row0 + ic * 307840u;\n";
+    os << "        uint wIc = wBase + ic * 2304u;\n";
+    os << "        [loop] for (uint dy = 0u; dy < 3u; ++dy) {\n";
+    os << "            uint sRow = sIc + dy * 4160u;\n";
+    os << "            uint wRow = wIc + dy * 768u;\n";
+    os << "            [loop] for (uint dx = 0u; dx < 3u; ++dx) {\n";
+    if (readPreQ) {
+        os << "                Gemm16Int8(wRow + dx * 256u, ScratchBuffer.Load4(sRow + dx * 32u), ia);\n";
+    } else {
+        os << "                uint off = sRow + dx * 32u;\n";
+        os << "                uint4 q = QuantClampU8ToI8(ScratchBuffer.Load4(off), ScratchBuffer.Load4(off + 16u), " << invS << "f);\n";
+        os << "                Gemm16Int8(wRow + dx * 256u, q, ia);\n";
+    }
+    os << "            }\n";
+    os << "        }\n";
+    os << "    }\n";
+    os << "    if (kz == 1u) {\n";
+    emitSplitKStoreI16(os, "        ", "lane");
+    os << "    }\n";
+    os << "    GroupMemoryBarrierWithGroupSync();\n";
+    os << "    if (kz == 0u) {\n";
+    emitSplitKAddI16(os, "        ", "lane");
+    os << "        WM16 c = LoadBiasAcc16(" << p.Bias0 << "u + (gz << 6u));\n";
+    os << "        DequantAdd16Static(" << tl->dstScaleOff << "u + gz * 64u, ia, c);\n";
+    os << "        uint centerRel = 307840u * gz + 4160u * (gy + 1u) + ((gx << 10u) | 32u);\n";
+    if (readPreQ) {
+        os << "        c = LeakyRelu02Acc16(AddAcc16(c, LoadScratchI8StaticAsAcc16(centerRel + " << p.inBase << "u, lane, " << actS << "f)));\n";
+    } else {
+        os << "        c = LeakyRelu02Acc16(AddAcc16(c, LoadScratchAcc16(centerRel + " << p.inBase << "u, lane)));\n";
+    }
+    os << "        uint4 tsz = tensorSizes[" << p.cbIdx << "u];\n";
+    os << "        uint px = (gx << 5u) | lane;\n";
+    os << "        bool oob = (px >= tsz.x) || (gy >= tsz.y);\n";
+    if (writePreQ) {
+        os << "        StoreScratchI8Static(centerRel + " << p.outBase << "u, lane, MaskZeroAcc16(c, oob), " << invS << "f);\n";
+    } else {
+        os << "        StoreScratch16(centerRel + " << p.outBase << "u, lane, MaskZeroAcc16(c, oob));\n";
+    }
+    os << "    }\n";
+    os << "}\n";
+    return os.str();
+}
+
+static std::string genRes128_static(const ResBlock128& p, const rdna2_int8::ArenaLayout& arena, bool readPreQ, bool writePreQ) {
+    const auto* tl = arena.find(p.passId, 0);
+    const float invS = 127.0f / rdna2_int8::K_SCALE_RES128;
+    const float actS = rdna2_int8::K_SCALE_RES128 / 127.0f;
+    std::ostringstream os;
+    os.precision(9);
+    if (!readPreQ) {
+        os << "// Experimental INT8 DP4A v6 STATIC Chain-Entry FP16->PreQ 128->128 ResBlock for mlfi_4k_pass" << p.passId << "\n";
+        os << kRdna2ConvHeader << kRdna2ConvInt8Extra << "\ngroupshared float g_splitK[1536];\n\n[WaveSize(32)]\n[numthreads(32, 1, 4)]\n";
+        os << "void mlfi_4k_pass" << p.passId << "(uint3 _gid : SV_GroupID, uint3 _tid : SV_DispatchThreadID, uint3 _gtid : SV_GroupThreadID) {\n";
+        os << "    uint gx = _gid.x, gy = _gid.y, gz = _gid.z, lane = _gtid.x & 31u, kz = WaveReadLaneFirst(_gtid.z);\n";
+        os << "    WM16 c = ZeroAcc16();\n";
+        os << "    uint row0 = 2112u * gy + (gx << 10u) + " << p.inBase << "u;\n";
+        os << "    uint wBase = " << p.W0 << "u + gz * 36864u; uint icStart = kz << 1u;\n";
+        os << "    [loop] for (uint k = 0u; k < 2u; ++k) {\n";
+        os << "        uint ic = icStart + k; uint sIc = row0 + ic * 80256u; uint wIc = wBase + ic * 4608u;\n";
+        os << "        [loop] for (uint dy = 0u; dy < 3u; ++dy) {\n";
+        os << "            uint sRow = sIc + dy * 2112u; uint wRow = wIc + dy * 1536u;\n";
+        os << "            [loop] for (uint dx = 0u; dx < 3u; ++dx) Gemm16Scalar(wRow + dx * 512u, LoadScratchTileB(sRow + dx * 32u, lane), c);\n";
+        os << "        }\n    }\n";
+        os << "    if (kz > 0u) {\n";
+        emitSplitKStore16(os, "        ", "(kz - 1u) * 512u + lane");
+        os << "    }\n    GroupMemoryBarrierWithGroupSync();\n    if (kz == 0u) {\n";
+        os << "        [unroll] for (uint s = 0u; s < 3u; ++s) {\n";
+        emitSplitKAdd16(os, "            ", "s * 512u + lane");
+        os << "        }\n";
+        os << "        WM16 bias = LoadBiasAcc16(" << p.Bias0 << "u + (gz << 6u));\n";
+        os << "        uint centerRel = 80256u * gz + 2112u * (gy + 1u) + ((gx << 10u) | 32u);\n";
+        os << "        c = LeakyRelu02Acc16(AddAcc16(AddAcc16(c, bias), LoadScratchAcc16(centerRel + " << p.inBase << "u, lane)));\n";
+        os << "        uint4 tsz = tensorSizes[" << p.cbIdx << "u]; uint px = (gx << 5u) | lane; bool oob = (px >= tsz.x) || (gy >= tsz.y);\n";
+        os << "        StoreScratchI8Static(centerRel + " << p.outBase << "u, lane, MaskZeroAcc16(c, oob), " << invS << "f);\n";
+        os << "    }\n}\n";
+        return os.str();
+    }
+    os << "// Experimental INT8 DP4A v6 STATIC Pure-INT32 Split-K=4 (~24 VGPRs!) 128->128 3x3 ResBlock for mlfi_4k_pass" << p.passId << "\n";
+    os << kRdna2ConvHeader << kRdna2ConvInt8Extra;
+    os << "\ngroupshared int g_splitK[1536];\n\n[WaveSize(32)]\n[numthreads(32, 1, 4)]\n";
+    os << "void mlfi_4k_pass" << p.passId << "(uint3 _gid : SV_GroupID, uint3 _tid : SV_DispatchThreadID, uint3 _gtid : SV_GroupThreadID) {\n";
+    os << "    uint gx = _gid.x, gy = _gid.y, gz = _gid.z, lane = _gtid.x & 31u, kz = WaveReadLaneFirst(_gtid.z);\n";
+    os << "    IM16 ia = ZeroIAcc16();\n";
+    os << "    uint row0 = 2112u * gy + (gx << 10u) + " << p.inBase << "u + lane * 32u;\n";
+    os << "    uint wBase = " << tl->dstWeightOff << "u + gz * 18432u;\n";
+    os << "    uint icStart = kz << 1u;\n";
+    os << "    [loop] for (uint k = 0u; k < 2u; ++k) {\n";
+    os << "        uint ic = icStart + k;\n";
+    os << "        uint sIc = row0 + ic * 80256u;\n";
+    os << "        uint wIc = wBase + ic * 2304u;\n";
+    os << "        [loop] for (uint dy = 0u; dy < 3u; ++dy) {\n";
+    os << "            uint sRow = sIc + dy * 2112u;\n";
+    os << "            uint wRow = wIc + dy * 768u;\n";
+    os << "            [loop] for (uint dx = 0u; dx < 3u; ++dx) {\n";
+    if (readPreQ) {
+        os << "                Gemm16Int8(wRow + dx * 256u, ScratchBuffer.Load4(sRow + dx * 32u), ia);\n";
+    } else {
+        os << "                uint off = sRow + dx * 32u;\n";
+        os << "                uint4 q = QuantClampU8ToI8(ScratchBuffer.Load4(off), ScratchBuffer.Load4(off + 16u), " << invS << "f);\n";
+        os << "                Gemm16Int8(wRow + dx * 256u, q, ia);\n";
+    }
+    os << "            }\n";
+    os << "        }\n";
+    os << "    }\n";
+    os << "    if (kz > 0u) {\n";
+    emitSplitKStoreI16(os, "        ", "(kz - 1u) * 512u + lane");
+    os << "    }\n";
+    os << "    GroupMemoryBarrierWithGroupSync();\n";
+    os << "    if (kz == 0u) {\n";
+    os << "        [unroll] for (uint s = 0u; s < 3u; ++s) {\n";
+    emitSplitKAddI16(os, "            ", "s * 512u + lane");
+    os << "        }\n";
+    os << "        WM16 c = LoadBiasAcc16(" << p.Bias0 << "u + (gz << 6u));\n";
+    os << "        DequantAdd16Static(" << tl->dstScaleOff << "u + gz * 64u, ia, c);\n";
+    os << "        uint centerRel = 80256u * gz + 2112u * (gy + 1u) + ((gx << 10u) | 32u);\n";
+    if (readPreQ) {
+        os << "        c = LeakyRelu02Acc16(AddAcc16(c, LoadScratchI8StaticAsAcc16(centerRel + " << p.inBase << "u, lane, " << actS << "f)));\n";
+    } else {
+        os << "        c = LeakyRelu02Acc16(AddAcc16(c, LoadScratchAcc16(centerRel + " << p.inBase << "u, lane)));\n";
+    }
+    os << "        uint4 tsz = tensorSizes[" << p.cbIdx << "u];\n";
+    os << "        uint px = (gx << 5u) | lane;\n";
+    os << "        bool oob = (px >= tsz.x) || (gy >= tsz.y);\n";
+    if (writePreQ) {
+        os << "        StoreScratchI8Static(centerRel + " << p.outBase << "u, lane, MaskZeroAcc16(c, oob), " << invS << "f);\n";
+    } else {
+        os << "        StoreScratch16(centerRel + " << p.outBase << "u, lane, MaskZeroAcc16(c, oob));\n";
+    }
+    os << "    }\n";
+    os << "}\n";
+    return os.str();
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) {
-        std::fprintf(stderr, "Usage: %s <out_rdna2_dir> [--int8]\n", argv[0]);
+        std::fprintf(stderr, "Usage: %s <out_rdna2_dir> [--int8|--int8-static]\n", argv[0]);
         return 1;
     }
     std::string outDir = argv[1];
-    bool useInt8 = false;
+    int int8Mode = 0; // 0=FP16, 1=Dynamic INT8, 2=Static INT8 v6
     for (int i = 2; i < argc; ++i) {
-        if (std::strcmp(argv[i], "--int8") == 0) useInt8 = true;
+        if (std::strcmp(argv[i], "--int8") == 0) int8Mode = 1;
+        else if (std::strcmp(argv[i], "--int8-static") == 0) int8Mode = 2;
     }
     if (!outDir.empty() && outDir.back() != '\\' && outDir.back() != '/') outDir.push_back('/');
     auto writeS = [&](int pn, const std::string& s) {
         std::ofstream f(outDir + "mlfi_4k_pass" + std::to_string(pn) + "_rdna2.hlsl", std::ios::binary);
         f.write(s.data(), s.size());
     };
-    if (useInt8) {
-        const auto arena = rdna2_int8::buildArenaLayout();
+    if (int8Mode == 2) {
+        const auto arena = rdna2_int8::buildArenaLayout(true);
+        writeS(22,  gen22());
+        writeS(24,  gen24());
+        writeS(115, gen115());
+        writeS(154, gen154());
+        writeS(156, gen156());
+        writeS(166, gen166());
+        writeS(186, gen186_static(arena));
+        writeS(188, gen188());
+        for (const auto& p : kUpsample2x2) writeS(p.passId, genUpsample2x2_static(p, arena));
+        for (const auto& p : kConv32)      writeS(p.passId, genConv32(p));
+        for (size_t i = 0; i < kRes48.size(); ++i)  writeS(kRes48[i].passId,  genRes48_static(kRes48[i],  arena, i > 0, i + 1 < kRes48.size()));
+        for (const auto& p : kPlanar3x3)   writeS(p.passId, genPlanar3x3_static(p, arena));
+        for (const auto& p : kStride2)     writeS(p.passId, genStride2(p));
+        for (size_t i = 0; i < kRes96.size(); ++i)  writeS(kRes96[i].passId,  genRes96_static(kRes96[i],  arena, i > 0, i + 1 < kRes96.size()));
+        for (size_t i = 0; i < kRes128.size(); ++i) writeS(kRes128[i].passId, genRes128_static(kRes128[i], arena, i > 0, i + 1 < kRes128.size()));
+        std::printf("Generated 45 Experimental INT8 DP4A v6 STATIC (Selective Pure-INT32) RDNA 2 shaders!\n");
+    } else if (int8Mode == 1) {
+        const auto arena = rdna2_int8::buildArenaLayout(false);
         writeS(22,  gen22());
         writeS(24,  gen24());
         writeS(115, gen115());
@@ -2092,12 +2784,12 @@ int main(int argc, char** argv) {
         writeS(188, gen188());
         for (const auto& p : kUpsample2x2) writeS(p.passId, genUpsample2x2_int8(p, arena));
         for (const auto& p : kConv32)      writeS(p.passId, genConv32(p));
-        for (size_t i = 0; i < kRes48.size(); ++i)  writeS(kRes48[i].passId,  genRes48_preq(kRes48[i],  arena, i > 0, i + 1 < kRes48.size()));
+        for (const auto& p : kRes48)       writeS(p.passId, genRes48(p));
         for (const auto& p : kPlanar3x3)   writeS(p.passId, genPlanar3x3_int8(p, arena));
         for (const auto& p : kStride2)     writeS(p.passId, genStride2(p));
-        for (size_t i = 0; i < kRes96.size(); ++i)  writeS(kRes96[i].passId,  genRes96_preq(kRes96[i],  arena, i > 0, i + 1 < kRes96.size()));
+        for (const auto& p : kRes96)       writeS(p.passId, genRes96(p));
         for (size_t i = 0; i < kRes128.size(); ++i) writeS(kRes128[i].passId, genRes128_preq(kRes128[i], arena, i > 0, i + 1 < kRes128.size()));
-        std::printf("Generated 45 Experimental INT8 DP4A v5 (Pre-Quantized Zero-Loop-Barrier ResBlocks + Shared-LDS Upsample/Planar) RDNA 2 shaders!\n");
+        std::printf("Generated 45 Experimental INT8 DP4A Safe-Dynamic (Selective) RDNA 2 shaders!\n");
     } else {
         writeS(22,  gen22());
         writeS(24,  gen24());

@@ -869,10 +869,11 @@ static void setTeleBackendPath(const char* p, const char* fbReason = nullptr) {
     g_mfg.tele.setBackendPath(p, fbReason);
     int gen = 0;
     if (p) {
-        if (strstr(p, "RDNA4"))      gen = 4;
-        else if (strstr(p, "RDNA3")) gen = 3;
-        else if (strstr(p, "INT8"))  gen = 28;
-        else if (strstr(p, "RDNA2")) gen = 2;
+        if (strstr(p, "RDNA4"))           gen = 4;
+        else if (strstr(p, "RDNA3"))      gen = 3;
+        else if (strstr(p, "INT8-STATIC")) gen = 29;
+        else if (strstr(p, "INT8"))       gen = 28;
+        else if (strstr(p, "RDNA2"))      gen = 2;
     }
     g_mfg.backendArchGen.store(gen, std::memory_order_release);
 }

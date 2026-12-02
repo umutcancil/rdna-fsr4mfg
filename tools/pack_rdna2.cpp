@@ -28,15 +28,16 @@ struct PackHeader {
 
 int main(int argc, char** argv) {
     if (argc < 4) {
-        fprintf(stderr, "Usage: %s <rdna2_dxbc_dir> <island_dxbc_dir> <out_rdna2_shaders.bin> [--int8]\n", argv[0]);
+        fprintf(stderr, "Usage: %s <rdna2_dxbc_dir> <island_dxbc_dir> <out_rdna2_shaders.bin> [--int8|--int8-static]\n", argv[0]);
         return 1;
     }
     std::string r2Dir = argv[1];
     std::string islDir = argv[2];
     std::string outPath = argv[3];
-    bool isInt8 = false;
+    int int8Mode = 0; // 0=FP16, 1=INT8 Dynamic, 2=INT8 Static
     for (int i = 4; i < argc; ++i) {
-        if (strcmp(argv[i], "--int8") == 0) isInt8 = true;
+        if (strcmp(argv[i], "--int8") == 0) int8Mode = 1;
+        else if (strcmp(argv[i], "--int8-static") == 0) int8Mode = 2;
     }
     if (!r2Dir.empty() && r2Dir.back() != '\\' && r2Dir.back() != '/') r2Dir.push_back('/');
     if (!islDir.empty() && islDir.back() != '\\' && islDir.back() != '/') islDir.push_back('/');
@@ -97,7 +98,7 @@ int main(int argc, char** argv) {
     comp.resize(finalComp);
 
     PackHeader hdr;
-    hdr.magic    = isInt8 ? 0x38493252u : 0x48533252u; // 'R2I8' or 'R2SH'
+    hdr.magic    = (int8Mode == 2) ? 0x53493252u : ((int8Mode == 1) ? 0x38493252u : 0x48533252u); // 'R2IS', 'R2I8', or 'R2SH'
     hdr.count    = (uint32_t)entries.size();
     hdr.rawSize  = (uint32_t)raw.size();
     hdr.compSize = (uint32_t)comp.size();
@@ -105,7 +106,8 @@ int main(int argc, char** argv) {
     std::ofstream of(outPath, std::ios::binary);
     of.write((const char*)&hdr, sizeof(hdr));
     of.write((const char*)comp.data(), comp.size());
+    const char* tag = (int8Mode == 2) ? " INT8-STATIC" : ((int8Mode == 1) ? " INT8-DYN" : "");
     printf("Packed %u RDNA2%s shaders: raw=%u B -> compressed=%u B (%.2fx ratio!)\n",
-        hdr.count, isInt8 ? " INT8-DP4A" : "", hdr.rawSize, hdr.compSize, double(hdr.rawSize) / double(hdr.compSize));
+        hdr.count, tag, hdr.rawSize, hdr.compSize, double(hdr.rawSize) / double(hdr.compSize));
     return 0;
 }
