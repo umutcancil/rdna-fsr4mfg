@@ -1421,11 +1421,11 @@ static std::string gen48_int8_static_bcf(const FasterNetPass& p, const rdna2_int
     os << "        p0.r10 += asfloat(sHq[2][2][lane]) + asfloat(sHq[6][2][lane]); p0.r11 += asfloat(sHq[2][3][lane]) + asfloat(sHq[6][3][lane]);\n";
     os << "        p0.r12 += asfloat(sHq[3][0][lane]) + asfloat(sHq[7][0][lane]); p0.r13 += asfloat(sHq[3][1][lane]) + asfloat(sHq[7][1][lane]);\n";
     os << "        p0.r14 += asfloat(sHq[3][2][lane]) + asfloat(sHq[7][2][lane]); p0.r15 += asfloat(sHq[3][3][lane]) + asfloat(sHq[7][3][lane]);\n";
-    os << "        uint4 q0 = QuantFastAcc16ToI8(p0, " << invFN << "f);\n";
+    os << "        uint4 q0 = QuantClampAcc16ToI8(p0, " << invFN << "f);\n";
     os << "        sYq[0][0][lane] = q0.x; sYq[0][1][lane] = q0.y; sYq[0][2][lane] = q0.z; sYq[0][3][lane] = q0.w;\n";
     os << "    } else {\n";
     os << "        uint bOff = ScrFp16(inCenter + z * 2097664u) + lane * 32u;\n";
-    os << "        uint4 qz = QuantFastU8ToI8(ScratchBuffer.Load4(bOff), ScratchBuffer.Load4(bOff + 16u), " << invFN << "f);\n";
+    os << "        uint4 qz = QuantClampU8ToI8(ScratchBuffer.Load4(bOff), ScratchBuffer.Load4(bOff + 16u), " << invFN << "f);\n";
     os << "        sYq[z][0][lane] = qz.x; sYq[z][1][lane] = qz.y; sYq[z][2][lane] = qz.z; sYq[z][3][lane] = qz.w;\n";
     os << "    }\n";
     os << "    GroupMemoryBarrierWithGroupSync();\n";
@@ -1440,7 +1440,7 @@ static std::string gen48_int8_static_bcf(const FasterNetPass& p, const rdna2_int
     os << "        }\n";
     os << "        WM16 h = LoadBiasAcc16(" << (p.W0 + 7040u) << "u + oc * 64u);\n";
     os << "        DequantAdd16Static(" << tl2->dstScaleOff << "u + oc * 64u, ia2, h);\n";
-    os << "        uint4 hq = QuantFastReluAcc16ToI8(h, " << invFNH << "f);\n";
+    os << "        uint4 hq = QuantClampReluAcc16ToI8(h, " << invFNH << "f);\n";
     os << "        sHq[oc][0][lane] = hq.x; sHq[oc][1][lane] = hq.y; sHq[oc][2][lane] = hq.z; sHq[oc][3][lane] = hq.w;\n";
     os << "    }\n";
     os << "    GroupMemoryBarrierWithGroupSync();\n";

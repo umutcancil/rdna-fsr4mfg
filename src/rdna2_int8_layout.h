@@ -28,7 +28,7 @@ static constexpr uint32_t INT8_ARENA_BASE     = 11181568u; // 256-byte aligned r
 
 // Static per-tensor activation ranges (calibrated strictly on Scene 0 Normal SDR;
 // clamping to [-127, +127] ensures safe saturation with zero wraparound on OOD inputs).
-static constexpr float K_SCALE_RES192   =  8.0f;
+static constexpr float K_SCALE_RES192   =  3.0f;
 static constexpr float K_SCALE_RES128   =  4.0f;
 static constexpr float K_SCALE_RES96    = 16.0f;
 static constexpr float K_SCALE_RES48    = 12.0f;

@@ -202,7 +202,10 @@ struct EngineState {
     uint64_t          dfgLastSwitchTick = 0;
     uint64_t          dfgLastDownTick = 0;
     uint64_t          dfgDownBackoffMs = 2500ULL;
+    uint64_t          dfgProbeBackoffMs = 12000ULL;
     uint64_t          dfgProbeReadySinceTick = 0;
+    uint64_t          dfgLightSceneSinceTick = 0;
+    int               dfgBlockedDownMult = 0;
     double            dfgPreProbeUtil = 0.0;
     double            dfgProbeFailUtil = 0.0;
     uint64_t          dfgLastStallTick = 0;
@@ -899,7 +902,10 @@ static void onConfigureFg(bool enabled, bool hasPresentCb) {
         g_mfg.dfgDownSinceTick = 0;
         g_mfg.dfgLastDownTick = 0;
         g_mfg.dfgDownBackoffMs = 2500ULL;
+        g_mfg.dfgProbeBackoffMs = 12000ULL;
         g_mfg.dfgProbeReadySinceTick = 0;
+        g_mfg.dfgLightSceneSinceTick = 0;
+        g_mfg.dfgBlockedDownMult = 0;
         g_mfg.dfgProbeFailUtil = 0.0;
         g_mfg.lastSeenDispatchSeq.store(g_mfg.dispatchedFrameSeq.load(std::memory_order_acquire), std::memory_order_release);
     }
@@ -1709,7 +1715,10 @@ static HRESULT handleProxyPresent(
         g_mfg.dfgDownSinceTick = 0;
         g_mfg.dfgLastDownTick = 0;
         g_mfg.dfgDownBackoffMs = 2500ULL;
+        g_mfg.dfgProbeBackoffMs = 12000ULL;
         g_mfg.dfgProbeReadySinceTick = 0;
+        g_mfg.dfgLightSceneSinceTick = 0;
+        g_mfg.dfgBlockedDownMult = 0;
         g_mfg.dfgProbeFailUtil = 0.0;
         saveSettingsToIni(cfg, curMult, multChanged);
     }
@@ -1757,8 +1766,9 @@ static HRESULT handleProxyPresent(
         const bool haveGpu          = g_mfg.gpuProbeReady && (g_mfg.gpuProbeSamples >= 2);
         const double gpuUtilNow     = g_mfg.emaGpuUtil;
         if (haveGpu) {
-            // Stepping down 1 multiplier also frees ~3.5% GPU time (1 fewer pass190 + blit)
-            const double effGpuUtil     = std::clamp(gpuUtilNow - ((curMult > 2) ? 0.035 : 0.0), 0.12, 1.0);
+            // Use raw D3DKMT utilization without optimistic subtraction (under VRR cap Async Compute
+            // overlap already under-reports true linear load by ~5-12% on RDNA 2/3).
+            const double effGpuUtil     = std::clamp(gpuUtilNow, 0.12, 1.0);
             const double gpuUncappedFps = curBaseFps / effGpuUtil;
             rawBaseFps = std::min(cpuUncappedFps, gpuUncappedFps);
         }
@@ -1767,27 +1777,47 @@ static HRESULT handleProxyPresent(
         }
         const double maxOutCur = rawBaseFps * (double)curMult;
 
-        // Reset anti-ping-pong backoff as soon as GPU load genuinely drops (scene got lighter!)
-        if (g_mfg.dfgDownBackoffMs > 2500ULL) {
-            const bool utilDropped = haveGpu && ((gpuUtilNow < 0.62) ||
-                (g_mfg.dfgProbeFailUtil > 0.10 && gpuUtilNow <= g_mfg.dfgProbeFailUtil - 0.08));
-            const bool longHeadroom = (nowTick - g_mfg.dfgLastSwitchTick >= 15000ULL) &&
-                curMult > 2 && rawBaseFps * (double)(curMult - 1) >= targetOutFps * 1.15;
-            if (utilDropped || longHeadroom) {
-                g_mfg.dfgDownBackoffMs = 2500ULL;
-                g_mfg.dfgProbeFailUtil = 0.0;
+        // Reset anti-ping-pong backoff ONLY after a genuine, sustained (2.5s) drop to a lighter scene
+        // (never on normal +-8% gameplay utilization jitter!).
+        if (g_mfg.dfgDownBackoffMs > 2500ULL || g_mfg.dfgProbeBackoffMs > 12000ULL || g_mfg.dfgBlockedDownMult != 0) {
+            const bool utilCollapsed      = haveGpu && (gpuUtilNow < 0.55);
+            const bool utilClearBelowFail = haveGpu && (g_mfg.dfgProbeFailUtil > 0.10) &&
+                (gpuUtilNow <= g_mfg.dfgProbeFailUtil - 0.16) && (gpuUtilNow < 0.72);
+            const bool hugeHeadroom       = (curMult > 2) &&
+                (rawBaseFps * (double)(curMult - 1) >= targetOutFps * 1.25);
+            if (utilCollapsed || utilClearBelowFail || hugeHeadroom) {
+                if (g_mfg.dfgLightSceneSinceTick == 0) g_mfg.dfgLightSceneSinceTick = nowTick;
+                if (nowTick - g_mfg.dfgLightSceneSinceTick >= 2500ULL) {
+                    g_mfg.dfgDownBackoffMs       = 2500ULL;
+                    g_mfg.dfgProbeBackoffMs      = 12000ULL;
+                    g_mfg.dfgBlockedDownMult     = 0;
+                    g_mfg.dfgProbeFailUtil       = 0.0;
+                    g_mfg.dfgLightSceneSinceTick = 0;
+                }
+            } else {
+                g_mfg.dfgLightSceneSinceTick = 0;
             }
+        } else {
+            g_mfg.dfgLightSceneSinceTick = 0;
         }
 
-        const double downMargin = 0.95;
+        // Require +6% projected headroom for direct step-down (hysteresis vs <85% step-up + D3DKMT noise margin).
+        const double downMargin = 1.06;
         const bool directDownReady = (curMult > 2) && (rawBaseFps * (double)(curMult - 1) >= targetOutFps * downMargin);
-        const bool probeEligible = (curMult > 2) && (g_mfg.emaVrrWaitMs >= 1.5) && (!haveGpu || gpuUtilNow < 0.93);
+        // Speculative DVFS probe is strictly gated: requires real VRR sleep, plausible headroom even with DVFS
+        // boost, and NEVER re-probes the same multiplier unless GPU load drops meaningfully below the failed level.
+        const bool blockedAtCurMult = haveGpu && (g_mfg.dfgBlockedDownMult == curMult) &&
+            (g_mfg.dfgProbeFailUtil > 0.10) && (gpuUtilNow >= g_mfg.dfgProbeFailUtil - 0.08);
+        const bool probeEligible = (curMult > 2) && (g_mfg.emaVrrWaitMs >= 2.0) &&
+            (!haveGpu || gpuUtilNow < 0.84) &&
+            (rawBaseFps * (double)(curMult - 1) >= targetOutFps * 0.82) &&
+            !blockedAtCurMult;
         if (probeEligible) {
             if (g_mfg.dfgProbeReadySinceTick == 0) g_mfg.dfgProbeReadySinceTick = nowTick;
         } else {
             g_mfg.dfgProbeReadySinceTick = 0;
         }
-        const uint64_t probeDelayMs = std::max<uint64_t>(3000ULL, g_mfg.dfgDownBackoffMs);
+        const uint64_t probeDelayMs = std::max<uint64_t>(g_mfg.dfgProbeBackoffMs, g_mfg.dfgDownBackoffMs);
         const bool probeDownReady = probeEligible &&
             (nowTick - g_mfg.dfgProbeReadySinceTick >= probeDelayMs) &&
             (nowTick - g_mfg.dfgLastSwitchTick >= probeDelayMs);
@@ -1805,15 +1835,25 @@ static HRESULT handleProxyPresent(
             if (g_mfg.dfgUpSinceTick == 0) g_mfg.dfgUpSinceTick = nowTick;
             g_mfg.dfgDownSinceTick = 0;
             if ((nowTick - g_mfg.dfgUpSinceTick >= 1200ULL) && (nowTick - g_mfg.dfgLastSwitchTick >= 1500ULL)) {
-                if (g_mfg.dfgLastDownTick > 0 && (nowTick - g_mfg.dfgLastDownTick) < 6000ULL) {
-                    g_mfg.dfgDownBackoffMs = std::min<uint64_t>(30000ULL, (g_mfg.dfgDownBackoffMs * 5ULL) / 2ULL);
-                    if (g_mfg.dfgPreProbeUtil > 0.10) g_mfg.dfgProbeFailUtil = g_mfg.dfgPreProbeUtil;
-                }
                 int newMult = std::min(curMult + 1, 6);
+                // Any Step-UP within 25 seconds of a Step-DOWN means the lower multiplier couldn't hold targetOut:
+                // lock out speculative re-probing at newMult and escalate backoff aggressively.
+                if (g_mfg.dfgLastDownTick > 0 && (nowTick - g_mfg.dfgLastDownTick) < 25000ULL) {
+                    g_mfg.dfgDownBackoffMs  = std::min<uint64_t>(45000ULL, (g_mfg.dfgDownBackoffMs * 5ULL) / 2ULL);
+                    g_mfg.dfgProbeBackoffMs = std::min<uint64_t>(90000ULL, g_mfg.dfgProbeBackoffMs * 3ULL);
+                    if (g_mfg.dfgPreProbeUtil > 0.10) {
+                        if (g_mfg.dfgBlockedDownMult == newMult && g_mfg.dfgProbeFailUtil > 0.10)
+                            g_mfg.dfgProbeFailUtil = std::min(g_mfg.dfgProbeFailUtil, g_mfg.dfgPreProbeUtil);
+                        else
+                            g_mfg.dfgProbeFailUtil = g_mfg.dfgPreProbeUtil;
+                    }
+                    g_mfg.dfgBlockedDownMult = newMult;
+                }
                 if (g_mfg.log) {
-                    g_mfg.log("[RDNA-MLFG] DFG: Step UP %dx -> %dx (estBase=%.1f FPS, curBase=%.1f, capBase=%.1f, gpu=%.0f%%, cpu=%.1f, targetOut=%.1f FPS, backoff=%llums)\n",
+                    g_mfg.log("[RDNA-MLFG] DFG: Step UP %dx -> %dx (estBase=%.1f FPS, curBase=%.1f, capBase=%.1f, gpu=%.0f%%, cpu=%.1f, targetOut=%.1f FPS, backoff=%llums, probe=%llums)\n",
                         curMult, newMult, rawBaseFps, curBaseFps, cappedBaseAtNext, haveGpu ? (gpuUtilNow * 100.0) : -1.0,
-                        cpuUncappedFps, targetOutFps, (unsigned long long)g_mfg.dfgDownBackoffMs);
+                        cpuUncappedFps, targetOutFps, (unsigned long long)g_mfg.dfgDownBackoffMs,
+                        (unsigned long long)g_mfg.dfgProbeBackoffMs);
                 }
                 curMult = newMult;
                 g_mfg.multiplier.store(curMult, std::memory_order_release);
@@ -1822,6 +1862,7 @@ static HRESULT handleProxyPresent(
                 g_mfg.dfgLastSwitchTick = nowTick;
                 g_mfg.dfgUpSinceTick = 0;
                 g_mfg.dfgProbeReadySinceTick = 0;
+                g_mfg.dfgLightSceneSinceTick = 0;
             }
         } else if (directDownReady || probeDownReady) {
             if (g_mfg.dfgDownSinceTick == 0) g_mfg.dfgDownSinceTick = nowTick;
@@ -1845,6 +1886,7 @@ static HRESULT handleProxyPresent(
                 g_mfg.dfgPreProbeUtil = haveGpu ? gpuUtilNow : 0.0;
                 g_mfg.dfgDownSinceTick = 0;
                 g_mfg.dfgProbeReadySinceTick = 0;
+                g_mfg.dfgLightSceneSinceTick = 0;
             }
         } else {
             g_mfg.dfgUpSinceTick = 0;
