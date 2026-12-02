@@ -542,7 +542,8 @@ public:
 
             if (cfg.dfgAuto) {
                 if (cfg.vrrMode == VRR_OFF) {
-                    snprintf(line, sizeof(line), "DFG : [X] AUTO (SET VRR/TGT)");
+                    int autoOutInt = (int)(((detectedMonHz >= 30 ? (double)detectedMonHz : (double)effHz) * 0.965) + 0.5);
+                    snprintf(line, sizeof(line), "DFG : [X] AUTO SCALE %3d FPS", autoOutInt);
                 } else {
                     snprintf(line, sizeof(line), "DFG : [X] AUTO FILL %3d FPS", vrrOutInt);
                 }

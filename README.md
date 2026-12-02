@@ -33,11 +33,19 @@ This project is an open-source DirectX 12 wrapper and Multi-Frame Generation eng
 | In-Game DX12 Overlay (`Home`) | Interactive top-right profile button (`NATIVE / BALANCED / FAST` with technical backend reveal & restart notice), multiplier pills, frame timings, HDR transfer handling, GPU timestamps, and `COLLECT LOG [ENTER]`. |
 | DX12 Game Hook & OS Support | Intercepts standard and monolithic FidelityFX DX12 layouts, unlocks Windows 10, verifies `_orig.dll`, and includes a `>4K` safety guard. |
 
+### Live In-Game Showcase (RX 7800 XT @ 1440p — Crimson Desert)
+
 <p align="center">
-  <img src="docs/images/overlay.png" alt="RDNA MLFG [Home] DX12 overlay screenshot" width="640">
+  <img src="docs/images/crimson_desert_mfg_preview.webp" alt="Crimson Desert live 2x to 6x Multi-Frame Generation preview on RX 7800 XT 1440p" width="800">
 </p>
 
-*In-game `[Home]` DX12 compute overlay (`docs/images/overlay.png`; animated GIFs or updated UI previews can be added under `docs/images/`).*
+*Live `2× → 4× → 5× → 6×` Multi-Frame Generation switching in Crimson Desert (`2560×1440`, RX 7800 XT, `RDNA3 FP16 NATIVE`) with the interactive `[Home]` DX12 overlay.*
+
+<p align="center">
+  <img src="docs/images/crimson_desert_2x_4x_5x_6x_grid.jpg" alt="Crimson Desert 2x, 4x, 5x, and 6x live HUD comparison grid on RX 7800 XT 1440p" width="880">
+</p>
+
+*Side-by-side live `[Home]` overlay captures on RX 7800 XT (`2560×1440`, FSR Quality, Anti-Lag 2 active): **`2×` (`133.2 FPS`, `1.54 ms` MLFG)** · **`4×` (`223.5 FPS`, `1.97 ms` MLFG)** · **`5×` (`281.5 FPS`, `2.23 ms` MLFG)** · **`6×` (`287.4 FPS`, `2.63 ms` MLFG)**.*
 
 ---
 
@@ -91,7 +99,7 @@ Only configurations backed by evidence in this repository and its benchmark/veri
 
 | GPU Generation | Card | Game / Suite | Version | Status |
 | :--- | :--- | :--- | :--- | :--- |
-| RDNA 3 | AMD Radeon RX 7800 XT | Cyberpunk 2077 (1440p), Crimson Desert (1440p) & DX12 Verification Suite | v1.0.0–v1.5.4-preview.2 | Tested |
+| RDNA 3 | AMD Radeon RX 7800 XT | Cyberpunk 2077 (1440p), Crimson Desert (1440p, `2×–6×` + `DFG`) & DX12 Verification Suite | v1.0.0–v1.5.4-preview.3 | Tested |
 | RDNA 3 / 3.5 | Other RX 7000 GPUs & 780M / 890M / 8060S APUs | — | — | Untested (`TODO` — reports welcome) |
 | RDNA 2 | AMD Radeon RX 6800 | Cyberpunk 2077 (1440p, `2×–6×` `FAST`, plus `int8b` `NATIVE / BALANCED / FAST`) & 1440p Pacing Suite | v1.5.2–v1.5.4-preview.2 | Tested (`FAST` verified in `v1.5.4-preview.2`; `NATIVE/BALANCED/DFG` pending) |
 | RDNA 2 | AMD Radeon RX 6700 XT | Cyberpunk 2077 | v1.5.3 | Tested |

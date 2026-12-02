@@ -600,18 +600,19 @@ static uint32_t handleAmdPacerHookImpl(
         if (dtP >= loTicks && dtP <= hiTicks) {
             int64_t sampleT = dtP;
             const bool aboveVrr = (!vrrCapped) || (g_mfg.pacerLastBaseT > vrrFloorTicks + (int64_t)(0.5 * qpcMs));
-            if (aboveVrr && g_mfg.pacerLastBaseT > loTicks && dtP < (g_mfg.pacerLastBaseT * 993LL) / 1000LL) {
+            // Only unwind genuine sustained speedups (>=3.5% faster for 6 consecutive frames), never normal +-3ms render jitter!
+            if (aboveVrr && g_mfg.pacerLastBaseT > loTicks && dtP < (g_mfg.pacerLastBaseT * 965LL) / 1000LL) {
                 g_mfg.pacerDecayStreak++;
             } else {
                 g_mfg.pacerDecayStreak = 0;
             }
-            if (g_mfg.pacerDecayStreak >= 4) {
-                const int64_t pullT = std::clamp((g_mfg.pacerLastBaseT * 88LL) / 100LL, std::max(loTicks, vrrFloorTicks), hiTicks);
+            if (g_mfg.pacerDecayStreak >= 6) {
+                const int64_t pullT = std::clamp((g_mfg.pacerLastBaseT * 95LL) / 100LL, std::max(loTicks, vrrFloorTicks), hiTicks);
                 sampleT = pullT;
                 for (int i = 0; i < g_mfg.pacerRingCount; ++i) {
                     if (g_mfg.pacerRing[i] > pullT) g_mfg.pacerRing[i] = pullT;
                 }
-                g_mfg.pacerDecayStreak = 2;
+                g_mfg.pacerDecayStreak = 3;
                 g_mfg.ratchetUnwindCount.fetch_add(1, std::memory_order_relaxed);
             }
             g_mfg.pacerRing[g_mfg.pacerRingIdx] = sampleT;
@@ -635,7 +636,12 @@ static uint32_t handleAmdPacerHookImpl(
             if (g_mfg.pacerRingCount >= 6) {
                 trueBaseT = (sum - mn - mx) / (int64_t)(g_mfg.pacerRingCount - 2); // outlier-immune trimmed mean
             } else {
-                trueBaseT = sum / (int64_t)g_mfg.pacerRingCount;
+                // Blend early post-switch samples with game EMA so a single short frame after mode switch
+                // can never collapse baseT (e.g. 22.8ms -> 16.9ms -> 9.5ms dtR2G0 spike).
+                const double earlySeedMs = std::clamp(g_mfg.emaGameBaseDtMs.load(std::memory_order_relaxed), 3.0, 120.0);
+                const int64_t earlySeedT = std::max(vrrFloorTicks, (int64_t)(earlySeedMs * qpcMs));
+                const int64_t ringMeanT  = sum / (int64_t)g_mfg.pacerRingCount;
+                trueBaseT = (ringMeanT * (int64_t)g_mfg.pacerRingCount + earlySeedT * 2LL) / (int64_t)(g_mfg.pacerRingCount + 2);
             }
         }
     }
@@ -647,17 +653,11 @@ static uint32_t handleAmdPacerHookImpl(
 
     if (mult >= 2 && mult <= 6) {
         // Drive AMD's native delay[0] & delay[1] sleeps OUTSIDE the R_n lock for ALL FG modes (2x..6x):
-        //   - Replaces AMD's stock variance-shrinking halfDelta (avg*0.5 - stddev*kVar - safetyOffset) on 2x as well,
-        //     eliminating alternating short/long intervals and full-base-frame P99 spikes!
         //   - At VRR ceiling: 99.2% leaves ~0.14 ms margin so R_n always frees proxy buffer before next VRR tick.
-        //   - Above VRR ceiling / VRR OFF: 98.2% keeps pipeline full (fifo=2) and prevents upward ratchet.
-        //   - Open-loop 5x/6x RDNA2 SW-WMMA G0 floor compensation (ZERO feedback loop with d1T!):
-        //     When hardware MLFG GPU time > 4.0 ms (RDNA2 SW-WMMA ~7.5 ms on RX 6800), G0 cannot physically arrive
-        //     faster than ~0.60 * mlfgGpuMs (~4.5 ms). On 5x/6x when nominal stepT < g0Floor, subtracting the bounded
-        //     open-loop deficit (<= 1.4 ms) from d1T breaks the B = dtR2G0/(1-(N-1)/N*0.982) ceiling cleanly without
-        //     touching 2x/3x/4x or RDNA 3/4!
+        //   - Above VRR ceiling / VRR OFF / 360Hz GPU-bound: 99.0% minimizes systematic dtR2G0 undershoot on 5x/6x
+        //     while keeping pipeline full (fifo=2) and preventing upward ratchet.
         const bool atVrrCeiling = vrrCapped && (baseT <= vrrFloorTicks + (int64_t)(0.5 * qpcMs));
-        const int64_t effBaseT  = atVrrCeiling ? ((baseT * 992LL) / 1000LL) : ((baseT * 982LL) / 1000LL);
+        const int64_t effBaseT  = atVrrCeiling ? ((baseT * 992LL) / 1000LL) : ((baseT * 990LL) / 1000LL);
         const int64_t stepT     = std::max<int64_t>(1, effBaseT / (int64_t)mult);
         int64_t compT = 0;
         if (!atVrrCeiling && mult >= 5) {
@@ -1753,6 +1753,14 @@ static HRESULT handleProxyPresent(
             cfg.vrrMode, effHz, cfg.vrrManualHz, cfg.dfgAuto, cfg.dfgTargetFps);
     }
     const double vrrMaxOutFps = (cfg.vrrMode == VRR_OFF) ? 0.0 : ((double)effHz * 0.965); // e.g. 231.6 FPS @ 240Hz, 139.0 FPS @ 144Hz
+    const double monFallbackOutFps = (monHz >= 30) ? ((double)monHz * 0.965) : (double)cfg.dfgTargetFps;
+    // DFG scaling goal NEVER collapses to 0 when VRR=OFF:
+    //   - DfgAuto=1 + VRR!=OFF -> fills VRR ceiling (e.g. 231.6 FPS @ 240Hz)
+    //   - DfgAuto=1 + VRR==OFF -> scales toward active monitor refresh (without engaging VRR limiter!)
+    //   - DfgAuto=0 (Fixed TGT) -> always targets & locks cfg.dfgTargetFps (even if VRR=OFF!)
+    const double dfgGoalOutFps = (cfg.selectedMode == MODE_DFG)
+        ? (cfg.dfgAuto ? ((vrrMaxOutFps >= 40.0) ? vrrMaxOutFps : monFallbackOutFps) : (double)cfg.dfgTargetFps)
+        : vrrMaxOutFps;
     const double targetOutFps = (cfg.selectedMode == MODE_DFG)
         ? (cfg.dfgAuto ? vrrMaxOutFps : (double)cfg.dfgTargetFps)
         : vrrMaxOutFps;
@@ -1771,10 +1779,9 @@ static HRESULT handleProxyPresent(
     }
 
     // 5. Zero-Jitter Integer Dynamic MFG (DFG 2x <-> 3x <-> 4x <-> 5x <-> 6x) + DVFS Headroom Probe:
-    //    Maintains pure 0.00 ms 1/N frame spacing on a steady integer multiplier, avoids premature step-ups
-    //    (requires < 90% of targetOutFps sustained for 800 ms), and uses a periodic DVFS Headroom Probe when
-    //    VRR-capped so GPU downclocking can NEVER trap DFG at a high multiplier!
-    if (cfg.selectedMode == MODE_DFG && fgOn && targetOutFps >= 40.0) {
+    //    Scales cleanly for BOTH VRR-Auto AND Fixed Target FPS (TGT) AND VRR-OFF (scales toward monitor Hz),
+    //    with a clean [0.92 .. 1.06] hysteresis band (zero 2x->3x dead-zone and zero ping-pong!).
+    if (cfg.selectedMode == MODE_DFG && fgOn && dfgGoalOutFps >= 40.0) {
         const double curBaseFps     = 1000.0 / std::max(2.0, g_mfg.emaGameBaseDtMs.load(std::memory_order_relaxed));
         const double cpuUncappedFps = 1000.0 / std::max(1.5, g_mfg.emaUncappedRenderMs);
         double rawBaseFps           = cpuUncappedFps;
@@ -1799,7 +1806,7 @@ static HRESULT handleProxyPresent(
             const bool utilClearBelowFail = haveGpu && (g_mfg.dfgProbeFailUtil > 0.10) &&
                 (gpuUtilNow <= g_mfg.dfgProbeFailUtil - 0.16) && (gpuUtilNow < 0.72);
             const bool hugeHeadroom       = (curMult > 2) &&
-                (rawBaseFps * (double)(curMult - 1) >= targetOutFps * 1.25);
+                (rawBaseFps * (double)(curMult - 1) >= dfgGoalOutFps * 1.25);
             if (utilCollapsed || utilClearBelowFail || hugeHeadroom) {
                 if (g_mfg.dfgLightSceneSinceTick == 0) g_mfg.dfgLightSceneSinceTick = nowTick;
                 if (nowTick - g_mfg.dfgLightSceneSinceTick >= 2500ULL) {
@@ -1816,16 +1823,16 @@ static HRESULT handleProxyPresent(
             g_mfg.dfgLightSceneSinceTick = 0;
         }
 
-        // Require +6% projected headroom for direct step-down (hysteresis vs <85% step-up + D3DKMT noise margin).
+        // Require +6% projected headroom for direct step-down (clean 14% hysteresis vs <92% step-up!).
         const double downMargin = 1.06;
-        const bool directDownReady = (curMult > 2) && (rawBaseFps * (double)(curMult - 1) >= targetOutFps * downMargin);
+        const bool directDownReady = (curMult > 2) && (rawBaseFps * (double)(curMult - 1) >= dfgGoalOutFps * downMargin);
         // Speculative DVFS probe is strictly gated: requires real VRR sleep, plausible headroom even with DVFS
         // boost, and NEVER re-probes the same multiplier unless GPU load drops meaningfully below the failed level.
         const bool blockedAtCurMult = haveGpu && (g_mfg.dfgBlockedDownMult == curMult) &&
             (g_mfg.dfgProbeFailUtil > 0.10) && (gpuUtilNow >= g_mfg.dfgProbeFailUtil - 0.08);
         const bool probeEligible = (curMult > 2) && (g_mfg.emaVrrWaitMs >= 2.0) &&
             (!haveGpu || gpuUtilNow < 0.84) &&
-            (rawBaseFps * (double)(curMult - 1) >= targetOutFps * 0.82) &&
+            (rawBaseFps * (double)(curMult - 1) >= dfgGoalOutFps * 0.84) &&
             !blockedAtCurMult;
         if (probeEligible) {
             if (g_mfg.dfgProbeReadySinceTick == 0) g_mfg.dfgProbeReadySinceTick = nowTick;
@@ -1837,22 +1844,21 @@ static HRESULT handleProxyPresent(
             (nowTick - g_mfg.dfgProbeReadySinceTick >= probeDelayMs) &&
             (nowTick - g_mfg.dfgLastSwitchTick >= probeDelayMs);
 
-        // Base-FPS preservation + loading-stall guard:
-        //   1) Ignore Step-UP for 2500 ms after any >100 ms game loading/shader hitch (prevents false 5x->6x spikes).
-        //   2) Require >=15% output deficit (maxOutCur < 85% of target) AND never sacrifice >12% of real Base FPS
-        //      (targetOutFps / (curMult + 1) >= rawBaseFps * 0.88). E.g. @240Hz (231.6), 55 FPS stays 4X (220 Out, 55 Base)
-        //      instead of stepping to 5X (46.3 Base); 70 FPS stays 3X (210 Out, 70 Base) instead of 4X (57.9 Base).
-        const bool recentStall = (g_mfg.dfgLastStallTick > 0) && ((nowTick - g_mfg.dfgLastStallTick) < 2500ULL);
+        // Step-UP guard:
+        //   1) Ignore Step-UP for 2000 ms after any >100 ms game loading/shader hitch.
+        //   2) Step UP whenever projected output is >=8% below goal (maxOutCur < dfgGoalOutFps * 0.92),
+        //      and ensure next multiplier's capped base stays playable (>= 28 FPS; NEVER blocks 2x->3x at 60-80 FPS!).
+        const bool recentStall = (g_mfg.dfgLastStallTick > 0) && ((nowTick - g_mfg.dfgLastStallTick) < 2000ULL);
         const int nextMult = curMult + 1;
-        const double cappedBaseAtNext = targetOutFps / (double)nextMult;
-        const bool basePreservedForUp = (cappedBaseAtNext >= rawBaseFps * 0.88);
-        if (curMult < 6 && !recentStall && maxOutCur < targetOutFps * 0.85 && basePreservedForUp) {
+        const double cappedBaseAtNext = dfgGoalOutFps / (double)nextMult;
+        const bool basePlayableAtNext = (cappedBaseAtNext >= 28.0) || (curMult == 2);
+        if (curMult < 6 && !recentStall && maxOutCur < dfgGoalOutFps * 0.92 && basePlayableAtNext) {
             if (g_mfg.dfgUpSinceTick == 0) g_mfg.dfgUpSinceTick = nowTick;
             g_mfg.dfgDownSinceTick = 0;
-            if ((nowTick - g_mfg.dfgUpSinceTick >= 1200ULL) && (nowTick - g_mfg.dfgLastSwitchTick >= 1500ULL)) {
-                int newMult = std::min(curMult + 1, 6);
-                // Any Step-UP within 25 seconds of a Step-DOWN means the lower multiplier couldn't hold targetOut:
-                // lock out speculative re-probing at newMult and escalate backoff aggressively.
+            if ((nowTick - g_mfg.dfgUpSinceTick >= 850ULL) && (nowTick - g_mfg.dfgLastSwitchTick >= 1200ULL)) {
+                int idealMult = std::clamp((int)std::ceil((dfgGoalOutFps * 0.97) / std::max(20.0, rawBaseFps)), curMult + 1, 6);
+                while (idealMult > curMult + 1 && (dfgGoalOutFps / (double)idealMult) < 28.0) idealMult--;
+                int newMult = (maxOutCur < dfgGoalOutFps * 0.72) ? idealMult : std::min(curMult + 1, 6);
                 if (g_mfg.dfgLastDownTick > 0 && (nowTick - g_mfg.dfgLastDownTick) < 25000ULL) {
                     g_mfg.dfgDownBackoffMs  = std::min<uint64_t>(45000ULL, (g_mfg.dfgDownBackoffMs * 5ULL) / 2ULL);
                     g_mfg.dfgProbeBackoffMs = std::min<uint64_t>(90000ULL, g_mfg.dfgProbeBackoffMs * 3ULL);
@@ -1865,9 +1871,9 @@ static HRESULT handleProxyPresent(
                     g_mfg.dfgBlockedDownMult = newMult;
                 }
                 if (g_mfg.log) {
-                    g_mfg.log("[RDNA-MLFG] DFG: Step UP %dx -> %dx (estBase=%.1f FPS, curBase=%.1f, capBase=%.1f, gpu=%.0f%%, cpu=%.1f, targetOut=%.1f FPS, backoff=%llums, probe=%llums)\n",
-                        curMult, newMult, rawBaseFps, curBaseFps, cappedBaseAtNext, haveGpu ? (gpuUtilNow * 100.0) : -1.0,
-                        cpuUncappedFps, targetOutFps, (unsigned long long)g_mfg.dfgDownBackoffMs,
+                    g_mfg.log("[RDNA-MLFG] DFG: Step UP %dx -> %dx (estBase=%.1f FPS, curBase=%.1f, capBase=%.1f, gpu=%.0f%%, cpu=%.1f, goalOut=%.1f FPS, backoff=%llums, probe=%llums)\n",
+                        curMult, newMult, rawBaseFps, curBaseFps, dfgGoalOutFps / (double)newMult, haveGpu ? (gpuUtilNow * 100.0) : -1.0,
+                        cpuUncappedFps, dfgGoalOutFps, (unsigned long long)g_mfg.dfgDownBackoffMs,
                         (unsigned long long)g_mfg.dfgProbeBackoffMs);
                 }
                 curMult = newMult;
@@ -1888,9 +1894,9 @@ static HRESULT handleProxyPresent(
             if (fireDirect || probeDownReady) {
                 int newMult = curMult - 1;
                 if (g_mfg.log) {
-                    g_mfg.log("[RDNA-MLFG] DFG: Step DOWN (%s) %dx -> %dx (estBase=%.1f FPS, curBase=%.1f, vrrWait=%.1fms, gpu=%.0f%%, cpu=%.1f, targetOut=%.1f FPS)\n",
+                    g_mfg.log("[RDNA-MLFG] DFG: Step DOWN (%s) %dx -> %dx (estBase=%.1f FPS, curBase=%.1f, vrrWait=%.1fms, gpu=%.0f%%, cpu=%.1f, goalOut=%.1f FPS)\n",
                         fireDirect ? "direct" : "dvfs-probe", curMult, newMult, rawBaseFps, curBaseFps,
-                        g_mfg.emaVrrWaitMs, haveGpu ? (gpuUtilNow * 100.0) : -1.0, cpuUncappedFps, targetOutFps);
+                        g_mfg.emaVrrWaitMs, haveGpu ? (gpuUtilNow * 100.0) : -1.0, cpuUncappedFps, dfgGoalOutFps);
                 }
                 curMult = newMult;
                 g_mfg.multiplier.store(curMult, std::memory_order_release);
@@ -1953,11 +1959,11 @@ static HRESULT handleProxyPresent(
         if (dtMs >= 100.0 || gameEngineMs >= 100.0) {
             g_mfg.dfgLastStallTick = nowTick;
         }
-        // Update pacing EMA only for normal frames (< 100 ms; ignores loading/shader hitches!)
+        // Update pacing EMA symmetrically for normal frames (< 100 ms; ignores loading/shader hitches!)
+        // Symmetric alpha prevents downward bias under +-3ms GPU variance (which previously inflated DFG curBaseFps +11%!).
         if (dtMs > 2.0 && dtMs < 100.0) {
             double oldEma = g_mfg.emaGameBaseDtMs.load(std::memory_order_relaxed);
-            double alpha = (dtMs < oldEma) ? 0.35 : 0.10;
-            double ema = oldEma * (1.0 - alpha) + dtMs * alpha;
+            double ema = oldEma * 0.85 + dtMs * 0.15;
             g_mfg.emaGameBaseDtMs.store(ema, std::memory_order_relaxed);
         }
         // Always update overlay telemetry (even during stalls up to 1000 ms, and down to 0.25 ms matching outDtMs!) so overlay NEVER lies!
@@ -2248,7 +2254,7 @@ static HRESULT handleRealPresent(
     QueryPerformanceCounter(&r1);
     if (doDiag && g_mfg.log) {
         double rMs = 1000.0 * double(r1.QuadPart - r0.QuadPart) / double(g_mfg.qpcFreq.QuadPart);
-        double gapLastToRealMs = (!ent.isGenerated && g_mfg.lastGenLastPresentQpc > 0 && g_mfg.qpcFreq.QuadPart > 0)
+        double gapLastToRealMs = (!ent.isGenerated && ent.mult >= 3 && g_mfg.lastGenLastPresentQpc > 0 && g_mfg.qpcFreq.QuadPart > 0)
             ? (1000.0 * double(r0.QuadPart - g_mfg.lastGenLastPresentQpc) / double(g_mfg.qpcFreq.QuadPart)) : 0.0;
         g_mfg.log("[RDNA-MLFG] MFG-DIAG REAL: isGen=%d mult=%d fifo=%zu si=%u fl=0x%X dtPrev=%.2fms gapG2R=%.2fms callMs=%.2fms\n",
             ent.isGenerated ? 1 : 0, ent.mult, fifoLeft, syncInterval, flags, dtSincePrevRealMs, gapLastToRealMs, rMs);
