@@ -120,12 +120,12 @@ cbuffer OverlayCB : register(b0) {
     uint  compactMode;
     uint  transferMode;
     uint  numRows;
-    uint  selectedRow;      // 0=MODE, 1=VRR, 2=DFG_TARGET, 3=COLLECT_LOG
+    uint  selectedRow;      // 0=MODE, 1=VRR, 2=DFG_TARGET, 3=COLLECT_LOG, 4=HEADER_PROFILE
     uint  activeMult;       // 2..6 (live scale when DFG active)
     uint  telemetryEnabled; // 1=enabled, 0=disabled (dims COLLECT LOG row)
-    uint  cbPad0;
-    uint  cbPad1;
-    uint  cbPad2;
+    uint  headerPillX0;     // right-aligned header profile button left X (0=disabled)
+    uint  headerPillFlags;  // bit0=focused, bit1=pendingRestart, bit2=isRdna2, bit3=techInfo
+    uint  headerPillX1;     // right-aligned header profile button right X
     uint4 textPacked[55];   // 880 bytes = 11 rows x 80 chars
 };
 RWTexture2D<float4> g_patch : register(u0);
@@ -194,8 +194,29 @@ void main(uint3 tid : SV_DispatchThreadID) {
         cardAlpha = 0.85f;
     }
 
-    // Highlight currently focused interactive row (selectedRow: 0=MODE, 1=VRR, 2=DFG_TARGET, 3=bottom-right COLLECT LOG)
+    // Highlight currently focused interactive row (selectedRow: 0=MODE, 1=VRR, 2=DFG_TARGET, 3=COLLECT_LOG, 4=HEADER_PROFILE)
+    bool hdrFocused = ((headerPillFlags & 1u) != 0u);
+    bool hdrPending = ((headerPillFlags & 2u) != 0u);
+    bool hdrRdna2   = ((headerPillFlags & 4u) != 0u);
+    bool hdrTech    = ((headerPillFlags & 8u) != 0u);
+    float3 warnAmber = float3(1.00f, 0.78f, 0.20f);
+
     if (compactMode == 0u && !isBorder) {
+        if (headerPillX1 > headerPillX0 && y >= 5u && y < 27u && x >= headerPillX0 && x < headerPillX1) {
+            bool pb = (x == headerPillX0 || x + 1u == headerPillX1 || y == 5u || y == 26u);
+            if (hdrFocused && x < headerPillX0 + 3u) {
+                cardCol = hdrPending ? warnAmber : accent;
+                cardAlpha = 0.98f;
+            } else if (pb) {
+                cardCol = hdrPending ? warnAmber : (hdrFocused ? accent : (hdrRdna2 ? float3(0.32f, 0.54f, 0.76f) : float3(0.22f, 0.34f, 0.46f)));
+                cardAlpha = 0.96f;
+            } else {
+                cardCol = hdrPending
+                    ? (hdrFocused ? float3(0.24f, 0.17f, 0.05f) : float3(0.16f, 0.12f, 0.04f))
+                    : (hdrFocused ? float3(0.11f, 0.22f, 0.34f) : float3(0.08f, 0.16f, 0.25f));
+                cardAlpha = 0.94f;
+            }
+        }
         if (selectedRow < 3u) {
             uint hlY0 = (selectedRow == 0u) ? 34u : ((selectedRow == 1u) ? 62u : 88u);
             uint hlY1 = hlY0 + 24u;
@@ -208,7 +229,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
                     cardAlpha = 0.90f;
                 }
             }
-        } else if (y >= 253u && y < 266u && x >= 374u && x < 500u) {
+        } else if (selectedRow == 3u && y >= 253u && y < 266u && x >= 374u && x < 500u) {
             if (x < 377u) {
                 cardCol = (telemetryEnabled != 0u) ? accent : float3(0.38f, 0.42f, 0.48f);
                 cardAlpha = 0.96f;
@@ -275,7 +296,13 @@ void main(uint3 tid : SV_DispatchThreadID) {
             uint ch = getChar(rowIdx, col);
             if (sampleGlyph(ch, subX, subY)) {
                 float3 textCol = float3(0.96f, 0.98f, 1.0f);
-                if (compactMode == 0u && rowIdx == 0u) textCol = (col >= 16u) ? float3(0.58f, 0.68f, 0.78f) : accent;
+                if (compactMode == 0u && rowIdx == 0u) {
+                    if (col < 16u) textCol = accent;
+                    else if (hdrPending) textCol = float3(1.00f, 0.85f, 0.32f);
+                    else if (hdrFocused || hdrTech) textCol = float3(0.98f, 0.99f, 1.00f);
+                    else textCol = hdrRdna2 ? float3(0.84f, 0.92f, 1.00f) : float3(0.68f, 0.78f, 0.88f);
+                }
+                else if (compactMode == 0u && rowIdx == 8u && hdrPending) textCol = warnAmber;
                 else if (compactMode == 0u && rowIdx == 10u && col >= 50u) textCol = (telemetryEnabled == 0u) ? float3(0.38f, 0.42f, 0.48f) : ((selectedRow == 3u) ? float3(0.96f, 0.98f, 1.0f) : float3(0.72f, 0.80f, 0.88f));
                 else if (compactMode == 0u && rowIdx >= 8u) textCol = float3(0.72f, 0.80f, 0.88f);
                 outRgb = encodeOutput(textCol);

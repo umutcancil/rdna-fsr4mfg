@@ -32,8 +32,8 @@ static constexpr float K_SCALE_RES192   =  3.0f;
 static constexpr float K_SCALE_RES128   =  4.0f;
 static constexpr float K_SCALE_RES96    = 16.0f;
 static constexpr float K_SCALE_RES48    = 12.0f;
-static constexpr float K_SCALE_P154_IN  = 32.0f;
-static constexpr float K_SCALE_P154_OUT = 32.0f;
+static constexpr float K_SCALE_P154_IN  = 48.0f;
+static constexpr float K_SCALE_P154_OUT = 24.0f;
 static constexpr float K_SCALE_FN48     = 48.0f;
 static constexpr float K_SCALE_FN48_H   = 48.0f;
 static constexpr float K_SCALE_FN64     = 48.0f;
@@ -113,8 +113,11 @@ static inline std::vector<TensorSpec> buildTensorSpecs(bool staticMode = false) 
     // Standalone passes
     v.push_back({ 22, 0, KIND_TILED_16x16, 116096u,                staticMode ? 6u  : (6u * 6u * 3u), staticMode ? 54u : 3u,  6u, sAct(K_SCALE_PLANAR)});
     v.push_back({ 24, 0, KIND_TILED_16x16, 282368u,                staticMode ? 12u : (12u * 6u),     staticMode ? 24u : 4u, 12u, sAct(K_SCALE_PLANAR)});
+    v.push_back({ 61, 0, KIND_TILED_16x16, 5996032u,               staticMode ? 8u  : (8u * 4u),      staticMode ? 16u : 4u,  8u, sAct(K_SCALE_PLANAR)});
+    v.push_back({ 90, 0, KIND_TILED_16x16, 8553856u,               staticMode ? 6u  : (6u * 3u),      staticMode ? 12u : 4u,  6u, sAct(K_SCALE_PLANAR)});
     v.push_back({115, 0, KIND_TILED_16x16, 9964672u,               staticMode ? 2u  : (2u * 2u),      staticMode ?  8u : 4u,  2u, sAct(K_SCALE_PLANAR)});
-    v.push_back({154, 0, KIND_TILED_16x16, 10354560u,              staticMode ? 2u  : (2u * 2u * 3u), staticMode ? 18u : 3u,  2u, sAct(K_SCALE_P154_IN)});
+    v.push_back({145, 0, KIND_UPSAMPLE_2x2, 10337920u,             2u * 4u,                           3u,                     2u, sAct(K_SCALE_RES48)});
+    v.push_back({154, 0, KIND_TILED_16x16, 10354560u,              2u * 2u * 3u,                   3u,                     2u, 1.0f}); // dynamic 2-wave 0-BC in both INT8 profiles (RGB+MV range!)
     v.push_back({156, 0, KIND_TILED_16x16, 10373120u,              staticMode ? 3u  : (3u * 2u),      staticMode ?  8u : 4u,  3u, sAct(K_SCALE_P154_OUT)});
     v.push_back({166, 0, KIND_TILED_16x16, initFp16Off(10434816u), staticMode ? 4u  : (4u * 3u),      staticMode ? 12u : 4u,  4u, sAct(K_SCALE_FN48)});
     v.push_back({186, 0, KIND_UPSAMPLE_2x2, initFp16Off(10641536u), 2u * 4u,                          3u,                     2u, 1.0f}); // dynamic in both INT8 profiles (faster & 0% clip!)

@@ -412,9 +412,9 @@ try {
     Invoke-Checked (Join-Path $ToolsDir "gen_rdna2_conv.exe")       @($R2Int8Dir, "--int8")
     Invoke-Checked (Join-Path $ToolsDir "gen_rdna2_fasternet.exe")  @($R2Int8Dir, "--int8")
     $r2Int8Passes = @(
-        4,6,12,14,22,24,26,29,32,35,38,41,44,47,50,57,59,63,65,67,69,71,73,75,77,79,
-        86,88,92,94,96,98,100,102,104,106,108,115,117,119,
-        121,124,127,130,133,136,139,142,154,156,158,160,162,164,
+        4,6,12,14,22,24,26,29,32,35,38,41,44,47,50,57,59,61,63,65,67,69,71,73,75,77,79,
+        86,88,90,92,94,96,98,100,102,104,106,108,115,117,119,
+        121,124,127,130,133,136,139,142,145,154,156,158,160,162,164,
         166,168,170,172,174,176,178,180,182,184,186
     )
     $r2Int8Tasks = foreach ($pn in $r2Int8Passes) {
@@ -431,19 +431,30 @@ try {
 
     Write-Host "[3c/4] Building experimental RDNA 2 INT8-STATIC (aggressive PTQ) shader pack..." -ForegroundColor Cyan
     Copy-Item (Join-Path $R2Dir "*.dxbc") $R2Int8SDir -Force
+    $R2Int8SOddDir = Join-Path $R2Int8SDir "odd"
+    New-Item -ItemType Directory -Path $R2Int8SOddDir -Force | Out-Null
+    Copy-Item (Join-Path $IslandDir "mlfi_4k_pass*_fp16.dxbc") $R2Int8SOddDir -Force
     Invoke-Checked (Join-Path $ToolsDir "gen_rdna2_conv.exe")       @($R2Int8SDir, "--int8-static")
     Invoke-Checked (Join-Path $ToolsDir "gen_rdna2_fasternet.exe")  @($R2Int8SDir, "--int8-static")
-    $r2Int8STasks = foreach ($pn in $r2Int8Passes) {
-        [pscustomobject]@{
+    $r2Int8STasks = @()
+    foreach ($pn in $r2Int8Passes) {
+        $r2Int8STasks += [pscustomobject]@{
             Label   = "rdna2-int8-static pass$pn"
             Args    = "-T cs_6_6 -E mlfi_4k_pass$pn -enable-16bit-types -O3 -Fo `"$(Join-Path $R2Int8SDir "mlfi_4k_pass${pn}_rdna2.dxbc")`" `"$(Join-Path $R2Int8SDir "mlfi_4k_pass${pn}_rdna2.hlsl")`""
+            OutFile = $null
+        }
+    }
+    foreach ($pn in @(159, 161, 163, 169, 171, 173, 175, 179, 181, 183)) {
+        $r2Int8STasks += [pscustomobject]@{
+            Label   = "rdna2-int8-static odd-noop pass$pn"
+            Args    = "-T cs_6_6 -E mlfi_4k_pass$pn -O3 -Fo `"$(Join-Path $R2Int8SOddDir "mlfi_4k_pass${pn}_fp16.dxbc")`" `"$(Join-Path $R2Int8SDir "mlfi_4k_pass${pn}_fp16.hlsl")`""
             OutFile = $null
         }
     }
     Invoke-DxcBatch $r2Int8STasks $Jobs
 
     $r2Int8SOut = Join-Path $TargetDir "rdna2_int8_static_shaders.bin"
-    Invoke-Checked (Join-Path $ToolsDir "pack_rdna2.exe") @($R2Int8SDir, $IslandDir, $r2Int8SOut, "--int8-static")
+    Invoke-Checked (Join-Path $ToolsDir "pack_rdna2.exe") @($R2Int8SDir, $R2Int8SOddDir, $r2Int8SOut, "--int8-static")
 
     Write-Host "[4/4] Caching shader packs & FSR 4.0.2 core DLL in $LocalCache (shared across ALL games)..." -ForegroundColor Cyan
     if (!$NoCacheCopy) {
@@ -457,7 +468,7 @@ try {
         if ([IO.Path]::GetFullPath($r2Int8Out) -ne [IO.Path]::GetFullPath($r2Int8Cache))    { Copy-Item $r2Int8Out $r2Int8Cache -Force }
         if ([IO.Path]::GetFullPath($r2Int8SOut) -ne [IO.Path]::GetFullPath($r2Int8SCache))  { Copy-Item $r2Int8SOut $r2Int8SCache -Force }
         if ([IO.Path]::GetFullPath($OrigDllAbs) -ne [IO.Path]::GetFullPath($coreCache))     { Copy-Item $OrigDllAbs $coreCache -Force }
-        Set-Content (Join-Path $LocalCache "shader_pack_ver.txt") "v1.5.4-int8b" -NoNewline
+        Set-Content (Join-Path $LocalCache "shader_pack_ver.txt") "v1.5.4-preview" -NoNewline
     }
     Write-Host "SUCCESS! Local shader packs & global FSR 4.0.2 core ready:" -ForegroundColor Green
     Write-Host "  - $r3Out" -ForegroundColor Green

@@ -98,7 +98,8 @@ struct EngineState {
 
     // Runtime user-configurable multiplier: 2 (passthrough), 3..6 (3x..6x MFG)
     std::atomic<int> multiplier{2};
-    std::atomic<int> backendArchGen{0}; // 0=uninitialized, 2=RDNA2, 3=RDNA3, 4=RDNA4
+    std::atomic<int> backendArchGen{0}; // 0=uninitialized, 2=RDNA2, 28=RDNA2-DYN, 29=RDNA2-STATIC, 3=RDNA3, 4=RDNA4
+    std::atomic<int> activeRdna2Int8{0}; // live loaded RDNA2 INT8 profile (0=NATIVE, 1=BALANCED, 2=FAST)
     std::atomic<bool> fgConfiguredEnabled{false};
     std::atomic<uint64_t> lastFgDispatchTick{0};
 
@@ -853,10 +854,12 @@ static void initEngine(
     if (cfg.vrrMode < VRR_MANUAL || cfg.vrrMode > VRR_OFF) cfg.vrrMode = VRR_AUTO;
     cfg.vrrManualHz  = std::clamp(cfg.vrrManualHz, 30, 600);
     cfg.dfgTargetFps = std::clamp(cfg.dfgTargetFps, 40, 600);
+    cfg.rdna2Int8    = std::clamp(cfg.rdna2Int8, 0, 2);
     {
         std::lock_guard<std::mutex> lk(g_mfg.cfgMtx);
         g_mfg.uiCfg = cfg;
     }
+    g_mfg.activeRdna2Int8.store(cfg.rdna2Int8, std::memory_order_release);
     g_mfg.atomicSelectedMode.store(cfg.selectedMode, std::memory_order_release);
     g_mfg.vrrMode = cfg.vrrMode;
     int startMult = (cfg.selectedMode == MODE_DFG) ? 2 : cfg.selectedMode;
@@ -879,6 +882,10 @@ static void setTeleBackendPath(const char* p, const char* fbReason = nullptr) {
         else if (strstr(p, "RDNA2"))      gen = 2;
     }
     g_mfg.backendArchGen.store(gen, std::memory_order_release);
+    if (gen == 2 || gen == 28 || gen == 29) {
+        int liveI8 = (gen == 29) ? 2 : ((gen == 28) ? 1 : 0);
+        g_mfg.activeRdna2Int8.store(liveI8, std::memory_order_release);
+    }
 }
 static void onTeleDeviceBound(ID3D12Device* dev) { g_mfg.tele.bindAdapterFromDevice(dev); }
 static void onTeleFgCreate(uint32_t dW, uint32_t dH, uint32_t rW, uint32_t rH) { g_mfg.tele.onFgCreate(dW, dH, rW, rH); }
@@ -947,14 +954,19 @@ static void saveSettingsToIni(const OverlaySettings& cfg, int activeMult, bool m
     WritePrivateProfileStringA("Settings", "DfgAuto", cfg.dfgAuto ? "1" : "0", g_mfg.iniPath.c_str());
     snprintf(buf, sizeof(buf), "%d", cfg.dfgTargetFps);
     WritePrivateProfileStringA("Settings", "DfgTargetFps", buf, g_mfg.iniPath.c_str());
+    const int archGen = g_mfg.backendArchGen.load(std::memory_order_relaxed);
+    if (archGen == 2 || archGen == 28 || archGen == 29) {
+        snprintf(buf, sizeof(buf), "%d", std::clamp(cfg.rdna2Int8, 0, 2));
+        WritePrivateProfileStringA("Settings", "RDNA2Int8", buf, g_mfg.iniPath.c_str());
+    }
 
     if (g_mfg.log) {
         const char* vrrStr = (cfg.vrrMode == VRR_AUTO) ? "AUTO" : (cfg.vrrMode == VRR_OFF ? "OFF" : "MANUAL");
         char modeStr[16];
         if (cfg.selectedMode == MODE_DFG) snprintf(modeStr, sizeof(modeStr), "DFG");
         else snprintf(modeStr, sizeof(modeStr), "%dX", cfg.selectedMode);
-        g_mfg.log("[RDNA-MLFG] MFG: Settings saved -> Mode=%s (active=%dx) VrrMode=%s(%d) ManualHz=%d DfgAuto=%d DfgTarget=%d\n",
-            modeStr, activeMult, vrrStr, cfg.vrrMode, cfg.vrrManualHz, cfg.dfgAuto ? 1 : 0, cfg.dfgTargetFps);
+        g_mfg.log("[RDNA-MLFG] MFG: Settings saved -> Mode=%s (active=%dx) VrrMode=%s(%d) ManualHz=%d DfgAuto=%d DfgTarget=%d RDNA2Int8=%d\n",
+            modeStr, activeMult, vrrStr, cfg.vrrMode, cfg.vrrManualHz, cfg.dfgAuto ? 1 : 0, cfg.dfgTargetFps, cfg.rdna2Int8);
     }
 }
 
@@ -1459,7 +1471,8 @@ static void submitSubFrameBlitAsync(
             g_mfg.tele.getBenchElapsedSec(),
             g_mfg.backendArchGen.load(std::memory_order_relaxed),
             g_mfg.tele.telemetryEnabled.load(std::memory_order_relaxed),
-            g_mfg.tele.collectLogState.load(std::memory_order_relaxed));
+            g_mfg.tele.collectLogState.load(std::memory_order_relaxed),
+            g_mfg.activeRdna2Int8.load(std::memory_order_relaxed));
     }
 
     submitPresentCmdAsync(slot);
@@ -1703,7 +1716,9 @@ static HRESULT handleProxyPresent(
     { std::lock_guard<std::mutex> lk(g_mfg.cfgMtx); cfg = g_mfg.uiCfg; }
     bool toggleBench = false;
     bool collectLog  = false;
-    if (g_mfg.overlay.pollInput(g_mfg.gameHwnd, cfg, monHz, &toggleBench, teleOn, &collectLog)) {
+    const int curArchGen = g_mfg.backendArchGen.load(std::memory_order_relaxed);
+    const int curLiveI8  = g_mfg.activeRdna2Int8.load(std::memory_order_relaxed);
+    if (g_mfg.overlay.pollInput(g_mfg.gameHwnd, cfg, monHz, &toggleBench, teleOn, &collectLog, curArchGen, curLiveI8)) {
         bool multChanged = false;
         if (cfg.selectedMode != MODE_DFG && curMult != cfg.selectedMode) {
             curMult = cfg.selectedMode;

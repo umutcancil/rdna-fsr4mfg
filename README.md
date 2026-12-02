@@ -1,17 +1,21 @@
 # RDNA MLFG + Multi-Frame Generation
 
-[![Latest Release](https://img.shields.io/github/v/release/umutcancil/rdna-fsr4mfg?label=Release&color=c266fa)](https://github.com/umutcancil/rdna-fsr4mfg/releases/latest)
+[![Stable Release](https://img.shields.io/github/v/release/umutcancil/rdna-fsr4mfg?label=Stable&color=c266fa)](https://github.com/umutcancil/rdna-fsr4mfg/releases/latest)
+[![Preview Release](https://img.shields.io/github/v/release/umutcancil/rdna-fsr4mfg?include_prereleases&label=Preview&color=faad2e)](https://github.com/umutcancil/rdna-fsr4mfg/releases)
 [![CI Build & Audit](https://github.com/umutcancil/rdna-fsr4mfg/actions/workflows/ci.yml/badge.svg)](https://github.com/umutcancil/rdna-fsr4mfg/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20DX12-0078D6)](README.md)
 
 This project is an open-source DirectX 12 wrapper and Multi-Frame Generation engine (`DFG`, `2×`–`6×`) for AMD FidelityFX FSR 4.0.2 MLFG, built without requiring OptiScaler. It targets single-player PC gamers using AMD RDNA 4, RDNA 3/3.5, and RDNA 2 GPUs on Windows 10 or Windows 11. To use it, you need the release archive (`amd_fidelityfx_framegeneration_dx12.dll`, `~2.2 MB`) and your own user-supplied official AMD FSR 4.0.2 DLL.
 
+> [!NOTE]
+> **`v1.5.4-preview` Pre-Release Available:** Introduces opt-in **RDNA 2 DP4A INT8 profiles (`NATIVE / BALANCED / FAST`)**, an interactive top-right profile switcher in the `[Home]` overlay, lossless 8-channel `pass154`, 16B-contiguous PreQ FasterNet, and the DFG `dvfs-probe` oscillation fix. Download from [Releases](https://github.com/umutcancil/rdna-fsr4mfg/releases) and share logs via **`Home -> COLLECT LOG [ENTER]`** to help finalize `v1.5.4` Stable!
+
 > [!CAUTION]
 > **Single-Player Only — Anti-Cheat Warning:** This project uses DLL proxying, DirectX 12 PSO/SwapChain hooking, and runtime in-memory patching. Do not use it in online or multiplayer games protected by anti-cheat software (Easy Anti-Cheat, BattlEye, Ricochet, Vanguard, VAC, etc.), as it may trigger detection and result in a permanent account ban.
 
 > [!IMPORTANT]
-> **Source-Only & Zero AMD Binaries:** Neither this repository nor its binary releases contain any AMD DLLs, neural weights, or derived DXIL shaders. On RDNA 3/3.5 and RDNA 2, local shader packs (`rdna3_island.bin` and `rdna2_shaders.bin`) are compiled on your PC by `setup_shaders.bat` from your own official AMD FSR 4.0.2 DLL.
+> **Source-Only & Zero AMD Binaries:** Neither this repository nor its binary releases contain any AMD DLLs, neural weights, or derived DXIL shaders. On RDNA 3/3.5 and RDNA 2, local shader packs (`rdna3_island.bin`, `rdna2_shaders.bin`, `rdna2_int8_shaders.bin`, `rdna2_int8_static_shaders.bin`) are compiled on your PC by `setup_shaders.bat` from your own official AMD FSR 4.0.2 DLL.
 
 ---
 
@@ -21,12 +25,12 @@ This project is an open-source DirectX 12 wrapper and Multi-Frame Generation eng
 | :--- | :--- |
 | RDNA 4 Native Backend | Detects hardware FP8 WMMA GPUs and runs native AMD MLFG with our `DFG / 2×–6×` MFG layer using no shader packs (untested on hardware). |
 | RDNA 3 / 3.5 Backend | Converts FP8 island weights to FP16 on a shadow buffer and replaces hot passes with hardware FP16 WMMA kernels. |
-| RDNA 2 Backend | Compiles DXIL MLFG passes into standard SM 6.6 Software-WMMA shaders loaded from `rdna2_shaders.bin`. |
-| Multi-Frame Generation (`DFG / 2×–6×`) | Inserts interpolated sub-frames dynamically (`DFG`) or at fixed `2×` through `6×` multipliers with lazy VRAM ring allocation. |
+| RDNA 2 Backend & INT8 Profiles | Compiles DXIL MLFG passes into Pure SM 6.6 `NATIVE` (lossless FP16 SW-WMMA) plus opt-in DP4A INT8 `BALANCED` (Dynamic) and `FAST` (16B-contiguous PreQ Static) profiles. |
+| Multi-Frame Generation (`DFG / 2×–6×`) | Inserts interpolated sub-frames dynamically (`DFG`, with anti-oscillation probe backoff) or at fixed `2×` through `6×` multipliers with lazy VRAM ring allocation. |
 | Uniform `1/N` Early-G0 Pacer | Patches all 5 FSR 4.0.2 SwapChain pacer copies with 12 DXGI backbuffers and Early-G0 deadline pacing to keep frame delivery even. |
 | Auto / Off / Manual VRR Cap | Cycles live between monitor refresh auto-tracking (`AUTO`), uncapped output (`OFF`), and a manual `30–600 Hz` ceiling (`MAN`). |
 | AMD Anti-Lag 2 Interop | Marks extra interpolated presents via AMD's SwapChain PrivateData interface so Anti-Lag 2 keeps 1:1 real-frame pacing balance. |
-| In-Game DX12 Overlay (`Home`) | Shows the active backend label, multiplier, frame timings, HDR transfer handling, GPU timestamps, and `COLLECT LOG [ENTER]`. |
+| In-Game DX12 Overlay (`Home`) | Interactive top-right profile button (`NATIVE / BALANCED / FAST` with technical backend reveal & restart notice), multiplier pills, frame timings, HDR transfer handling, GPU timestamps, and `COLLECT LOG [ENTER]`. |
 | DX12 Game Hook & OS Support | Intercepts standard and monolithic FidelityFX DX12 layouts, unlocks Windows 10, verifies `_orig.dll`, and includes a `>4K` safety guard. |
 
 <p align="center">
@@ -59,14 +63,24 @@ See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for RX 7800 XT 1440p measurements c
 
 ## Quick Installation (No Compiler Required)
 
-1. Download `rdna-fsr4-mfg-v1.5.3-release.zip` from [Releases](https://github.com/umutcancil/rdna-fsr4mfg/releases/latest) and extract it to a folder such as `C:\RDNA-MLFG\`.
+1. Download the release archive (`rdna-fsr4-mfg-v1.5.4-preview-release.zip` for Preview or `v1.5.3` for Stable) from [Releases](https://github.com/umutcancil/rdna-fsr4mfg/releases) and extract it to a folder such as `C:\RDNA-MLFG\`.
 2. Prepare shaders according to your GPU:
    - **RDNA 4 (RX 9000):** Skip `setup_shaders.bat` — no local shader packs are used.
-   - **RDNA 3 / 3.5 & RDNA 2:** Double-click `setup_shaders.bat` once per PC. Point it to your official AMD FSR 4.0.2 `amd_fidelityfx_framegeneration_dx12.dll` (`~28.3 MB`, not the `~2.2 MB` proxy DLL) to build `rdna3_island.bin`, `rdna2_shaders.bin`, and `fsr402_core.dll` in `%LOCALAPPDATA%\RDNA3-MLFG\`.
+   - **RDNA 3 / 3.5 & RDNA 2:** Double-click `setup_shaders.bat` once per PC. Point it to your official AMD FSR 4.0.2 `amd_fidelityfx_framegeneration_dx12.dll` (`~28.3 MB`, not the `~2.5 MB` proxy DLL) to build `rdna3_island.bin`, `rdna2_shaders.bin`, `rdna2_int8_shaders.bin`, `rdna2_int8_static_shaders.bin`, and `fsr402_core.dll` in `%LOCALAPPDATA%\RDNA3-MLFG\`.
 3. Install into a game by double-clicking `install_game.bat` (or dragging the game folder onto it). It backs up original DLLs to `.dll.old` and installs the proxy DLL plus `rdna3_mlfg.ini`. Run `install_game.ps1 -Uninstall` to restore.
-4. Launch the game, enable FSR Frame Generation in settings, and press `Home` to choose `DFG`, `2×`, `3×`, `4×`, `5×`, or `6×` and cycle `VRR CAP` (`AUTO / OFF / MAN`).
+4. Launch the game, enable FSR Frame Generation in settings, and press `Home` to choose `DFG`, `2×`–`6×`, cycle `VRR CAP` (`AUTO / OFF / MAN`), or press `↑` on RDNA 2 to switch **`NATIVE` / `BALANCED` / `FAST`** (takes effect on game restart).
 
 > Türkçe kurulum rehberi için: [docs/INSTALL_TR.md](docs/INSTALL_TR.md)
+
+### RDNA 2 Precision / Speed Profiles (`v1.5.4-preview`)
+
+RDNA 4 and RDNA 3/3.5 always run in **`NATIVE`** hardware mode. On **RDNA 2 (RX 6000)**, you can switch between three profiles directly from the top-right button in the `[Home]` overlay (or `RDNA2Int8=0/1/2` in `rdna3_mlfg.ini`):
+
+| Profile (`RDNA2Int8`) | Backend | Quality vs. FP16 (4-Scene OOD) | RX 6800 1440p MLFG GPU (`int8b` -> `v1.5.4-preview`) | Best For |
+| :--- | :--- | :---: | :---: | :--- |
+| **`NATIVE`** (`0`, Default) | Lossless FP16 SW-WMMA (`0` INT8 / `93` FP16) | **100% Reference** | `7.46 ms` -> `~6.7–6.9 ms` | Lossless quality / high base FPS |
+| **`BALANCED`** (`1`) | Safe Dynamic INT8 (`18` Dyn INT8 / `75` FP16) | `41.3 dB` SDR · `42.2 dB` Night · **`39.1 dB` HDR** | `6.25 ms` -> `~5.7–5.9 ms` | **HDR displays** & zero-clipping speedup |
+| **`FAST`** (`2`) | Static INT8 PreQ (`59` INT8 / `24` FP16 / `10` no-op) | `29.3 dB` SDR · `32.1 dB` Night · `30.9 dB` HDR | `4.87 ms` (4×) / `4.20 ms` (2×) -> `~3.6–4.1 ms` | **Lowest latency & max FPS** (SDR-focused) |
 
 ---
 
@@ -76,10 +90,10 @@ Only configurations backed by evidence in this repository and its benchmark/veri
 
 | GPU Generation | Card | Game / Suite | Version | Status |
 | :--- | :--- | :--- | :--- | :--- |
-| RDNA 3 | AMD Radeon RX 7800 XT | Cyberpunk 2077 (1440p), Crimson Desert (1440p) & DX12 Verification Suite | v1.0.0–v1.5.3 | Tested |
+| RDNA 3 | AMD Radeon RX 7800 XT | Cyberpunk 2077 (1440p), Crimson Desert (1440p) & DX12 Verification Suite | v1.0.0–v1.5.4-preview | Tested |
 | RDNA 3 / 3.5 | Other RX 7000 GPUs & 780M / 890M / 8060S APUs | — | — | Untested (`TODO` — reports welcome) |
-| RDNA 2 | AMD Radeon RX 6800 | Cyberpunk 2077 (1440p, `DFG / 2×–6×`) & `ForceRDNA2=1` 1440p Pacing Suite | v1.5.2–v1.5.3 | Tested |
-| RDNA 4 | RX 9060 / 9070 / 9070 XT | Native FP8 + MFG-Only hook path | v1.4.8–v1.5.3 | Untested — [submit RDNA 4 report](.github/ISSUE_TEMPLATE/rdna4_test_report.yml) |
+| RDNA 2 | AMD Radeon RX 6800 | Cyberpunk 2077 (1440p, `DFG / 2×–6×`, `NATIVE / BALANCED / FAST`) & 1440p Pacing Suite | v1.5.2–v1.5.4-preview | Tested |
+| RDNA 4 | RX 9060 / 9070 / 9070 XT | Native FP8 + MFG-Only hook path | v1.4.8–v1.5.4-preview | Untested — [submit RDNA 4 report](.github/ISSUE_TEMPLATE/rdna4_test_report.yml) |
 
 - **VRR-Capped Jitter (`RX 7800 XT`):** `0.03 ms` measured sub-frame jitter in `4×` (`57.9 Base → 231.6 Out FPS` @ 240 Hz).
 - **Uncapped Throughput (`RX 7800 XT`, `VRR: OFF`):** `92.14` avg base FPS reaching `277–325 FPS` in `3×` and `335–412.6 FPS` in `4×` (up to `722.5 FPS` in menus).
@@ -107,9 +121,9 @@ Only configurations backed by evidence in this repository and its benchmark/veri
 | Key | Action |
 | :--- | :--- |
 | `Home` | Show or hide the overlay menu |
-| `↑` / `↓` | Select menu row (`MODE`, `VRR CAP`, `DFG TARGET`, or bottom-right `COLLECT LOG`) |
-| `←` / `→` | Switch mode (`DFG / 2×–6×`) or adjust manual Hz / target FPS (`Shift` for coarse step) |
-| `Space` / `Enter` | Cycle `VRR CAP`, toggle `DFG TARGET`, or run `COLLECT LOG [ENTER]` when selected (writes `mlfg_log_YYYYMMDD_HHMMSS.txt` next to the game/DLL with GPU/driver/backend/INI info and the last 10–30s frametime/jitter snapshot; disabled if `Telemetry=0`) |
+| `↑` / `↓` | Select menu row (`MODE`, `VRR CAP`, `DFG TARGET`, bottom-right `COLLECT LOG`, or top-right `NATIVE / BALANCED / FAST` profile button) |
+| `←` / `→` | Switch mode (`DFG / 2×–6×`), switch RDNA 2 profile (`NATIVE / BALANCED / FAST`), or adjust manual Hz / target FPS (`Shift` for coarse step) |
+| `Space` / `Enter` / Left-Click | Cycle `VRR CAP`, toggle `DFG TARGET`, run `COLLECT LOG [ENTER]` (disabled if `Telemetry=0`), or inspect/switch the top-right profile button (saves `RDNA2Int8` & shows restart notice on RDNA 2) |
 | `1–6` / `0–9` / `Backspace` | Pick `DFG / 2×–6×` on `MODE`, or type exact manual Hz (`30–600`) / DFG target FPS (`40–600`) |
 | `F12` / `F9–F11` / `Shift+F10–F11` | Global mode shortcuts (`F12`=DFG, `F9`=2×, `F10`=3×, `F11`=4×, `Shift+F10`=5×, `Shift+F11`=6×) |
 | `F8` | Toggle compact status badge |
@@ -128,7 +142,7 @@ Only configurations backed by evidence in this repository and its benchmark/veri
 | `5×` | Coral Red | `#FA5C3D` |
 | `6×` | Magenta / Pink | `#FA389E` |
 
-> Color is only a visual helper hint; the active mode and architecture (`RDNA4 MODE (NATIVE FP8)` / `RDNA3 MODE (FP16)` / `RDNA2 MODE (SW-WMMA)`) are always shown in text *(Renk yardımcı ipucudur, asıl bilgi yazıdır)*.
+> Color is only a visual helper hint; the active mode and profile (`NATIVE (RDNA4 FP8)` / `NATIVE (RDNA3 FP16)` / `NATIVE (SW-WMMA)` / `BALANCED (INT8 DYN)` / `FAST (INT8 STATIC)`) are always shown in text *(Renk yardımcı ipucudur, asıl bilgi yazıdır)*.
 
 ---
 
@@ -177,7 +191,7 @@ Optional flags: `-DxcPath <path>`, `-MingwBin <dir>`, `-SkipShaders`, `-Jobs <N>
 - **Local metrics collected:** FPS (`Base` / `Out`), frametime, jitter, D3DKMT GPU usage %, optional `ID3D12QueryHeap` MLFG GPU ms, VRAM usage/budget, GPU name and vendor/device ID, backend path, driver/OS/CPU/RAM info, display/render/HDR resolution, and read-only game config summaries.
 - **Zero network calls:** Logs (`rdna_mlfg.log`), benchmark reports (`rdna_mlfg_benchmark_report.txt`), `[F7]` CSVs, and `COLLECT LOG` snapshots (`mlfg_log_*.txt` with `%USERPROFILE%` masked) stay strictly on local storage.
 - **Opt-out in `rdna3_mlfg.ini`:** Set `Telemetry=0` to disable metric collection, reports, CSV export, and `COLLECT LOG`; set `GpuTimestamps=0` to disable `ID3D12QueryHeap` / `ResolveQueryData` calls; set `DisableLog=1` to disable `rdna_mlfg.log`.
-- **Binary Checksums & VirusTotal (`v1.5.3`):** Releases are compiled on GitHub Actions from public source, audited with `objdump -p`, and published with per-release [`SHA256SUMS.txt`](https://github.com/umutcancil/rdna-fsr4mfg/releases/download/v1.5.3/SHA256SUMS.txt) and automatic VirusTotal scan links in the [v1.5.3 Release Notes](https://github.com/umutcancil/rdna-fsr4mfg/releases/tag/v1.5.3). Compare local hashes via `Get-FileHash -Algorithm SHA256 .\amd_fidelityfx_framegeneration_dx12.dll`.
+- **Binary Checksums & VirusTotal:** Releases are compiled on GitHub Actions from public source, audited with `objdump -p`, and published with per-release `SHA256SUMS.txt` and automatic VirusTotal scan links in [Releases](https://github.com/umutcancil/rdna-fsr4mfg/releases) ([`v1.5.4-preview`](https://github.com/umutcancil/rdna-fsr4mfg/releases/tag/v1.5.4-preview) · [`v1.5.3` Stable](https://github.com/umutcancil/rdna-fsr4mfg/releases/tag/v1.5.3)). Compare local hashes via `Get-FileHash -Algorithm SHA256 .\amd_fidelityfx_framegeneration_dx12.dll`.
   - *Note:* Unsigned Windows proxy DLLs and setup executables bundled in archives can trigger isolated generic heuristic flags; compiling from source via `scripts/build.ps1` produces a verifiable local binary.
 
 ---

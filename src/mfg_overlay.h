@@ -36,6 +36,7 @@ struct OverlaySettings {
     int  vrrManualHz  = 144;      // manual monitor Hz (30..600)
     bool dfgAuto      = true;     // true = fill VRR cap with 0.00ms jitter, false = manual target FPS
     int  dfgTargetFps = 180;      // manual DFG target output FPS (40..600)
+    int  rdna2Int8    = 0;        // RDNA 2 profile: 0=NATIVE (FP16), 1=BALANCED (INT8 DYN), 2=FAST (INT8 STATIC)
 };
 
 struct OverlayCB {
@@ -45,12 +46,12 @@ struct OverlayCB {
     uint32_t compactMode;
     uint32_t transferMode;
     uint32_t numRows;
-    uint32_t selectedRow;      // 0=MODE, 1=VRR, 2=DFG_TARGET, 3=COLLECT_LOG
+    uint32_t selectedRow;      // 0=MODE, 1=VRR, 2=DFG_TARGET, 3=COLLECT_LOG, 4=HEADER_PROFILE
     uint32_t activeMult;       // 2..6
     uint32_t telemetryEnabled; // 1=enabled, 0=disabled
-    uint32_t cbPad0;
-    uint32_t cbPad1;
-    uint32_t cbPad2;
+    uint32_t headerPillX0;     // right-aligned header profile button left X (0=disabled)
+    uint32_t headerPillFlags;  // bit0=focused, bit1=pendingRestart, bit2=isRdna2, bit3=techInfo
+    uint32_t headerPillX1;     // right-aligned header profile button right X
     uint32_t textPacked[220];  // 55 x uint4 = 880 bytes (11 rows x 80 chars)
 };
 
@@ -68,7 +69,7 @@ public:
 
     // Hotkey edge-trigger state
     bool m_prevHome = false, m_prevLeft = false, m_prevRight = false, m_prevUp = false, m_prevDown = false;
-    bool m_prevSpace = false, m_prevEnter = false, m_prevBksp = false;
+    bool m_prevSpace = false, m_prevEnter = false, m_prevBksp = false, m_prevLButton = false;
     bool m_prevF7 = false, m_prevF8 = false, m_prevF9 = false, m_prevF10 = false, m_prevF11 = false, m_prevF12 = false;
     bool m_prevDigit[10] = {};
     bool m_benchRecVisual = false;
@@ -76,6 +77,10 @@ public:
     uint64_t m_logFeedUntilTick = 0;
     int      m_logFeedResult = 0; // 2=saved, 3=failed
     char     m_logFeedFolder[32] = {};
+    uint64_t m_archInfoUntilTick = 0;
+    uint64_t m_restartToastUntilTick = 0;
+    uint32_t m_lastHeaderPillX0 = 400u;
+    uint32_t m_lastHeaderPillX1 = 506u;
 
     void notifyLogResult(uint32_t seq, int state, const char* folder) {
         if ((state == 2 || state == 3) && seq != m_lastSeenLogSeq) {
@@ -115,7 +120,8 @@ public:
     // Returns true if any setting in `cfg` changed (caller should apply & save to INI).
     bool pollInput(
         HWND gameHwnd, OverlaySettings& cfg, int detectedMonHz,
-        bool* outToggleBench = nullptr, bool telemetryEnabled = true, bool* outCollectLog = nullptr)
+        bool* outToggleBench = nullptr, bool telemetryEnabled = true, bool* outCollectLog = nullptr,
+        int backendArchGen = 0, int activeRdna2Int8 = -1)
     {
         if (outToggleBench) *outToggleBench = false;
         if (outCollectLog)  *outCollectLog = false;
@@ -126,7 +132,9 @@ public:
             GetWindowThreadProcessId(fg, &fgPid);
             if (fgPid != s_curPid) return false;
         }
-        (void)gameHwnd;
+        const bool isRdna2 = (backendArchGen == 2 || backendArchGen == 28 || backendArchGen == 29);
+        const int liveInt8 = (activeRdna2Int8 >= 0) ? activeRdna2Int8
+                           : (backendArchGen == 29 ? 2 : (backendArchGen == 28 ? 1 : 0));
 
         auto rising = [](int vk, bool& prev) -> bool {
             bool down = (GetAsyncKeyState(vk) & 0x8000) != 0;
@@ -159,6 +167,7 @@ public:
             m_prevSpace = (GetAsyncKeyState(VK_SPACE)  & 0x8000) != 0;
             m_prevEnter = (GetAsyncKeyState(VK_RETURN) & 0x8000) != 0;
             m_prevBksp  = (GetAsyncKeyState(VK_BACK)   & 0x8000) != 0;
+            m_prevLButton = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
             for (int d = 0; d <= 9; d++) {
                 m_prevDigit[d] = ((GetAsyncKeyState('0' + d) & 0x8000) != 0) ||
                                  ((GetAsyncKeyState(VK_NUMPAD0 + d) & 0x8000) != 0);
@@ -209,18 +218,34 @@ public:
         if (m_menuOpen && !menuJustOpened) {
             if (rising(VK_UP, m_prevUp)) {
                 commitTyping(changed);
-                m_selectedRow = (m_selectedRow + 3) % 4;
+                m_selectedRow = (m_selectedRow + 4) % 5;
             }
             if (rising(VK_DOWN, m_prevDown)) {
                 commitTyping(changed);
-                m_selectedRow = (m_selectedRow + 1) % 4;
+                m_selectedRow = (m_selectedRow + 1) % 5;
             }
 
-            bool trigLeft  = rising(VK_LEFT,   m_prevLeft);
-            bool trigRight = rising(VK_RIGHT,  m_prevRight);
-            bool trigSpace = rising(VK_SPACE,  m_prevSpace);
-            bool trigEnter = rising(VK_RETURN, m_prevEnter);
-            bool trigBksp  = rising(VK_BACK,   m_prevBksp);
+            bool trigLeft   = rising(VK_LEFT,    m_prevLeft);
+            bool trigRight  = rising(VK_RIGHT,   m_prevRight);
+            bool trigSpace  = rising(VK_SPACE,   m_prevSpace);
+            bool trigEnter  = rising(VK_RETURN,  m_prevEnter);
+            bool trigBksp   = rising(VK_BACK,    m_prevBksp);
+            bool trigLClick = rising(VK_LBUTTON, m_prevLButton);
+
+            // Optional mouse left-click on top-right profile button when cursor is free in game menu
+            bool clickedHeaderPill = false;
+            if (trigLClick && gameHwnd) {
+                POINT pt{};
+                if (GetCursorPos(&pt) && ScreenToClient(gameHwnd, &pt)) {
+                    int lx = pt.x - (int)OVERLAY_POS_X;
+                    int ly = pt.y - (int)OVERLAY_POS_Y;
+                    if (lx >= (int)m_lastHeaderPillX0 && lx < (int)m_lastHeaderPillX1 && ly >= 4 && ly < 28) {
+                        commitTyping(changed);
+                        m_selectedRow = 4;
+                        clickedHeaderPill = true;
+                    }
+                }
+            }
 
             // Detect digit presses (top row '0'-'9' OR Numpad 0-9)
             int pressedDigit = -1;
@@ -337,6 +362,23 @@ public:
                 if (telemetryEnabled && (trigEnter || trigSpace)) {
                     if (outCollectLog) *outCollectLog = true;
                 }
+            } else if (m_selectedRow == 4) {
+                // Row 4: Top-right Profile Button (RDNA 2: NATIVE / BALANCED / FAST; RDNA 3/4: NATIVE info)
+                if (clickedHeaderPill || trigEnter || trigSpace || trigRight || trigLeft) {
+                    const uint64_t nowMs = GetTickCount64();
+                    m_archInfoUntilTick = nowMs + 4200ULL;
+                    if (isRdna2) {
+                        int delta = trigLeft ? 2 : 1;
+                        cfg.rdna2Int8 = (cfg.rdna2Int8 + delta) % 3;
+                        changed = true;
+                        if (cfg.rdna2Int8 != liveInt8) {
+                            m_restartToastUntilTick = nowMs + 4200ULL;
+                            m_toastUntilTick = std::max(m_toastUntilTick, m_restartToastUntilTick);
+                        } else {
+                            m_restartToastUntilTick = 0;
+                        }
+                    }
+                }
             }
         }
 
@@ -371,7 +413,8 @@ public:
         double benchSec = 0.0,
         int backendArchGen = 0,
         bool telemetryEnabled = true,
-        int collectLogState = 0)
+        int collectLogState = 0,
+        int activeRdna2Int8 = -1)
     {
         m_benchRecVisual = benchRec;
         if (!dev || !cl || !backBuffer || !shouldDraw()) return;
@@ -384,10 +427,28 @@ public:
 
         if (!ensureResources(dev, uavFmt)) return;
 
-        const bool showLogToast = (GetTickCount64() < m_logFeedUntilTick) && (m_logFeedResult == 2 || m_logFeedResult == 3);
+        const uint64_t nowTick = GetTickCount64();
+        const bool isRdna2 = (backendArchGen == 2 || backendArchGen == 28 || backendArchGen == 29);
+        const int liveInt8 = (activeRdna2Int8 >= 0) ? activeRdna2Int8
+                           : (backendArchGen == 29 ? 2 : (backendArchGen == 28 ? 1 : 0));
+        const int selInt8  = std::clamp(cfg.rdna2Int8, 0, 2);
+        const bool pendingRestart   = isRdna2 && (selInt8 != liveInt8);
+        const bool showLogToast     = (nowTick < m_logFeedUntilTick) && (m_logFeedResult == 2 || m_logFeedResult == 3);
+        const bool showRestartToast = !showLogToast && pendingRestart && (nowTick < m_restartToastUntilTick);
         const bool compact = !m_menuOpen;
-        const UINT pw = compact ? (showLogToast ? 448u : 368u) : OVERLAY_MAX_W;
+        const UINT pw = compact ? ((showLogToast || showRestartToast) ? 448u : 368u) : OVERLAY_MAX_W;
         const UINT ph = compact ? 32u : OVERLAY_MAX_H;
+
+        const char* profShort = isRdna2
+            ? ((selInt8 == 2) ? "FAST" : ((selInt8 == 1) ? "BALANCED" : "NATIVE"))
+            : "NATIVE";
+        const char* profTech =
+            (backendArchGen == 4) ? "NATIVE (RDNA4 FP8)" :
+            (backendArchGen == 3) ? "NATIVE (RDNA3 FP16)" :
+            isRdna2 ? ((selInt8 == 2) ? "FAST (INT8 STATIC)" :
+                       (selInt8 == 1) ? "BALANCED (INT8 DYN)" :
+                                        "NATIVE (SW-WMMA)") :
+                      "NATIVE";
 
         const int effHz = (cfg.vrrMode == VRR_AUTO) ? (detectedMonHz > 0 ? detectedMonHz : 144) : cfg.vrrManualHz;
         const int vrrOutInt = (cfg.vrrMode == VRR_OFF) ? 0 : (int)std::lround((double)effHz * 0.965);
@@ -412,6 +473,8 @@ public:
                 } else {
                     snprintf(line, sizeof(line), "LOG FAILED");
                 }
+            } else if (showRestartToast) {
+                snprintf(line, sizeof(line), "PROFILE: %s (RESTART GAME)", profShort);
             } else if (benchRec) {
                 int sec = (int)benchSec;
                 if (fgActive) {
@@ -431,19 +494,39 @@ public:
             }
             writeRow(cb, 0, line);
         } else {
-            if (backendArchGen == 4) {
-                writeRow(cb, 0, "RDNA MLFG 4.0.2  RDNA4 MODE (NATIVE FP8)");
-            } else if (backendArchGen == 3) {
-                writeRow(cb, 0, "RDNA MLFG 4.0.2        RDNA3 MODE (FP16)");
-            } else if (backendArchGen == 29) {
-                writeRow(cb, 0, "RDNA MLFG 4.0.2  RDNA2 (INT8 STATIC)");
-            } else if (backendArchGen == 28) {
-                writeRow(cb, 0, "RDNA MLFG 4.0.2     RDNA2 (INT8 DYN)");
-            } else if (backendArchGen == 2) {
-                writeRow(cb, 0, "RDNA MLFG 4.0.2     RDNA2 MODE (SW-WMMA)");
+            // Row 0: Left title + right-aligned interactive profile button
+            const bool showTech = (m_selectedRow == 4) || (nowTick < m_archInfoUntilTick);
+            char hdrBtn[32];
+            if (showTech) {
+                snprintf(hdrBtn, sizeof(hdrBtn), "%s", profTech);
+            } else if (pendingRestart) {
+                snprintf(hdrBtn, sizeof(hdrBtn), "%s*", profShort);
             } else {
-                writeRow(cb, 0, "RDNA MLFG 4.0.2");
+                snprintf(hdrBtn, sizeof(hdrBtn), "%s", profShort);
             }
+            char hdrLine[81];
+            memset(hdrLine, ' ', 80);
+            hdrLine[80] = '\0';
+            const char* title = "RDNA MLFG 4.0.2";
+            memcpy(hdrLine, title, strlen(title));
+            const size_t blen = strlen(hdrBtn);
+            const size_t bcol = (blen <= 23u) ? (40u - blen) : 17u;
+            const size_t cpy  = std::min<size_t>(blen, 40u - bcol);
+            memcpy(hdrLine + bcol, hdrBtn, cpy);
+            writeRow(cb, 0, hdrLine);
+
+            // Compute exact pill pixel bounds around right-aligned header button (startX=14, pitch=12, symmetric 12px margin)
+            uint32_t pillX0 = 14u + (uint32_t)bcol * 12u - 6u;
+            uint32_t pillX1 = 500u;
+            cb.headerPillX0 = pillX0;
+            cb.headerPillX1 = pillX1;
+            cb.headerPillFlags =
+                ((m_selectedRow == 4) ? 1u : 0u) |
+                (pendingRestart       ? 2u : 0u) |
+                (isRdna2              ? 4u : 0u) |
+                (showTech             ? 8u : 0u);
+            m_lastHeaderPillX0 = pillX0;
+            m_lastHeaderPillX1 = pillX1;
             writeRow(cb, 1, "MODE: [DFG] [2X] [3X] [4X] [5X] [6X]");
 
             if (cfg.vrrMode == VRR_AUTO) {
@@ -504,7 +587,18 @@ public:
                 writeRow(cb, 7, line);
             }
 
-            writeRow(cb, 8, "[UP/DN] ROW  [SPACE] AUTO/OFF/MAN  [L/R] ADJUST");
+            if (pendingRestart) {
+                snprintf(line, sizeof(line), "! RESTART GAME TO APPLY: %s !", profTech);
+                writeRow(cb, 8, line);
+            } else if (m_selectedRow == 4) {
+                if (isRdna2) {
+                    writeRow(cb, 8, "[ENTER/L/R] SWITCH PROFILE: NATIVE / BALANCED / FAST");
+                } else {
+                    writeRow(cb, 8, "NATIVE HARDWARE PROFILE ACTIVE (NO QUANTIZATION)");
+                }
+            } else {
+                writeRow(cb, 8, "[UP/DN] ROW  [SPACE] AUTO/OFF/MAN  [L/R] ADJUST");
+            }
             writeRow(cb, 9, "[1-6] MODE   [F7] BENCH REC/CSV   [SHIFT] STEP");
             {
                 char bot[96];

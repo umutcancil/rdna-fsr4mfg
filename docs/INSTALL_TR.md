@@ -11,12 +11,12 @@ Bu proje **AMD RDNA 4** (`RX 9060 / 9070 / 9070 XT` — %100 doğal FP8 WMMA, s�
 
 ## 1. Oyuncular İçin Hızlı Kurulum (Derleyici / `g++` Gerekmez!)
 
-1. **`rdna-fsr4-mfg-v1.5.3-release.zip`** dosyasını bilgisayarınızda bir klasöre çıkarın (ör. `C:\RDNA-MLFG\`).
+1. **`rdna-fsr4-mfg-v1.5.4-preview-release.zip`** (önizleme) veya **`v1.5.3`** (kararlı) dosyasını bilgisayarınızda bir klasöre çıkarın (ör. `C:\RDNA-MLFG\`).
 2. **GPU Neslinize Göre Otomatik Kurulum:**
    - **RDNA 4 (`RX 9060 / 9070 / 9070 XT`) Kullanıcıları:** **`setup_shaders.bat` çalıştırmanıza GEREK YOKTUR!** Kartınız donanımsal FP8 WMMA'yı doğal desteklediği için hiçbir FP8→FP16 emülasyonu veya yerel `.bin` shader paketi kullanılmaz; doğrudan 3. adıma geçip oyun klasörünü `install_game.bat` üzerine bırakabilirsiniz. (Sadece oyun eski FSR `3.1.x / 4.0.1` ile geliyorsa tek seferlik resmi FSR 4.0.2 DLL yolu sorulur.)
-   - **RDNA 3 / 3.5 (`RX 7000`, ROG Ally `780M / 890M / 8060S`) ve RDNA 2 (`RX 6000`) Kullanıcıları — İlk seferde sadece 1 kez `setup_shaders.bat` dosyasını çift tıklayın:**
-     - Steam kütüphanelerinizi, İndirilenler ve Masaüstü klasörlerinizi tarayarak resmi AMD FSR **4.0.2** `amd_fidelityfx_framegeneration_dx12.dll` dosyasını (`~28.3 MB` — ZIP içinden çıkan `~2.2 MB`'lık kendi proxy DLL'imizi *değil!*) otomatik bulur; bulamazsa Windows dosya seçici penceresini açar.
-     - Microsoft'un açık kaynak `dxc.exe` aracını bulup (yoksa otomatik indirip) ~15 saniyede `rdna3_island.bin` + `rdna2_shaders.bin` shader paketlerini üretir.
+   - **RDNA 3 / 3.5 (`RX 7000`, ROG Ally `780M / 890M / 8060S`) ve RDNA 2 (`RX 6000`) Kullanıcıları — İlk seferde (veya `v1.5.4-preview`'a geçerken) 1 kez `setup_shaders.bat` dosyasını çift tıklayın:**
+     - Steam kütüphanelerinizi, İndirilenler ve Masaüstü klasörlerinizi tarayarak resmi AMD FSR **4.0.2** `amd_fidelityfx_framegeneration_dx12.dll` dosyasını (`~28.3 MB` — ZIP içinden çıkan `~2.5 MB`'lık kendi proxy DLL'imizi *değil!*) otomatik bulur; bulamazsa Windows dosya seçici penceresini açar.
+     - Microsoft'un açık kaynak `dxc.exe` aracını bulup (yoksa otomatik indirip) ~25 saniyede `rdna3_island.bin` + RDNA 2'nin 3 profil paketini (`rdna2_shaders.bin` **NATIVE**, `rdna2_int8_shaders.bin` **BALANCED**, `rdna2_int8_static_shaders.bin` **FAST**) üretir.
      - Hem shader paketlerini hem de resmi FSR 4.0.2 çekirdeğini (`fsr402_core.dll`) `%LOCALAPPDATA%\RDNA3-MLFG\` önbelleğine kopyalar — bu sayede bu adımı bilgisayarınızda **yalnızca 1 kez** yapmanız tüm oyunlar için yeterlidir!
 3. **Herhangi bir oyuna tek tıkla kurulum — `install_game.bat`:**
    - **`install_game.bat`** dosyasına çift tıklayıp açılan Windows klasör seçiciden oyun klasörünü seçin (veya oyun klasörünü doğrudan `install_game.bat` üzerine sürükleyip bırakın).
@@ -25,7 +25,13 @@ Bu proje **AMD RDNA 4** (`RX 9060 / 9070 / 9070 XT` — %100 doğal FP8 WMMA, s�
      - **Tek DLL'li (Monolithic) FSR (`amd_fidelityfx_dx12.dll`)** — Upscaler isteklerini oyunun orijinal `amd_fidelityfx_dx12.dll.old` dosyasına yönlendirirken Frame Generation + SwapChain isteklerini FSR `4.0.2` MLFG + MFG motorumuza geçirir.
      - **FFX Loader (`amd_fidelityfx_loader_dx12.dll`)** — Yanına doğru FG proxy DLL'ini kurar.
    - Kaldırmak için: `powershell -ExecutionPolicy Bypass -File .\install_game.ps1 -GameDir "<oyun_klasörü>" -Uninstall`
-4. Oyunu açın, ayarlardan **FSR Frame Generation**'ı aktif edin ve oyun içinde **`Home`** tuşuna basarak `DFG / 2× / 3× / 4× / 5× / 6×` modlarını veya `VRR CAP` (`AUTO / OFF / MAN`) ayarını seçin.
+4. Oyunu açın, ayarlardan **FSR Frame Generation**'ı aktif edin ve oyun içinde **`Home`** tuşuna basarak `DFG / 2×–6×`, `VRR CAP` (`AUTO / OFF / MAN`) veya RDNA 2 kartlarda sağ üstteki **`NATIVE / BALANCED / FAST`** profil butonunu kullanın (profil değişikliği oyunu yeniden başlattığınızda aktif olur).
+
+### RDNA 2 Profil Seçenekleri (`v1.5.4-preview`)
+RDNA 3 ve RDNA 4 kartlarda varsayılan **`NATIVE`** donanım modu kullanılır. **RDNA 2 (RX 6000)** kartlarda `[Home]` menüsünün sağ üstündeki butondan (`↑` ile çıkıp `Enter/Space/←/→` veya fare sol tık) veya `rdna3_mlfg.ini` içindeki `RDNA2Int8` ayarından 3 profil arasında geçebilirsiniz:
+- **`NATIVE` (`RDNA2Int8=0`, Varsayılan):** %100 kayıpsız FP16 SW-WMMA.
+- **`BALANCED` (`RDNA2Int8=1`):** Güvenli Dinamik INT8 DP4A — **HDR ekranlar ve sıfır kırpma için önerilir** (`~41 dB`, gece/HDR tam güvenli).
+- **`FAST` (`RDNA2Int8=2`):** Agresif Statik INT8 DP4A — **en düşük gecikme ve maksimum FPS** (SDR öncelikli; RX 6800'de MLFG süresini ciddi oranda düşürür).
 
 ### Manuel Kurulum (İsteğe Bağlı)
 - **Ayrı FG DLL'li oyunlar:** Orijinal `amd_fidelityfx_framegeneration_dx12.dll` → `.dll.old` yapın; bizim `amd_fidelityfx_framegeneration_dx12.dll` ve `rdna3_mlfg.ini` dosyalarını yanına kopyalayın.
@@ -38,9 +44,9 @@ Bu proje **AMD RDNA 4** (`RX 9060 / 9070 / 9070 XT` — %100 doğal FP8 WMMA, s�
 | Tuş | İşlev |
 | :--- | :--- |
 | **`Home`** | Dynamic MFG menüsünü aç / kapat (`DFG / 2X / 3X / 4X / 5X / 6X`, VRR Cap & DFG Target) |
-| **`↑` / `↓`** | Menü satırı seç (`MODE` / `VRR CAP` / `DFG TARGET` / sağ alttaki `COLLECT LOG`) |
-| **`←` / `→`** | Mod değiştir (`DFG / 2X–6X`) veya manuel Hz / hedef FPS ayarla (`Shift` ile hızlı/ince adım) |
-| **`Space` / `Enter`** | **`VRR CAP`** 3 durum arasında geçir (`AUTO → OFF → MANUEL`), **`DFG TARGET`** için `AUTO ↔ MANUEL` değiştir veya seçiliyken **`COLLECT LOG [ENTER]`** anlık raporunu (`mlfg_log_*.txt`) oluştur (`Telemetry=0` ise devre dışı) |
+| **`↑` / `↓`** | Menü satırı seç (`MODE` / `VRR CAP` / `DFG TARGET` / sağ alt `COLLECT LOG` / sağ üst `NATIVE · BALANCED · FAST` profil butonu) |
+| **`←` / `→`** | Mod değiştir (`DFG / 2X–6X`), RDNA 2 profil değiştir (`NATIVE / BALANCED / FAST`) veya manuel Hz / hedef FPS ayarla (`Shift` ile hızlı/ince adım) |
+| **`Space` / `Enter` / Sol Tık** | **`VRR CAP`** (`AUTO → OFF → MANUEL`), **`DFG TARGET`** (`AUTO ↔ MANUEL`), **`COLLECT LOG [ENTER]`** veya sağ üst profil butonunu görüntüle / değiştir (RDNA 2'de `RDNA2Int8`'i kaydeder ve yeniden başlatma uyarısı gösterir) |
 | **`1–6` / `0–9` / `Backspace`** | `MODE` satırında `1–6` ile anında `DFG / 2×–6×` seç veya manuel Hz (`30–600`) / DFG hedef FPS (`40–600`) yaz |
 | **`F12` / `F9–F11` / `Shift+F10–F11`** | Doğrudan hızlı geçiş: **`F12`**=`DFG`, **`F9`**=`2×`, **`F10`**=`3×`, **`F11`**=`4×`, **`Shift+F10`**=`5×`, **`Shift+F11`**=`6×` (`rdna3_mlfg.ini`'ye kaydedilir) |
 | **`F8`** | Küçük durum rozetini aç / kapat |
@@ -57,7 +63,7 @@ Bu proje **AMD RDNA 4** (`RX 9060 / 9070 / 9070 XT` — %100 doğal FP8 WMMA, s�
 | **`5×`** | Mercan Kırmızısı | `#FA5C3D` |
 | **`6×`** | Fuşya / Pembe | `#FA389E` |
 
-> Renk yardımcı ipucudur, asıl bilgi yazıdır (`RDNA4 MODE (NATIVE FP8)` / `RDNA3 MODE (FP16)` / `RDNA2 MODE (SW-WMMA)`).
+> Renk yardımcı ipucudur, asıl bilgi yazıdır (`NATIVE (RDNA4 FP8)` / `NATIVE (RDNA3 FP16)` / `NATIVE (SW-WMMA)` / `BALANCED (INT8 DYN)` / `FAST (INT8 STATIC)`).
 
 ---
 
@@ -66,7 +72,7 @@ Bu proje **AMD RDNA 4** (`RX 9060 / 9070 / 9070 XT` — %100 doğal FP8 WMMA, s�
 - **Neler ölçülür:** Yalnızca yerel FPS, base/output frametime, jitter, GPU adı ve Vendor/Device ID, GPU kullanım %, VRAM kullanımı/bütçesi, DX12 `ID3D12QueryHeap` MLFG GPU süresi (ms), sürücü/Windows/CPU/RAM bilgisi ve çözünürlük/ekran/oyun grafik ayarı özeti.
 - **Tamamen yerel:** Loglar (`rdna_mlfg.log`), otomatik özet raporlar (`rdna_mlfg_benchmark_report.txt`), `[F7]` CSV kayıtları ve `COLLECT LOG` dosyaları yalnızca yerel diskte kalır; hiçbir veri ağ üzerinden dışarı gönderilmez.
 - **Kapatma seçenekleri (`rdna3_mlfg.ini`):** `Telemetry=0` ile tüm metrik toplama, oturum raporu, `[F7]` CSV kaydı ve `COLLECT LOG`; `GpuTimestamps=0` ile `ID3D12QueryHeap` / `ResolveQueryData` donanım zaman damgaları tamamen devre dışı bırakılabilir.
-- **SHA-256 ve VirusTotal (`v1.5.3`):** Release dosyalarını PowerShell'de `Get-FileHash -Algorithm SHA256 .\amd_fidelityfx_framegeneration_dx12.dll` komutuyla doğrulayabilir; her sürümün güncel SHA-256 özetlerine ve VirusTotal rapor linklerine [v1.5.3 Release sayfasından](https://github.com/umutcancil/rdna-fsr4mfg/releases/tag/v1.5.3) ulaşabilirsiniz.
+- **SHA-256 ve VirusTotal:** Release dosyalarını PowerShell'de `Get-FileHash -Algorithm SHA256 .\amd_fidelityfx_framegeneration_dx12.dll` komutuyla doğrulayabilir; her sürümün güncel SHA-256 özetlerine ve VirusTotal rapor linklerine [Releases sayfasından](https://github.com/umutcancil/rdna-fsr4mfg/releases) ([`v1.5.4-preview`](https://github.com/umutcancil/rdna-fsr4mfg/releases/tag/v1.5.4-preview) · [`v1.5.3` Kararlı](https://github.com/umutcancil/rdna-fsr4mfg/releases/tag/v1.5.3)) ulaşabilirsiniz.
   - *Not:* İmzalanmamış Windows proxy DLL'leri ve kurulum araçları arşivlerde zaman zaman tekil sezgisel (heuristic) yanlış pozitif uyarısı verebilir; emin olmak için doğrudan `scripts/build.ps1` ile kaynak koddan derleyebilirsiniz.
 
 ---

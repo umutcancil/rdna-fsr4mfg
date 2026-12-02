@@ -488,8 +488,8 @@ static void ensureLoaded() {
             g_cfgRdna2Int8 = 0;
             if (GetEnvironmentVariableA("MLFG_RDNA2_INT8", ibuf, sizeof(ibuf)) > 0 ||
                 GetPrivateProfileStringA("Settings", "RDNA2Int8", "", ibuf, sizeof(ibuf), iniPath.c_str()) > 0) {
-                if (_stricmp(ibuf, "2") == 0 || _stricmp(ibuf, "static") == 0) g_cfgRdna2Int8 = 2;
-                else if (_stricmp(ibuf, "1") == 0 || _stricmp(ibuf, "true") == 0 || _stricmp(ibuf, "dyn") == 0 || _stricmp(ibuf, "dynamic") == 0) g_cfgRdna2Int8 = 1;
+                if (_stricmp(ibuf, "2") == 0 || _stricmp(ibuf, "static") == 0 || _stricmp(ibuf, "fast") == 0) g_cfgRdna2Int8 = 2;
+                else if (_stricmp(ibuf, "1") == 0 || _stricmp(ibuf, "true") == 0 || _stricmp(ibuf, "dyn") == 0 || _stricmp(ibuf, "dynamic") == 0 || _stricmp(ibuf, "balanced") == 0) g_cfgRdna2Int8 = 1;
                 else g_cfgRdna2Int8 = 0;
             }
         }
@@ -538,6 +538,7 @@ static void ensureLoaded() {
         initOverlayCfg.vrrManualHz  = std::clamp(readIntEnvOrIni("MLFG_MANUAL_VRR_HZ", iniPath.c_str(), "ManualVrrHz", 144), 30, 600);
         initOverlayCfg.dfgAuto      = readBoolEnvOrIni("MLFG_DFG_AUTO", iniPath.c_str(), "DfgAuto", true);
         initOverlayCfg.dfgTargetFps = std::clamp(readIntEnvOrIni("MLFG_DFG_TARGET_FPS", iniPath.c_str(), "DfgTargetFps", 180), 40, 600);
+        initOverlayCfg.rdna2Int8    = g_cfgRdna2Int8;
 
         QueryPerformanceFrequency(&g_qpcFreq);
         if (g_cfgEnablePacingStats) {
@@ -562,11 +563,11 @@ static void ensureLoaded() {
         }
         char exePath[MAX_PATH] = {};
         GetModuleFileNameA(nullptr, exePath, MAX_PATH);
-        const char* kBanner = "v1.5.3-RDNA-MLFG-MFG-6X-Telemetry";
+        const char* kBanner = "v1.5.4-preview-RDNA-MLFG-MFG-6X-Telemetry";
         logMsg("[RDNA-MLFG] %s Initializing (mode=%s self=%s pid=%lu exe=%s dir=%s scratchTarget=%llu B)\n",
             kBanner, g_monolithicMode ? "MONOLITHIC(amd_fidelityfx_dx12)" : "MODULAR(framegeneration)",
             selfFileName.c_str(), (unsigned long)GetCurrentProcessId(), exePath, dir.c_str(), (unsigned long long)NEW_SCRATCH_SIZE);
-        mfg::initEngine(logMsg, iniPath, initOverlayCfg, dir, g_localDir, exePath, "1.5.3", g_cfgTelemetry, g_cfgGpuTimestamps);
+        mfg::initEngine(logMsg, iniPath, initOverlayCfg, dir, g_localDir, exePath, "1.5.4-preview", g_cfgTelemetry, g_cfgGpuTimestamps);
         logMsg("[RDNA-MLFG] Config: FrameGenMultiplier=%dx AutoVrrCap=%d ForceSyncPacing=%d TargetBaseFps=%d EnablePacingStats=%d DebugPacingLines=%d ForceRDNA2=%d RDNA2Int8=%d AllowAbove4K=%d DisableLog=%d GpuTimestamps=%d Telemetry=%d (ini=%s)\n",
             g_cfgFrameGenMultiplier, (int)g_cfgAutoVrrCap, (int)g_cfgForceSync, g_cfgTargetBaseFps, (int)g_cfgEnablePacingStats, (int)g_cfgDebugPacingLines,
             (int)g_cfgForceRdna2, (int)g_cfgRdna2Int8, (int)g_cfgAllowAbove4K, (int)g_cfgDisableLog, (int)g_cfgGpuTimestamps, (int)g_cfgTelemetry, iniPath.c_str());

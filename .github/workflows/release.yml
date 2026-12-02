@@ -90,73 +90,10 @@ jobs:
           $dllHash = (Get-FileHash "dist\amd_fidelityfx_framegeneration_dx12.dll" -Algorithm SHA256).Hash.ToLower()
           Set-Content "dist\SHA256SUMS.txt" "$zipHash  $zipName`r`n$dllHash  amd_fidelityfx_framegeneration_dx12.dll"
 
-          $notes = @"
-          # $tag — RDNA 4 / RDNA 3 (3.5) / RDNA 2 FSR 4.0.2 MLFG + Multi-Frame Generation (``DFG / 2× / 3× / 4× / 5× / 6×``)
+          $isPre = ($tag -match '-(preview|alpha|beta|rc)')
+          "IS_PRERELEASE=$($isPre.ToString().ToLower())" | Out-File -FilePath $env:GITHUB_ENV -Append
 
-          Universal DirectX 12 runtime wrapper & **Multi-Frame Generation (``DFG / 2× / 3× / 4× / 5× / 6×``)** engine for **AMD FidelityFX™ FSR 4.0.2 MLFG** across **all 3 modern RDNA generations** — **RDNA 4 (100% Native FP8, MFG-Only)**, **RDNA 3 / 3.5 (RX 7000 & ROG Ally / 780M / 890M / 8060S APUs)**, and **RDNA 2 (RX 6000 Pure SM 6.6)** — with uniform ``1/N`` frame pacing, AMD Anti-Lag 2 interop, and an interactive ``[Home]`` DX12 overlay.
-
-          > [!CAUTION]
-          > **Single-Player Only — Anti-Cheat Warning**: Do NOT use this project in online or multiplayer games protected by Anti-Cheat (EAC, BattlEye, Ricochet, Vanguard, VAC, etc.).
-
-          > [!IMPORTANT]
-          > **Zero Proprietary Binaries / Zero Derived Shaders**: Built directly from source on GitHub Actions with **zero AMD dependencies** and audited via ``objdump -p`` for zero MinGW/pthread runtime DLLs. On **RDNA 4**, zero local shader packs are needed. On **RDNA 3/3.5 & RDNA 2**, local shader packs (``rdna3_island.bin`` / ``rdna2_shaders.bin``) are generated locally on your PC via ``setup_shaders.bat`` from your own official AMD FSR 4.0.2 (``4.0.2.4555``, ``~28.3 MB``) DLL.
-
-          ## What's New in $tag — QPC Pacer for 2× + Unlimited Zero-Leak CL Vtable Hook
-          - **``2×`` Mode Upgraded to Our ``fifo=2`` QPC Trimmed-Mean Pacer (``v1.5.3``)**:
-            - Extended our outlier-immune QPC ``pacerRing[10]`` + ``-12%`` ratchet-unwind pacer to ``2×`` (replacing AMD's stock variance-shrinking ``halfDelta = avg*0.5 - stddev*kVar - safetyOffset`` which caused alternating short/long intervals and full-base-frame P99 spikes).
-            - **Live Crimson Desert 1440p (RX 7800 XT) Verification**: ``2×`` Output ``1% Low`` jumped from ``51.6–60.8 FPS`` (``P99 19.4 ms``) to **``116.0–121.5 FPS`` (``P99 8.2–8.6 ms``)** and jitter dropped from ``0.56–0.86 ms`` to **``0.34–0.40 ms``** (matching ``3×``), while restoring a strictly monotonic Base FPS ladder (``2× > 3× > 4× > 5× > 6×``). Also improves RDNA 2 ``2×`` ``1% Low`` by ``+61%`` (``55.2 → 89.0 FPS``) and cuts VRR-cap ``2×`` jitter ``6×`` (``0.48 → 0.08 ms``).
-          - **Root-Cause Fix for Multi-SwapChain ``3×–6×`` Fallback to ``2×`` (Unlimited Zero-Leak CL Vtable Hook)**:
-            - Fixed a bug in games allocating per-CommandList heap vtable copies across SwapChain recreations (e.g. Crimson Desert after 3+ SwapChain recreations / graphics menu toggles), where a fixed 4-entry vtable cache filled with dead heap pointers and caused ``3×–6×`` to silently fall back to ``2×``.
-            - Replaced the fixed cache with a **live slot check** (automatically catching heap-address reuse and ``Reset()`` vtable swaps) plus **function-identity deduplication** on ``(origDispatch, origSetPSO)`` — consuming **zero** table slots across unlimited SwapChain recreations (``overrides=0``, verified across an 8-cycle heap-vtable + address-reuse stress test).
-            - *No shader pack recompile needed when upgrading from ``v1.5.2``.*
-          - **Previous Highlights (``v1.5.2`` – ``v1.4.9``)**:
-          - **``fifo=2`` Hybrid Pacer + RDNA 2 ``G0`` Overshoot Compensation (``v1.5.2``)**:
-            - Drives AMD's native ``*outDelay0`` / ``*outDelay1`` sleeps outside the ``R_n`` lock with zero Presenter-side ``CASE 2`` sleep, restoring full ``fifo=2`` GPU overlap across ``3×–6×`` on both **RDNA 3 (RX 7800 XT: ``91–97%`` GPU, ``0.10–0.20 ms`` frame symmetry)** and **RDNA 2 (RX 6800: ``0.30–0.55 ms`` jitter across ``3×–6×``, ``4×`` CPU wait reduced ``18.6 → 12.7 ms``)**.
-            - Added open-loop ``5×/6×`` RDNA 2 ``G0`` floor compensation (driven by hardware ``ID3D12QueryHeap`` MLFG GPU timing, zero feedback loop) and multiplicative ``-12%`` ratchet unwind to eliminate the RDNA 2 ``5×/6×`` fixed-point ceiling when Software-WMMA ``dtR2G0`` exceeds nominal ``base/N``.
-            - Fixed Anti-Lag 2 ``5×/6×`` sub-frame tagging (``G1..G4 INTERPOLATED 0x0C`` only; AMD tags ``R_n REAL 0x04`` once) and RDNA 2 / RDNA 3 shader compiler optimizations (Zero-A-bpermute Dual-Accum SWM, 32-Wide Scalar-SMEM + ``dot2add`` kernels).
-          - **Base-FPS Preserving ``DFG (2×–6×)`` + Loading-Stall Guard**:
-            - ``DFG`` now requires ``>=15%`` output deficit **and** caps Base-FPS sacrifice at ``<=12%`` per step-up (``+1`` step at a time, ``1200 ms`` sustained, ``0.95`` step-down hysteresis), preventing unnecessary Base-FPS drops (e.g. ``55 FPS`` stays ``4× = 220 FPS`` instead of dropping to ``5× = 46.3 Base``).
-            - Blocks ``DFG`` step-ups for ``2.5 s`` after ``>100 ms`` game loading / shader-compile hitches so transient stutters never trigger false ``5× → 6×`` jumps.
-          - **Fast-Exit Periodic Atomic Benchmark Checkpoints**:
-            - Writes ``rdna_mlfg_benchmark_report.txt`` and ``%LOCALAPPDATA%\RDNA3-MLFG\last_benchmark_report.txt`` asynchronously every ``15 s`` via atomic ``.tmp`` rename so games that exit via ``TerminateProcess`` (e.g. Crimson Desert) always leave a complete session benchmark report.
-          - **Privacy-Safe ``COLLECT LOG [ENTER]`` Snapshot & Telemetry Toggles (``v1.5.1.1``)**:
-            - Added ``COLLECT LOG [ENTER]`` in the bottom-right shortcut bar of the ``[Home]`` overlay (matching the bottom shortcut font & color, selectable via ``↑/↓`` + ``Enter``/``Space``, dimmed/disabled when ``Telemetry=0``). Exports a non-blocking background snapshot (``mlfg_log_YYYYMMDD_HHMMSS.txt``) with GPU/driver/backend/INI/30s frametime & jitter samples and ``%USERPROFILE%`` path sanitization.
-            - Added ``Telemetry=1`` and ``GpuTimestamps=1`` switches in ``rdna3_mlfg.ini``, moved ``IDXGIAdapter3::QueryVideoMemoryInfo`` out of the telemetry mutex lock, added ``[SESSION-HDR]`` + CSV metadata headers, symmetric metric alignment on the overlay, and ``.github/ISSUE_TEMPLATE/bug_report.yml``.
-          - **Discreet Active Architecture Mode Indicator on ``[Home]`` Overlay (``v1.5.1``)**:
-            - Replaces the right-side header subtitle next to ``RDNA MLFG 4.0.2`` with a subtle, non-distracting active backend indicator so you can immediately verify which MFG execution path initialized:
-              - **RDNA 4 Native**: ``RDNA4 MODE (NATIVE FP8)``
-              - **RDNA 3 / 3.5**: ``RDNA3 MODE (FP16)``
-              - **RDNA 2**: ``RDNA2 MODE (SW-WMMA)``
-          - **Early-G0 + Absolute-Deadline Pacer (``v1.5.0``)**:
-            - **Eliminates RDNA 2 GPU Utilization Drops across ``2× → 3× → 4× → 5× → 6×``**: Previously, waiting for sub-frames inside ``G0`` serialized Game Frame ``N+1`` and caused AMD's Presenter Thread to overwrite ``m_lastPresentQpc`` and compound sleep drift whenever RDNA 2 SWM MLFG exceeded ``base/N``.
-            - Now ``G0`` returns immediately (``~0.1 ms``) so AMD releases its proxy SwapChain & present fence in parallel, while ``R_n`` is snapshot cleanly via lazy ``savedRealTex`` and paced against the absolute ``prevR + baseTicks`` deadline — sustaining full GPU utilization on RDNA 2 (``RX 6000``) while keeping ``0.00 ms`` jitter on RDNA 3 / 4!
-          - **PresentMon-Grade DX12 Telemetry & Benchmark Engine (``src/mfg_telemetry.h``)**:
-            - **Real Hardware DX12 GPU Timestamps (``ID3D12QueryHeap``)**: Measures exact zero-stall hardware GPU duration of MLFG + ``pass190(t)`` (``mlfgGpuMs``) on Direct & Async Compute command lists, displayed live in the ``[Home]`` overlay and logs.
-            - **Full System, Driver & VRAM Fingerprinting**: Automatically logs GPU model, UMD + AMD Adrenalin driver version, CPU/threads, RAM, Windows Build, and live VRAM Usage / Budget / Shared Spillover (``IDXGIAdapter3::QueryVideoMemoryInfo``).
-            - **Universal Graphics & Display Profile (Every DX12 Game)**: Automatically captures Display/Render resolution, Upscaler quality ratio (``Native / Quality / Balanced / Performance / DRS``), HDR10 PQ / scRGB / SDR + Max Nits, VSync, Tearing, Fullscreen, Async Compute, HUDLess, Anti-Lag 2, FOV, plus read-only game settings summaries (Cyberpunk 2077 ``UserSettings.json``, Unreal Engine 4/5 ``GameUserSettings.ini``, etc.).
-            - **Always-On ``FG=OFF`` + Multi-Mode Auto-Benchmark & ``[F7]`` Live Recorder**: Logs live FPS/GPU/VRAM to ``rdna_mlfg.log`` even while **FG is OFF**, automatically outputs a side-by-side **``FG=OFF`` vs ``2X–6X`` vs ``DFG``** comparison table (Avg / 1% Low / 0.1% Low / P99 / Jitter / MLFG GPU ms / GPU% / CPU ms / Peak VRAM / Bottleneck) on exit (``rdna_mlfg_benchmark_report.txt``), and lets you press **``F7``** anytime in-game to record & export a timestamped report + frame-by-frame ``.csv`` (``rdna_mlfg_bench_*.csv``)!
-          - **``5×`` & ``6×`` Multi-Frame Generation + Zero-Jitter ``DFG (2×–6×)`` + 1-Click GUI Installers (``v1.4.9``)**:
-            - Includes 11 parametric ``pass190(t)`` kernels, lazy VRAM ring allocation, pure ``0.00 ms`` ``1/N`` pacer, DVFS Headroom Probe for ``DFG``, ``480×256`` 6-pill overlay, and double-click GUI wizards with Steam auto-scan & ``~2 MB`` proxy protection.
-          - **Native RDNA 4 FP8 (MFG-Only), RDNA 3/3.5 & RDNA 2 (``v1.4.5–v1.4.8``)**:
-            - Full 3-generation RDNA support + live ``VRR : OFF (UNCAPPED MAX)`` toggle.
-
-          ## Quick Installation
-          1. Extract ``$zipName`` to any folder (e.g. ``C:\RDNA-MLFG\``).
-          2. **RDNA 4 (``RX 9000``)**: Skip ``setup_shaders.bat`` — drag & drop your game folder directly onto **``install_game.bat``**!
-          3. **RDNA 3 / 3.5 & RDNA 2**:
-             - **Once per PC**: Double-click **``setup_shaders.bat``** with your official **AMD FSR 4.0.2 (``4.0.2.4555``)** DLL (~15 seconds — caches shader packs + ``fsr402_core.dll`` globally in ``%LOCALAPPDATA%\RDNA3-MLFG\``).
-             - **For each game (or to upgrade an existing install)**: Drag & drop the game folder onto **``install_game.bat``**.
-          4. Launch the game, enable FSR Frame Generation, and press **``Home``** for ``DFG / 2× / 3× / 4× / 5× / 6×`` and ``VRR CAP`` (or **``F7``** anytime to record a live benchmark + ``.csv``).
-
-          ## Checksums (SHA-256) & VirusTotal
-          ``````text
-          $zipHash  $zipName
-          $dllHash  amd_fidelityfx_framegeneration_dx12.dll
-          ``````
-          - **VirusTotal (``$zipName``)**: https://www.virustotal.com/gui/file/$zipHash
-          - **VirusTotal (``amd_fidelityfx_framegeneration_dx12.dll``)**: https://www.virustotal.com/gui/file/$dllHash
-          *(Automatically submitted during release build via ``VT_API_KEY``.)*
-          "@
+          $notes = (Get-Content "docs\RELEASE_NOTES.md" -Raw).Replace('__TAG__', $tag).Replace('__ZIPNAME__', $zipName).Replace('__ZIPHASH__', $zipHash).Replace('__DLLHASH__', $dllHash)
           Set-Content "dist\RELEASE_NOTES.md" $notes
           "ZIP_PATH=$zipPath" | Out-File -FilePath $env:GITHUB_ENV -Append
 
@@ -185,4 +122,8 @@ jobs:
           $ErrorActionPreference = "Continue"
           gh release delete "$env:RELEASE_TAG" --yes 2>$null
           $ErrorActionPreference = "Stop"
-          gh release create "$env:RELEASE_TAG" "$env:ZIP_PATH" "dist\SHA256SUMS.txt" --title "$env:RELEASE_TAG — RDNA 4 / RDNA 3 (3.5) / RDNA 2 FSR 4.0.2 MLFG + Multi-Frame Generation (DFG / 2x-6x)" --notes-file "dist\RELEASE_NOTES.md" --latest
+          if ($env:IS_PRERELEASE -eq "true") {
+            gh release create "$env:RELEASE_TAG" "$env:ZIP_PATH" "dist\SHA256SUMS.txt" --title "$env:RELEASE_TAG — RDNA 2 INT8 Profiles (NATIVE / BALANCED / FAST) & DFG Stability Preview" --notes-file "dist\RELEASE_NOTES.md" --prerelease
+          } else {
+            gh release create "$env:RELEASE_TAG" "$env:ZIP_PATH" "dist\SHA256SUMS.txt" --title "$env:RELEASE_TAG — RDNA 4 / RDNA 3 (3.5) / RDNA 2 FSR 4.0.2 MLFG + Multi-Frame Generation (DFG / 2x-6x)" --notes-file "dist\RELEASE_NOTES.md" --latest
+          }
