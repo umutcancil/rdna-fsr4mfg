@@ -36,7 +36,8 @@ struct OverlaySettings {
     int  vrrManualHz  = 144;      // manual monitor Hz (30..600)
     bool dfgAuto      = true;     // true = fill VRR cap with 0.00ms jitter, false = manual target FPS
     int  dfgTargetFps = 180;      // manual DFG target output FPS (40..600)
-    int  rdna2Int8    = 0;        // RDNA 2 profile: 0=NATIVE (FP16), 1=BALANCED (INT8 DYN), 2=FAST (INT8 STATIC)
+    int  rdna2Int8    = 0;        // RDNA 2 profile: 0=NATIVE (FP16), 1=QUALITY (INT8 DYN), 2=BALANCED (INT8 HYB), 3=FAST (SCALED INT8)
+    int  neuralScale  = 0;        // FAST neural scale: 0=Auto (75% <=1440p, 50% 4K), 75=75%, 50=50%
 };
 
 struct OverlayCB {
@@ -81,6 +82,7 @@ public:
     uint64_t m_restartToastUntilTick = 0;
     uint32_t m_lastHeaderPillX0 = 400u;
     uint32_t m_lastHeaderPillX1 = 506u;
+    uint32_t m_lastDispW        = 2560u;
 
     void notifyLogResult(uint32_t seq, int state, const char* folder) {
         if ((state == 2 || state == 3) && seq != m_lastSeenLogSeq) {
@@ -121,7 +123,7 @@ public:
     bool pollInput(
         HWND gameHwnd, OverlaySettings& cfg, int detectedMonHz,
         bool* outToggleBench = nullptr, bool telemetryEnabled = true, bool* outCollectLog = nullptr,
-        int backendArchGen = 0, int activeRdna2Int8 = -1)
+        int backendArchGen = 0, int activeRdna2Int8 = -1, int activeNeuralScalePct = 0)
     {
         if (outToggleBench) *outToggleBench = false;
         if (outCollectLog)  *outCollectLog = false;
@@ -132,9 +134,11 @@ public:
             GetWindowThreadProcessId(fg, &fgPid);
             if (fgPid != s_curPid) return false;
         }
-        const bool isRdna2 = (backendArchGen == 2 || backendArchGen == 28 || backendArchGen == 29);
+        const bool isRdna2 = (backendArchGen == 2 || backendArchGen == 28 || backendArchGen == 29 || backendArchGen == 30);
         const int liveInt8 = (activeRdna2Int8 >= 0) ? activeRdna2Int8
-                           : (backendArchGen == 29 ? 2 : (backendArchGen == 28 ? 1 : 0));
+                           : (backendArchGen == 30 ? 3 : (backendArchGen == 29 ? 2 : (backendArchGen == 28 ? 1 : 0)));
+        const int autoFastPct  = (m_lastDispW >= 3200u) ? 50 : 75;
+        const int liveScalePct = (activeNeuralScalePct == 50 || activeNeuralScalePct == 75) ? activeNeuralScalePct : autoFastPct;
 
         auto rising = [](int vk, bool& prev) -> bool {
             bool down = (GetAsyncKeyState(vk) & 0x8000) != 0;
@@ -363,20 +367,40 @@ public:
                     if (outCollectLog) *outCollectLog = true;
                 }
             } else if (m_selectedRow == 4) {
-                // Row 4: Top-right Profile Button (RDNA 2: NATIVE / BALANCED / FAST; RDNA 3/4: NATIVE info)
+                // Row 4: Top-right Profile Button (RDNA 2: NATIVE / QUALITY / BALANCED / FAST [75%/50%]; RDNA 3/4: NATIVE info)
                 if (clickedHeaderPill || trigEnter || trigSpace || trigRight || trigLeft) {
                     const uint64_t nowMs = GetTickCount64();
                     m_archInfoUntilTick = nowMs + 4200ULL;
                     if (isRdna2) {
-                        int delta = trigLeft ? 2 : 1;
-                        cfg.rdna2Int8 = (cfg.rdna2Int8 + delta) % 3;
-                        changed = true;
-                        if (cfg.rdna2Int8 != liveInt8) {
-                            m_restartToastUntilTick = nowMs + 4200ULL;
-                            m_toastUntilTick = std::max(m_toastUntilTick, m_restartToastUntilTick);
+                        const int curEffPct = (cfg.neuralScale == 50 || cfg.neuralScale == 75) ? cfg.neuralScale : autoFastPct;
+                        if (clickedHeaderPill) {
+                            if (cfg.rdna2Int8 == 3) {
+                                if (curEffPct == autoFastPct) {
+                                    cfg.neuralScale = (autoFastPct == 75) ? 50 : 75;
+                                } else {
+                                    cfg.rdna2Int8 = 0;
+                                    cfg.neuralScale = 0;
+                                }
+                            } else {
+                                cfg.rdna2Int8 = (cfg.rdna2Int8 + 1) % 4;
+                                if (cfg.rdna2Int8 != 3) cfg.neuralScale = 0;
+                            }
+                        } else if (trigLeft || trigRight) {
+                            int delta = trigLeft ? 3 : 1;
+                            cfg.rdna2Int8 = (cfg.rdna2Int8 + delta) % 4;
+                            if (cfg.rdna2Int8 != 3) cfg.neuralScale = 0;
                         } else {
-                            m_restartToastUntilTick = 0;
+                            // Enter / Space: when on FAST, toggle 75% <-> 50%; otherwise advance profile
+                            if (cfg.rdna2Int8 == 3) {
+                                cfg.neuralScale = (curEffPct == 75) ? 50 : 75;
+                            } else {
+                                cfg.rdna2Int8 = (cfg.rdna2Int8 + 1) % 4;
+                                if (cfg.rdna2Int8 != 3) cfg.neuralScale = 0;
+                            }
                         }
+                        changed = true;
+                        m_restartToastUntilTick = nowMs + 2800ULL;
+                        m_toastUntilTick = std::max(m_toastUntilTick, m_restartToastUntilTick);
                     }
                 }
             }
@@ -414,12 +438,14 @@ public:
         int backendArchGen = 0,
         bool telemetryEnabled = true,
         int collectLogState = 0,
-        int activeRdna2Int8 = -1)
+        int activeRdna2Int8 = -1,
+        int activeNeuralScalePct = 0)
     {
         m_benchRecVisual = benchRec;
         if (!dev || !cl || !backBuffer || !shouldDraw()) return;
 
         D3D12_RESOURCE_DESC bbDesc = backBuffer->GetDesc();
+        m_lastDispW = (uint32_t)bbDesc.Width;
         if (bbDesc.Width < OVERLAY_POS_X + OVERLAY_MAX_W + 4 || bbDesc.Height < OVERLAY_POS_Y + OVERLAY_MAX_H + 4) return;
 
         DXGI_FORMAT uavFmt = stripSrgb(bbDesc.Format);
@@ -428,25 +454,29 @@ public:
         if (!ensureResources(dev, uavFmt)) return;
 
         const uint64_t nowTick = GetTickCount64();
-        const bool isRdna2 = (backendArchGen == 2 || backendArchGen == 28 || backendArchGen == 29);
+        const bool isRdna2 = (backendArchGen == 2 || backendArchGen == 28 || backendArchGen == 29 || backendArchGen == 30);
         const int liveInt8 = (activeRdna2Int8 >= 0) ? activeRdna2Int8
-                           : (backendArchGen == 29 ? 2 : (backendArchGen == 28 ? 1 : 0));
-        const int selInt8  = std::clamp(cfg.rdna2Int8, 0, 2);
-        const bool pendingRestart   = isRdna2 && (selInt8 != liveInt8);
+                           : (backendArchGen == 30 ? 3 : (backendArchGen == 29 ? 2 : (backendArchGen == 28 ? 1 : 0)));
+        const int selInt8  = std::clamp(cfg.rdna2Int8, 0, 3);
+        const int autoFastPct  = (m_lastDispW >= 3200u) ? 50 : 75;
+        const int effScalePct  = (cfg.neuralScale == 50 || cfg.neuralScale == 75) ? cfg.neuralScale : autoFastPct;
+        const bool pendingRestart   = false; // v1.5.5-preview2+: RDNA 2 profile & FAST scale hot-swap LIVE with zero restart!
         const bool showLogToast     = (nowTick < m_logFeedUntilTick) && (m_logFeedResult == 2 || m_logFeedResult == 3);
-        const bool showRestartToast = !showLogToast && pendingRestart && (nowTick < m_restartToastUntilTick);
+        const bool showLiveProfToast = !showLogToast && isRdna2 && (nowTick < m_restartToastUntilTick);
         const bool compact = !m_menuOpen;
-        const UINT pw = compact ? ((showLogToast || showRestartToast) ? 448u : 368u) : OVERLAY_MAX_W;
+        const UINT pw = compact ? ((showLogToast || showLiveProfToast) ? 448u : 368u) : OVERLAY_MAX_W;
         const UINT ph = compact ? 32u : OVERLAY_MAX_H;
 
         const char* profShort = isRdna2
-            ? ((selInt8 == 2) ? "FAST" : ((selInt8 == 1) ? "BALANCED" : "NATIVE"))
+            ? ((selInt8 == 3) ? ((effScalePct == 50) ? "FAST 50" : "FAST 75")
+                              : ((selInt8 == 2) ? "BALANCED" : ((selInt8 == 1) ? "QUALITY" : "NATIVE")))
             : "NATIVE";
         const char* profTech =
             (backendArchGen == 4) ? "NATIVE (RDNA4 FP8)" :
             (backendArchGen == 3) ? "NATIVE (RDNA3 FP16)" :
-            isRdna2 ? ((selInt8 == 2) ? "FAST (INT8 STATIC)" :
-                       (selInt8 == 1) ? "BALANCED (INT8 DYN)" :
+            isRdna2 ? ((selInt8 == 3) ? ((effScalePct == 50) ? "FAST (50% INT8)" : "FAST (75% INT8)") :
+                       (selInt8 == 2) ? "BALANCED (INT8 HYB)" :
+                       (selInt8 == 1) ? "QUALITY (INT8 DYN)" :
                                         "NATIVE (SW-WMMA)") :
                       "NATIVE";
 
@@ -473,8 +503,8 @@ public:
                 } else {
                     snprintf(line, sizeof(line), "LOG FAILED");
                 }
-            } else if (showRestartToast) {
-                snprintf(line, sizeof(line), "PROFILE: %s (RESTART GAME)", profShort);
+            } else if (showLiveProfToast) {
+                snprintf(line, sizeof(line), "PROFILE: %s (LIVE)", profShort);
             } else if (benchRec) {
                 int sec = (int)benchSec;
                 if (fgActive) {
@@ -593,7 +623,13 @@ public:
                 writeRow(cb, 8, line);
             } else if (m_selectedRow == 4) {
                 if (isRdna2) {
-                    writeRow(cb, 8, "[ENTER/L/R] SWITCH PROFILE: NATIVE / BALANCED / FAST");
+                    if (selInt8 == 3) {
+                        writeRow(cb, 8, (effScalePct == 50)
+                            ? "[L/R] PROFILE  [ENTER/SPACE] SCALE: 75% / <50%>"
+                            : "[L/R] PROFILE  [ENTER/SPACE] SCALE: <75%> / 50%");
+                    } else {
+                        writeRow(cb, 8, "[ENTER/L/R] PROFILE: NATIVE / QUALITY / BALANCED / FAST");
+                    }
                 } else {
                     writeRow(cb, 8, "NATIVE HARDWARE PROFILE ACTIVE (NO QUANTIZATION)");
                 }

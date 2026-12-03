@@ -1,82 +1,96 @@
-# __TAG__ — RDNA 2 DP4A INT8 Profiles (`NATIVE / BALANCED / FAST`), 2-Stage Guided Installer, RDNA 3 `pass145` Fix, Uncapped `5×/6×` Pacer & DFG Fixes
+# __TAG__ — Zero-Restart Live RDNA 2 Hot-Swap (`NATIVE / QUALITY / BALANCED / FAST [75% ↔ 50%]`) & Scaled-Neural `FAST` Engine
 
 > [!NOTE]
-> **Stable Release (`__TAG__`)**: Promotes all `v1.5.4-preview.1`–`preview.3` features plus final **uncapped `5×/6×` pacer jitter** and **DFG fixed-target (`TGT`) / `VRR=OFF` scaling** fixes into the official stable release.
-> **Upgrading from `v1.5.4-preview.2` or `preview.3`:** No shader rebuild needed — your existing shader packs are reused automatically!
-> **Upgrading from `v1.5.3` or `v1.5.4-preview` (v1):** Run **`install_game.bat`** (or `setup_shaders.bat` once) to compile the updated **`__TAG__`** shader packs automatically.
+> **Stable Release (`__TAG__`):** Introduces **Zero-Restart Live Profile & Scale Hot-Swapping** on RDNA 2 (`NATIVE ↔ QUALITY ↔ BALANCED ↔ FAST 75% ↔ FAST 50%` on the very next frame), a new **`FAST` Scaled-Neural profile** (`75%` default ≤1440p / `50%` default 4K with **100% full-res `pass190`** synthesis and live `[Enter/Space]` `75% ↔ 50%` sub-toggle), and **sidecar scaled I/O PSOs** that keep 100% unmodified stock AMD `pass0/152/190` on all `100%` profiles for bit-exact `v1.5.4` SDR/Night/HDR fidelity.
+> **Upgrading from `v1.5.4` Stable (or `v1.5.4-preview.2`+):** **Zero shader rebuild required** — all existing `v1.5.4` shader packs are reused automatically!
+> **Upgrading from `v1.5.3` or earlier:** Run **`install_game.bat`** (or `setup_shaders.bat` once) to compile the shader packs automatically.
 
 > [!CAUTION]
-> **Single-Player Only — Anti-Cheat Warning**: Do NOT use this project in online or multiplayer games protected by Anti-Cheat (EAC, BattlEye, Ricochet, Vanguard, VAC, etc.).
+> **Single-Player Only — Anti-Cheat Warning:** Do NOT use this project in online or multiplayer games protected by Anti-Cheat (EAC, BattlEye, Ricochet, Vanguard, VAC, etc.).
 
 > [!IMPORTANT]
-> **Zero Proprietary Binaries / Local Shader Generation**: No AMD DLLs, neural weights, or derived shaders are included in this repository or its release archives; the wrapper DLL is compiled from source on GitHub Actions and audited via `objdump -p` for zero MinGW/pthread runtime dependencies. On **RDNA 4** *(not yet tested on physical RX 9000 hardware)*, no local shader packs are used. On **RDNA 3/3.5 & RDNA 2**, local shader packs (`rdna3_island.bin`, `rdna2_shaders.bin`, `rdna2_int8_shaders.bin`, `rdna2_int8_static_shaders.bin`) are compiled locally on your PC from your own official AMD FSR 4.0.2 (`4.0.2.4555`, `~28.3 MB`) DLL.
+> **Zero Proprietary Binaries / Local Shader Generation:** No AMD DLLs, neural weights, or derived shaders are included in this repository or its release archives; the wrapper DLL is compiled from source on GitHub Actions and audited via `objdump -p` for zero MinGW/pthread runtime dependencies. On **RDNA 4** *(not yet tested on physical RX 9000 hardware)*, no local shader packs are used. On **RDNA 3/3.5 & RDNA 2**, local shader packs (`rdna3_island.bin`, `rdna2_shaders.bin`, `rdna2_int8_shaders.bin`, `rdna2_int8_static_shaders.bin`) are compiled locally on your PC from your own official AMD FSR 4.0.2 (`4.0.2.4555`, `~28.3 MB`) DLL.
 
-## What's New in __TAG__ (vs `v1.5.3` Stable)
+## What's New in __TAG__ (vs `v1.5.4` Stable)
 
-### 1. Guided 2-Stage Installer (`install_game.bat`)
-- **Automatic Step 1/2 (Global FSR 4.0.2 & Shader Setup First):** Before prompting for your game folder, checks your GPU and `%LOCALAPPDATA%\RDNA3-MLFG\` cache.
-  - **RDNA 4 (`RX 9000`):** Automatically skips shader compilation (`MFG-only` native FP8 path).
-  - **RDNA 3/3.5 & RDNA 2:** Automatically scans **Steam, Epic Games, GOG, `XboxGames`, and Downloads/Desktop (`.dll` & AMD SDK `.zip`)** for an official AMD FSR 4.0.2 (`~28.3 MB`) DLL. If not found automatically, shows a clear guided popup with a direct browser link to AMD's official FidelityFX SDK GitHub Releases, `.zip` auto-extraction, and a wrong-DLL retry loop.
-- **Step 2/2 (Game Install):** Backs up original DLLs to `.dll.old` and installs the proxy DLL + `rdna3_mlfg.ini` (supports modular, monolithic `amd_fidelityfx_dx12.dll`, and FFX Loader layouts).
+### 1. Zero-Restart Live Profile & Scale Hot-Swapping on RDNA 2
+- **Switch Profiles Live In-Game (`0` Restarts):** Press `Home` → `↑` to focus the top-right profile button on RDNA 2:
+  - **`←` / `→`** switches live across **`NATIVE` · `QUALITY` · `BALANCED` · `FAST`** on the very next frame and saves immediately to `rdna3_mlfg.ini`.
+  - **`Enter` / `Space`** while on **`FAST`** live-toggles between **`FAST 75%`** and **`FAST 50%`** (`NeuralScale=75/50`).
+  - **Left-Click** cycles all 5 states (`NATIVE → QUALITY → BALANCED → FAST 75% → FAST 50%`) live.
+- **Lazy, Zero-Overhead Architecture:**
+  - **Lazy Multi-Profile PSO Cache:** Only the active profile's PSOs are compiled at startup (`0 MB` extra startup RAM). First switch to another profile takes `~5.3–7.0 ms` from the driver shader cache; every subsequent switch is **`0.0 ms`**.
+  - **Lazy Weight-Arena GPU Sync:** All RDNA 2 contexts reserve the `16.6 MB` weight arena up front (`0 MB` extra VRAM when starting in INT8; `+5.4 MB` if starting in `NATIVE`). Switching between FP16 and INT8 uploads only the `5.44 MB` INT8 tail via `CopyBufferRegion` (`<0.1 ms` with `NON_PIXEL_SHADER_RESOURCE ↔ COPY_DEST` barrier).
+  - **Verified on BOTH Direct & Async Compute Queues (`allowAsyncWorkloads=true`):** 7-step live hot-swap sequence (`NATIVE → QUALITY → BALANCED → FAST 75 → FAST 50 → FAST 75 → NATIVE → FAST 50`) + `ResizeBuffers(1600×900)` passes with **`devRem=0x00000000`**.
+  - **Context-Recreate Sync:** Changing in-game resolution/graphics settings preserves the live-selected profile across `ffxDestroyContext` / `ffxCreateContext`.
 
-### 2. Uncapped `5×/6×` Pacer Spike Fix & DFG Fixed-Target / `VRR=OFF` Fixes
-- **Uncapped / High-Refresh (`360 Hz` / `VRR=OFF`) `5×` & `6×` Pacer Fix:**
-  - Fixed overly aggressive `pacerDecayStreak` (`< 0.993 × 4` → `-12%` slam) that falsely triggered on normal `±3 ms` GPU render variance and caused `6–9 ms` `dtR2G0` spikes in uncapped `5×/6×`. Now requires genuine sustained speedups (`< 0.965 × 6`, gentle `-5%` unwind), blends early post-switch frames with game EMA, and raises uncapped `effBaseT` from `98.2% → 99.0%`.
-  - Fixed asymmetric `emaGameBaseDtMs` smoothing (`0.35 / 0.10` → symmetric `0.15`) that previously biased base frametime downward by `~11%`.
-  - **Measured on RX 7800 XT (Crimson Desert, `2560×1440 @ 240 Hz`, FSR Quality, Anti-Lag 2 active):** Jitter dropped across every mode — **`2×`: `0.33 ms`** (`1.59 ms` MLFG) · **`3×`: `0.36 ms`** (`1.87 ms`) · **`4×`: `0.19 ms`** (`2.09 ms`) · **`5×`: `0.19 ms`** (`259.8 FPS` avg, `0.1% Low: 66.4 → 93.2 FPS`) · **`6×`: `0.20 ms`** (`2.66 ms`) · **`DFG AUTO`: `0.22 ms`** (`222.9 FPS` avg).
-- **Dynamic MFG (`DFG`) Scaling Fixes:**
-  - Fixed **`VRR=OFF` + `DFG AUTO`** freezing at `2×` (`targetOutFps = 0`): now scales dynamically toward active monitor refresh (`AUTO SCALE <Hz> FPS`) without engaging the VRR cap.
-  - Removed the `basePreservedForUp` (`0.88×`) mathematical dead-zone that trapped `DFG` at `2×` for fixed targets (e.g., `TGT 180 FPS` at `68–77` Base FPS); replaced with a clean `[0.92 .. 1.06]` hysteresis band (`+14%` anti-ping-pong margin), `28 FPS` minimum base floor, and direct multi-step jump when far below target.
-  - Includes `dvfs-probe` asymmetric backoff (`12s → 36s → 90s`), `25s` bounce lockout, and `2.5s` sustained light-scene reset.
+### 2. New 4-Profile RDNA 2 Ladder + `FAST` Scaled-Neural Engine (`75%` & `50%`)
+- **4 Clean Profiles** (`RDNA2Int8=0/1/2/3`):
+  - **`NATIVE` (`0`, Default):** FP16 SW-WMMA (`100%` res, stock AMD `pass0/152/190`).
+  - **`QUALITY` (`1`):** Dynamic INT8 DP4A (`100%` res, stock AMD `pass0/152/190`).
+  - **`BALANCED` (`2`):** Hybrid Static + Dynamic INT8 (`100%` res, stock AMD `pass0/152/190`).
+  - **`FAST` (`3`, Recommended):** Hybrid INT8 on a **`75%`** (default ≤1440p) or **`50%`** (default 4K) internal neural grid (`pass0..pass189`) feeding **100% full-resolution `pass190` synthesis** with 100% full-resolution game depth & motion vectors (`splat0/splat1`), reusing `rdna2_int8_static_shaders.bin` with **zero shader pack rebuild**.
+- **Sidecar Scaled I/O PSOs (`psoPass0Scaled` / `psoPass152Scaled` / `psoPass190Scaled`):**
+  - Scaled I/O shaders are compiled as sidecar PSOs and swapped in **only** when `75%` or `50%` scale is active.
+  - All `100%` profiles (`NATIVE`, `QUALITY`, `BALANCED`) execute **100% unmodified stock AMD `pass0`, `pass152`, and `pass190`**, restoring bit-exact `v1.5.4` SDR/Night/HDR PSNR (`49.32 dB` SDR / `49.74 dB` Night / `48.77 dB` HDR 1000-nit).
+- **RDNA 3 / RDNA 4 UX Unchanged:** Keeps a single clean **`NATIVE`** button in `[Home]` (power users can still set `NeuralScale=75` or `50` in `rdna3_mlfg.ini` for RDNA 3/3.5 APUs).
 
-### 3. RDNA 2 (RX 6000) DP4A INT8 Profiles — `NATIVE` · `BALANCED` · `FAST`
-- **Three Opt-In RDNA 2 Profiles** (switchable in-game via the top-right `[Home]` button or `RDNA2Int8=0/1/2` in `rdna3_mlfg.ini`; default remains **`NATIVE`** FP16):
-  - **`NATIVE` (`RDNA2Int8=0`, Default):** Deterministic FP16 SW-WMMA (`0` INT8 / `93` FP16 passes), including rewritten 8ch `pass154` (`-21.7%` GPU time) and 32-wide `pass61/90/145`.
-  - **`BALANCED` (`RDNA2Int8=1`, Recommended):** Dynamic INT8 DP4A (`19` dynamic INT8 / `74` FP16 passes). Best everyday quality/speed sweet spot — measured vs `NATIVE`: `41.28 dB` SDR, `42.15 dB` Night, `39.05 dB` HDR 1000-nit, `21.04 dB` FastMotion OutRGB, with `-19.7%` MLFG cost and the highest `1% Low` / lowest `0.30 ms` jitter on RX 6800.
-  - **`FAST` (`RDNA2Int8=2`):** Hybrid Static + Dynamic INT8 DP4A (`49` static + `6` dynamic INT8 / `35` FP16 / `3` no-op odd passes). Best for maximum GPU headroom (`-38.6%` / `1.63×` faster) on high-Hz (`180–240 Hz`), `4×–6×`, or RX 6600–6700 XT GPUs. Keeps `pass22/24`, `FN48-down`, `pass166` in FP16 and `FN64` + `pass186` in Dynamic INT8 to prevent HDR/FastMotion clipping (`+18.18 dB` HDR Softmax, `+5.41 dB` FastMotion OutRGB, `0` Night NaNs).
-- **RX 6800 1440p Measurements (Cyberpunk 2077, `2560×1440 @ 240 Hz`, FSR 4 Balanced, `Async=ON`, `Anti-Lag 2=0x0C`):**
-  - **3-Profile Comparison (`v1.5.4-preview` first preview, `160,877` presents, `0` errors):**
-    - **`NATIVE` (`0`):** `7.17 ms` MLFG (`2×`, `150.0` avg / `84.7` 1% Low) · `DFG AUTO`: `211.2 FPS` (`107.9` 1% Low · `0.34 ms` jitter · `6.96 ms` MLFG).
-    - **`BALANCED` (`1`):** **`5.76 ms` (`-19.7%`, `1.24×`)** (`2×`, `150.3` avg / `85.5` 1% Low) · `DFG AUTO`: **`219.2 FPS`** (**`137.6` 1% Low `+27.5%`** · **`0.30 ms`** jitter · `5.80 ms` MLFG).
-    - **`FAST` (`2`):** **`4.40 ms` (`-38.6%`, `1.63×`)** (`2×`, `156.2` avg / `88.1` 1% Low) · `DFG AUTO`: **`218.3 FPS`** (`127.7` 1% Low · `0.35 ms` jitter · `4.90 ms` MLFG; `4.50–4.56 ms` @ `4×`).
-  - **`FAST` Quality Upgrade in `__TAG__` Stable:** While the 3-profile comparison above was recorded on `v1.5.4-preview` (v1), **`__TAG__` Stable** upgrades `FAST` to Hybrid Static + Dynamic INT8 (`+18.18 dB` HDR Softmax, `+5.41 dB` FastMotion, `0` Night NaNs) while keeping virtually identical speed (`4.36 ms` `2×` · `4.82 ms` `3×` · `4.98 ms` `4×` · `5.11 ms` `5×` · `5.26 ms` `6×` on RX 6800, `145,104` presents, `0` errors).
-  - *Updated `__TAG__` Stable 3-profile RX 6800 benchmark logs will be shared soon.*
-- **RAM-Cached INT8 Weight Arena:** Context recreations drop from `~635 ms → ~1.5 ms`.
+## Physical RX 6800 1440p Benchmarks (*Cyberpunk 2077*, `2560×1440 @ 240 Hz`)
 
-### 4. RDNA 3 / 3.5 (`RX 7000`) `pass115/117/145` Wave32 Lane-Padding Fix
-- Fixed an RDNA 3 Wave32 lane-layout mismatch in `pass145` (and padding-channel zeroing in `pass115/117/145`) where 4 real output channels were inadvertently zeroed on GFX11.
-- Measured on RX 7800 XT (`2560×1440`, RDNA 3 HW-WMMA vs RDNA 2 FP16 NATIVE): OutRGB improved `29.82 → 49.32 dB` (SDR, `+19.5 dB`), `30.69 → 49.74 dB` (Night, `+19.1 dB`), `26.65 → 48.77 dB` (HDR 1000-nit, `+22.1 dB`), and `12.22 → 24.49 dB` (FastMotion, `+12.3 dB`), with zero GPU-time regression (`1.20 ms` isolated 1440p sustained boost / `1.56–1.59 ms` in-game).
+*Test setup: AMD Radeon RX 6800, FSR 4 Balanced (`59%`), `RT=OFF`, `Async=ON`, `Anti-Lag 2=0x0C`.*
 
-### 5. Interactive `[Home]` Top-Right Profile Switcher
-- **RDNA 4 / RDNA 3:** Displays **`NATIVE`** (focusing/clicking reveals **`NATIVE (RDNA4 FP8)`** / **`NATIVE (RDNA3 FP16)`**).
-- **RDNA 2:** Press **`↑`** from `MODE` (or left-click) to cycle **`NATIVE` / `BALANCED` / `FAST`**, save `RDNA2Int8` immediately to `rdna3_mlfg.ini`, and show an amber restart notice.
+| Profile | `2×` MLFG GPU (vs `NATIVE`) | `2×` Out FPS & Jitter | `4×` MLFG GPU / Out FPS | `6×` MLFG GPU / Out FPS | `DFG AUTO` @ 240 Hz |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **`NATIVE`** (`0`) | `7.14 ms` (`1.00×`) | `143.3 FPS` (`71.7` base) | `7.30 ms` | `7.55 ms` | `211.2 FPS` (`107.9` 1% Low · `0.34 ms` jitter) |
+| **`QUALITY`** (`1`) | **`5.76 ms`** (`-19.7%`, `1.24×`) | `150.3 FPS` | — | — | **`219.2 FPS`** (`137.6` 1% Low · `0.30 ms` jitter) |
+| **`BALANCED`** (`2`) | **`4.36 ms`** (`-38.9%`, `1.64×`) | `169.1 FPS` (`84.5` base) | **`4.98 ms`** | **`5.26 ms`** | `218.3 FPS` (`127.7` 1% Low · `0.35 ms` jitter) |
+| **`FAST 75%`** (`3`) | **`3.30 ms`** (**`-53.8%`**, `2.16×`) | **`207.4 FPS`** (`103.7` base · **`0.22 ms`**) | **`3.90 ms`** / **`311.2 FPS`** (`0.17 ms`) | **`4.43 ms`** / **`340.7 FPS`** | **`224.5 FPS`** (**`172.5` 1% Low `+59.9%`** · **`0.16 ms`**) |
+| **`FAST 50%`** (`3`) | **`2.81 ms`** (**`-60.6%`**, `2.54×`) | **`244.7 FPS`** (`122.4` base · **`0.20 ms`**) | **`3.35 ms`** | **`4.15 ms`** / **`398.1 FPS`** (`241.5` 1% Low) | Visually verified live at `99% GPU` (`2.98–3.01 ms` MLFG) |
 
-## 4-Scene Quality Verification (RX 7800 XT, `2560×1440`, `__TAG__`)
+*Note: `MLFG_2X` on RX 6800 follows `≈ 2.28 ms (non-scalable dispatch/pass190 floor) + 2.08 ms × scale²` (`4.36 ms @ 100%`, `3.30 ms @ 75%`, `2.81 ms @ 50%`).*
 
-*Measured metrics: PSNR, MAE, and max absolute error (`ood_psnr.exe`). SSIM/FLIP, temporal stability, and per-tile PSNR: not measured.*
+### Live Fixed-Scene 5-Mode Hot-Swap Verification (`v1.5.5` on Physical RX 6800)
+*Same stationary camera frame in Cyberpunk 2077 (`2560×1440`, FSR 4 Quality `67%`, `2×`, `VRR=OFF`, `Async=ON`, `HUDLess=YES`, `Anti-Lag 2=0x0C`, `94–99% GPU`):*
 
-### A) vs RDNA 2 FP16 `NATIVE` (`RDNA2Int8=0`, bit-exact deterministic)
-| Scene | `BALANCED` (`RDNA2Int8=1`) OutRGB / Softmax | `FAST` (`RDNA2Int8=2`) OutRGB / Softmax |
-| :--- | :---: | :---: |
-| **Normal SDR** | `41.28 dB` (MAE `0.0005`) / `39.92 dB` | `30.07 dB` (MAE `0.0036`) / `24.44 dB` |
-| **OOD Night** | `42.15 dB` (MAE `0.0002`) / `33.83 dB` | `33.15 dB` (MAE `0.0010`) / `26.06 dB` *(0 NaN)* |
-| **OOD HDR 1000-nit** | `39.05 dB` (MAE `0.0051`) / `31.46 dB` | `33.83 dB` (MAE `0.0130`) / `27.45 dB` |
-| **OOD FastMotion** | `21.04 dB` (MAE `0.0441`) / `22.14 dB` | `16.49 dB` (MAE `0.0884`) / `17.22 dB` |
+| Live Profile (Zero Restart) | Base FPS (`ms`) | Out FPS (`ms`) | `MLFG` GPU (`ms`) | Net Gain vs `NATIVE` |
+| :--- | :---: | :---: | :---: | :---: |
+| **`NATIVE (SW-WMMA)`** | `62.9` (`15.9 ms`) | `125.8` (`8.0 ms`) | `7.73 ms` | Baseline |
+| **`QUALITY (INT8 DYN)`** | `66.7` (`15.0 ms`) | `133.5` (`7.5 ms`) | `6.00 ms` | **`-22.4%` MLFG** · `+6.1%` FPS |
+| **`BALANCED (INT8 HYB)`** | `69.0–69.4` (`14.0–14.5 ms`) | `138.0–138.7` (`7.2 ms`) | `5.06–5.78 ms` | **`-25%`–`-35%` MLFG** · `+9.7%` FPS |
+| **`FAST (75% INT8)`** | `72.6` (`13.8 ms`) | `145.1` (`6.8 ms`) | `4.28 ms` | **`-44.6%` MLFG** · **`+15.3%` FPS** |
+| **`FAST (50% INT8)`** | **`77.0`** (`13.0 ms`) | **`154.0`** (`6.5 ms`) | **`3.06–3.19 ms`** | **`-60.4%` MLFG (`2.53×`)** · **`+22.4%` FPS** |
 
-### B) vs Fixed RDNA 3 HW-WMMA Reference (RX 7800 XT)
-| Scene | `NATIVE` (`0`) OutRGB / Softmax | `BALANCED` (`1`) OutRGB / Softmax | `FAST` (`2`) OutRGB / Softmax |
-| :--- | :---: | :---: | :---: |
-| **Normal SDR** | `49.32 dB` / `52.51 dB` | `41.00 dB` / `39.90 dB` | `30.04 dB` / `24.44 dB` |
-| **OOD Night** | `49.74 dB` / `49.68 dB` | `41.54 dB` / `33.73 dB` | `33.20 dB` / `26.05 dB` |
-| **OOD HDR 1000-nit** | `48.77 dB` / `44.05 dB` | `38.99 dB` / `30.74 dB` | `33.84 dB` / `27.10 dB` |
-| **OOD FastMotion** | `24.49 dB` / `25.43 dB` | `20.16 dB` / `21.10 dB` | `16.40 dB` / `17.10 dB` |
+*Session stress test: **110+ live hot-swaps** (`5.7 / 6.3 ms` first warm PSO compile, `0.0 ms` all subsequent switches), `97,463` total presents, `18,314` MFG bursts, `21,838` Anti-Lag 2 tags, `0` errors, flat `5570–5572 MB` VRAM (`0 MB` drift), `3× = 229.1 FPS` (`0.20 ms` jitter), `4× = 249.8 FPS` (`0.16 ms` jitter).*
+
+## PSNR & Sustained GPU Timing Verification (RX 7800 XT, `2560×1440`, `__TAG__`)
+
+### A) 4-Scene OOD OutRGB PSNR vs RDNA 3 HW-WMMA Reference (`ood_psnr.exe`)
+| Profile | Normal SDR | OOD Night | OOD HDR 1000-nit | OOD FastMotion |
+| :--- | :---: | :---: | :---: | :---: |
+| **`RDNA2 NATIVE`** (`100%`, stock AMD I/O) | **`49.32 dB`** (`52.51` SM) | **`49.74 dB`** (`49.68` SM) | **`48.77 dB`** (`44.05` SM) | `24.49 dB` |
+| **`RDNA2 QUALITY`** (`100%`, stock AMD I/O) | **`41.00 dB`** (`39.90` SM) | **`41.54 dB`** (`33.73` SM) | **`38.99 dB`** (`30.74` SM) | `20.16 dB` |
+| **`RDNA2 BALANCED`** (`100%`, stock AMD I/O) | **`30.04 dB`** (`24.44` SM) | **`33.20 dB`** (`26.05` SM) | **`33.84 dB`** (`27.10` SM) | `16.40 dB` |
+| **`RDNA2 FAST 75%`** (`75%` sidecar + 100% `pass190`) | `25.98 dB` | `26.73 dB` | `19.84 dB` | `8.32 dB` |
+| **`RDNA2 FAST 50%`** (`50%` sidecar + 100% `pass190`) | `26.40 dB` | `24.61 dB` | `19.02 dB` | `9.46 dB` |
+
+### B) 3-Scene Ground-Truth PSNR + Sustained 1440p GPU Timing (`bench_scale_vs_fsr31.exe`, RX 7800 XT, `hooks=0`)
+| Profile | Sustained `FG_ONLY` (1440p) | Scene 0 (Pan+Fence) | Scene 1 (FastPan) | Scene 2 (Complex) |
+| :--- | :---: | :---: | :---: | :---: |
+| **`RDNA3 NATIVE`** (`100%`) | `1.36 ms` | `28.46 dB` | `9.97 dB` | `33.55 dB` |
+| **`RDNA2 NATIVE`** (`100%`) | `2.24 ms` (`1.00×`) | `28.46 dB` | `9.97 dB` | `33.50 dB` |
+| **`RDNA2 QUALITY`** (`100%`) | `2.11 ms` (`-5.8%`) | `28.60 dB` | `9.96 dB` | `33.67 dB` |
+| **`RDNA2 BALANCED`** (`100%`) | `2.04 ms` (`-8.9%`) | `28.44 dB` | `10.53 dB` | `34.73 dB` |
+| **`RDNA2 FAST 75%`** (`75%`) | **`1.57 ms`** (**`-29.9%`**) | **`32.80 dB`** | `7.52 dB` | **`35.17 dB`** |
+| **`RDNA2 FAST 50%`** (`50%`) | **`1.21 ms`** (**`-46.0%`**) | **`32.66 dB`** | **`25.07 dB`** | `29.89 dB` |
+
+*Measured metrics: PSNR, MAE, and `ID3D12QueryHeap` GPU timestamps. SSIM/FLIP, temporal stability, and per-tile PSNR are not yet measured.*
 
 ## Quick Installation
 1. Extract `__ZIPNAME__` to any folder (e.g. `C:\RDNA-MLFG\`).
 2. Double-click **`install_game.bat`** (or drag & drop your game folder onto it):
-   - **Step 1 (Automatic once per PC):** Checks your GPU and `%LOCALAPPDATA%\RDNA3-MLFG\` cache. Skips shader compilation on **RDNA 4**, and auto-scans Steam, Epic Games, GOG, XboxGames, and Downloads/Desktop (`.dll` & AMD SDK `.zip`) on **RDNA 3/3.5 & RDNA 2** — or prompts you to pick a local `.dll`/`.zip` or open AMD's official FidelityFX SDK Releases page.
+   - **Step 1 (Automatic once per PC):** Existing `v1.5.4` shader packs are reused automatically with **zero rebuild**. On fresh PCs, skips shader compilation on **RDNA 4**, and auto-scans Steam, Epic Games, GOG, XboxGames, and Downloads/Desktop (`.dll` & AMD SDK `.zip`) on **RDNA 3/3.5 & RDNA 2**.
    - **Step 2:** Select your game folder to install the proxy DLL and `rdna3_mlfg.ini`.
-3. Launch the game, enable FSR Frame Generation, and press **`Home`** to configure `DFG / 2×–6×`, `VRR CAP`, or **`NATIVE / BALANCED / FAST`** on RDNA 2.
+3. Launch the game, enable FSR Frame Generation, and press **`Home`** to configure `DFG / 2×–6×`, `VRR CAP`, or switch **`NATIVE / QUALITY / BALANCED / FAST [75% ↔ 50%]`** live on RDNA 2 with zero restart!
 
 ## Checksums (SHA-256) & VirusTotal
 ```text

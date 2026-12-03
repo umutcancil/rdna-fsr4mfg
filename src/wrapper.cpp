@@ -36,10 +36,21 @@ static std::vector<uint8_t> g_r2DecompBuf;
 static std::unordered_map<int, ShaderSlice> g_r2Shaders;
 static bool g_r2Loaded = false;
 
-static std::vector<uint8_t> g_r2Int8DecompBuf;
-static std::unordered_map<int, ShaderSlice> g_r2Int8Shaders;
-static int  g_r2Int8LoadedMode = 0; // 0=none, 1=dynamic, 2=static
-static int  g_rdna2Int8Active  = 0; // 0=FP16 lossless, 1=Safe Dynamic INT8, 2=Aggressive Static INT8
+static std::vector<uint8_t> g_r2Int8DynDecompBuf;
+static std::unordered_map<int, ShaderSlice> g_r2Int8DynShaders;
+static bool g_r2Int8DynLoaded = false;
+
+static std::vector<uint8_t> g_r2Int8HybDecompBuf;
+static std::unordered_map<int, ShaderSlice> g_r2Int8HybShaders;
+static bool g_r2Int8HybLoaded = false;
+
+static int  g_rdna2Int8Active  = 0; // 0=NATIVE(FP16), 1=QUALITY(INT8-DYN), 2=BALANCED(INT8-HYBRID), 3=FAST(Scaled Neural + INT8-HYBRID)
+static bool g_neuralScaleActive = false;
+static int  g_neuralScalePct    = 100;
+
+static bool ensureR2PackBySet(int shaderSet);
+static bool lookupR2ShaderBySet(int shaderSet, int passId, const uint8_t*& outData, size_t& outSize);
+static bool quantizeR2ArenaCallback(ID3D12Resource* initUp, bool isStatic, uint8_t* dstArena, size_t dstSize, uint32_t& outBaseOff, uint32_t& outCopyBytes);
 
 static bool g_isFsr402Core = false;
 
@@ -107,8 +118,18 @@ static constexpr uint64_t INIT_FP8_LEN       = INIT_FP8_END - INIT_FP8_START; //
 static constexpr uint64_t EXTRA_INIT_SIZE    = 524288ULL;   // +512 KB (>= 2 * 262,016 B)
 static constexpr uint64_t NEW_INIT_SIZE      = ORIG_INIT_SIZE + EXTRA_INIT_SIZE; // 11,181,440 B
 
+enum class GpuPath : int {
+    RDNA2_SWM    = 0, // Pure SM 6.6 Software-WMMA (RDNA 2 RX 6000 / generic SM 6.6)
+    RDNA3_FP16   = 1, // RDNA 3 / 3.5 Hardware FP16 WMMA + FP8->FP16 shadow island (RX 7000, 780M/890M/8060S)
+    RDNA4_NATIVE = 2, // RDNA 4 Native Hardware FP8 WMMA — ZERO emulation, MFG-only (RX 9000)
+};
+static GpuPath g_gpuPath = GpuPath::RDNA3_FP16;
+
 static inline uint64_t activeInitSize() {
-    return (g_rdna2Int8Active > 0) ? (uint64_t)rdna2_int8::getTotalInitSize(g_rdna2Int8Active == 2) : NEW_INIT_SIZE;
+    if (g_gpuPath == GpuPath::RDNA2_SWM) {
+        return std::max<uint64_t>(rdna2_int8::getTotalInitSize(false), rdna2_int8::getTotalInitSize(true));
+    }
+    return NEW_INIT_SIZE;
 }
 
 // Logging helper (dual log: DLL directory + %LOCALAPPDATA%\RDNA3-MLFG\last_run.log on C:)
@@ -227,7 +248,8 @@ static const char* kExpectedOrigSha256 = "E6843252F58B0341A0D80F6A20BC0D840643EE
 // Runtime configuration (loaded from rdna3_mlfg.ini next to DLL, overridable via env vars)
 static bool g_cfgDisableLog       = false;
 static bool g_cfgForceRdna2       = false;
-static int  g_cfgRdna2Int8        = 0; // 0=FP16 lossless (default), 1=Safe Dynamic INT8, 2=Aggressive Static INT8
+static int  g_cfgRdna2Int8        = 0; // 0=NATIVE(FP16), 1=QUALITY(INT8-DYN), 2=BALANCED(INT8-HYBRID), 3=FAST(Scaled+INT8)
+static int  g_cfgNeuralScale      = 0; // 0=auto (75% @ <=1440p / 50% @ 4K for FAST), or explicit 75 / 50 override
 static bool g_cfgForceSync        = false;
 static bool g_cfgAllowAbove4K     = false;
 static bool g_cfgEnablePacingStats = false;
@@ -488,10 +510,13 @@ static void ensureLoaded() {
             g_cfgRdna2Int8 = 0;
             if (GetEnvironmentVariableA("MLFG_RDNA2_INT8", ibuf, sizeof(ibuf)) > 0 ||
                 GetPrivateProfileStringA("Settings", "RDNA2Int8", "", ibuf, sizeof(ibuf), iniPath.c_str()) > 0) {
-                if (_stricmp(ibuf, "2") == 0 || _stricmp(ibuf, "static") == 0 || _stricmp(ibuf, "fast") == 0) g_cfgRdna2Int8 = 2;
-                else if (_stricmp(ibuf, "1") == 0 || _stricmp(ibuf, "true") == 0 || _stricmp(ibuf, "dyn") == 0 || _stricmp(ibuf, "dynamic") == 0 || _stricmp(ibuf, "balanced") == 0) g_cfgRdna2Int8 = 1;
+                if (_stricmp(ibuf, "3") == 0 || _stricmp(ibuf, "fast") == 0 || _stricmp(ibuf, "scaled") == 0) g_cfgRdna2Int8 = 3;
+                else if (_stricmp(ibuf, "2") == 0 || _stricmp(ibuf, "static") == 0 || _stricmp(ibuf, "hybrid") == 0 || _stricmp(ibuf, "balanced") == 0) g_cfgRdna2Int8 = 2;
+                else if (_stricmp(ibuf, "1") == 0 || _stricmp(ibuf, "true") == 0 || _stricmp(ibuf, "dyn") == 0 || _stricmp(ibuf, "dynamic") == 0 || _stricmp(ibuf, "quality") == 0) g_cfgRdna2Int8 = 1;
                 else g_cfgRdna2Int8 = 0;
             }
+            g_cfgNeuralScale = readIntEnvOrIni("MLFG_NEURAL_SCALE", iniPath.c_str(), "NeuralScale", 0);
+            if (g_cfgNeuralScale != 50 && g_cfgNeuralScale != 75 && g_cfgNeuralScale != 100) g_cfgNeuralScale = 0;
         }
         g_cfgForceSync         = readBoolEnvOrIni("MLFG_FORCE_SYNC",    iniPath.c_str(), "ForceSyncPacing",   false);
         g_cfgAllowAbove4K      = readBoolEnvOrIni("MLFG_ALLOW_ABOVE_4K", iniPath.c_str(), "AllowAbove4K",     false);
@@ -539,6 +564,7 @@ static void ensureLoaded() {
         initOverlayCfg.dfgAuto      = readBoolEnvOrIni("MLFG_DFG_AUTO", iniPath.c_str(), "DfgAuto", true);
         initOverlayCfg.dfgTargetFps = std::clamp(readIntEnvOrIni("MLFG_DFG_TARGET_FPS", iniPath.c_str(), "DfgTargetFps", 180), 40, 600);
         initOverlayCfg.rdna2Int8    = g_cfgRdna2Int8;
+        initOverlayCfg.neuralScale  = (g_cfgNeuralScale == 50 || g_cfgNeuralScale == 75) ? g_cfgNeuralScale : 0;
 
         QueryPerformanceFrequency(&g_qpcFreq);
         if (g_cfgEnablePacingStats) {
@@ -563,14 +589,15 @@ static void ensureLoaded() {
         }
         char exePath[MAX_PATH] = {};
         GetModuleFileNameA(nullptr, exePath, MAX_PATH);
-        const char* kBanner = "v1.5.4-RDNA-MLFG-MFG-6X-Telemetry";
+        const char* kBanner = "v1.5.5-RDNA-MLFG-MFG-6X-Telemetry";
         logMsg("[RDNA-MLFG] %s Initializing (mode=%s self=%s pid=%lu exe=%s dir=%s scratchTarget=%llu B)\n",
             kBanner, g_monolithicMode ? "MONOLITHIC(amd_fidelityfx_dx12)" : "MODULAR(framegeneration)",
             selfFileName.c_str(), (unsigned long)GetCurrentProcessId(), exePath, dir.c_str(), (unsigned long long)NEW_SCRATCH_SIZE);
-        mfg::initEngine(logMsg, iniPath, initOverlayCfg, dir, g_localDir, exePath, "1.5.4", g_cfgTelemetry, g_cfgGpuTimestamps);
-        logMsg("[RDNA-MLFG] Config: FrameGenMultiplier=%dx AutoVrrCap=%d ForceSyncPacing=%d TargetBaseFps=%d EnablePacingStats=%d DebugPacingLines=%d ForceRDNA2=%d RDNA2Int8=%d AllowAbove4K=%d DisableLog=%d GpuTimestamps=%d Telemetry=%d (ini=%s)\n",
+        mfg::initEngine(logMsg, iniPath, initOverlayCfg, dir, g_localDir, exePath, "1.5.5", g_cfgTelemetry, g_cfgGpuTimestamps);
+        mfg::setRdna2HotSwapCallbacks(ensureR2PackBySet, lookupR2ShaderBySet, quantizeR2ArenaCallback);
+        logMsg("[RDNA-MLFG] Config: FrameGenMultiplier=%dx AutoVrrCap=%d ForceSyncPacing=%d TargetBaseFps=%d EnablePacingStats=%d DebugPacingLines=%d ForceRDNA2=%d RDNA2Int8=%d NeuralScale=%d AllowAbove4K=%d DisableLog=%d GpuTimestamps=%d Telemetry=%d (ini=%s)\n",
             g_cfgFrameGenMultiplier, (int)g_cfgAutoVrrCap, (int)g_cfgForceSync, g_cfgTargetBaseFps, (int)g_cfgEnablePacingStats, (int)g_cfgDebugPacingLines,
-            (int)g_cfgForceRdna2, (int)g_cfgRdna2Int8, (int)g_cfgAllowAbove4K, (int)g_cfgDisableLog, (int)g_cfgGpuTimestamps, (int)g_cfgTelemetry, iniPath.c_str());
+            (int)g_cfgForceRdna2, (int)g_cfgRdna2Int8, (int)g_cfgNeuralScale, (int)g_cfgAllowAbove4K, (int)g_cfgDisableLog, (int)g_cfgGpuTimestamps, (int)g_cfgTelemetry, iniPath.c_str());
 
         // In Monolithic mode (amd_fidelityfx_dx12.dll), load the game's original monolithic DLL for Upscaler & non-FG effects
         if (g_monolithicMode) {
@@ -717,12 +744,6 @@ static ID3D12Resource* g_lastScratchRes = nullptr;
 static ID3D12Resource* g_lastInitDefRes = nullptr;
 static ID3D12Resource* g_lastInitUpRes  = nullptr;
 static int g_replacedPsoCount = 0;
-enum class GpuPath : int {
-    RDNA2_SWM    = 0, // Pure SM 6.6 Software-WMMA (RDNA 2 RX 6000 / generic SM 6.6)
-    RDNA3_FP16   = 1, // RDNA 3 / 3.5 Hardware FP16 WMMA + FP8->FP16 shadow island (RX 7000, 780M/890M/8060S)
-    RDNA4_NATIVE = 2, // RDNA 4 Native Hardware FP8 WMMA — ZERO emulation, MFG-only (RX 9000)
-};
-static GpuPath g_gpuPath = GpuPath::RDNA3_FP16;
 
 static bool loadExternalShaderPack(
     const char* fileName, uint32_t expectedMagic, const char* label,
@@ -802,15 +823,62 @@ static bool loadR2ShaderPack() {
 }
 
 static bool loadR2Int8ShaderPack(int mode) {
-    if (mode != 1 && mode != 2) return false;
-    if (g_r2Int8LoadedMode == mode) return !g_r2Int8Shaders.empty();
-    g_r2Int8LoadedMode = mode;
-    g_r2Int8DecompBuf.clear();
-    g_r2Int8Shaders.clear();
-    if (mode == 2) {
-        return loadExternalShaderPack("rdna2_int8_static_shaders.bin", 0x53493252u, "RDNA2 INT8-STATIC shader pack (Experimental Aggressive)", g_r2Int8DecompBuf, g_r2Int8Shaders);
+    const int packMode = (mode >= 2) ? 2 : mode; // mode 2 (BALANCED) and mode 3 (FAST) share the Hybrid INT8 pack!
+    if (packMode == 2) {
+        if (g_r2Int8HybLoaded) return !g_r2Int8HybShaders.empty();
+        g_r2Int8HybLoaded = true;
+        return loadExternalShaderPack("rdna2_int8_static_shaders.bin", 0x53493252u, "RDNA2 INT8-HYBRID shader pack (BALANCED/FAST)", g_r2Int8HybDecompBuf, g_r2Int8HybShaders);
     }
-    return loadExternalShaderPack("rdna2_int8_shaders.bin", 0x38493252u, "RDNA2 INT8-DYN shader pack (Experimental Safe Dynamic)", g_r2Int8DecompBuf, g_r2Int8Shaders);
+    if (packMode == 1) {
+        if (g_r2Int8DynLoaded) return !g_r2Int8DynShaders.empty();
+        g_r2Int8DynLoaded = true;
+        return loadExternalShaderPack("rdna2_int8_shaders.bin", 0x38493252u, "RDNA2 INT8-DYN shader pack (QUALITY)", g_r2Int8DynDecompBuf, g_r2Int8DynShaders);
+    }
+    return false;
+}
+
+static bool ensureR2PackBySet(int shaderSet) {
+    if (shaderSet == 0) return loadR2ShaderPack();
+    if (shaderSet == 1) return loadR2Int8ShaderPack(1);
+    if (shaderSet == 2) return loadR2Int8ShaderPack(2);
+    return false;
+}
+
+static bool lookupR2ShaderBySet(int shaderSet, int passId, const uint8_t*& outData, size_t& outSize) {
+    const auto& m = (shaderSet == 0) ? g_r2Shaders
+                  : ((shaderSet == 1) ? g_r2Int8DynShaders : g_r2Int8HybShaders);
+    auto it = m.find(passId);
+    if (it == m.end() || !it->second.data || it->second.size == 0) return false;
+    outData = it->second.data;
+    outSize = it->second.size;
+    return true;
+}
+
+static bool quantizeR2ArenaCallback(
+    ID3D12Resource* initUp, bool isStatic, uint8_t* dstArena, size_t dstSize,
+    uint32_t& outBaseOff, uint32_t& outCopyBytes)
+{
+    if (!initUp || !dstArena) return false;
+    uint8_t* ptr = nullptr;
+    if (FAILED(initUp->Map(0, nullptr, (void**)&ptr)) || !ptr) return false;
+    LARGE_INTEGER q0{}, q1{};
+    QueryPerformanceCounter(&q0);
+    rdna2_int8::quantizeAllWeights(ptr, isStatic);
+    QueryPerformanceCounter(&q1);
+    const uint32_t baseOff = rdna2_int8::INT8_ARENA_BASE;
+    const uint32_t totSz   = rdna2_int8::getTotalInitSize(isStatic);
+    const uint32_t copyLen = (totSz > baseOff) ? (totSz - baseOff) : 0u;
+    bool ok = (copyLen > 0u && copyLen <= dstSize);
+    if (ok) {
+        memcpy(dstArena, ptr + baseOff, copyLen);
+        outBaseOff   = baseOff;
+        outCopyBytes = copyLen;
+    }
+    initUp->Unmap(0, nullptr);
+    double qMs = (g_qpcFreq.QuadPart > 0) ? (1000.0 * double(q1.QuadPart - q0.QuadPart) / double(g_qpcFreq.QuadPart)) : 0.0;
+    logMsg("[RDNA-MLFG] Hot-swap quantized RDNA2 INT8-%s arena (%u B) in %.2f ms (ok=%d)\n",
+        isStatic ? "HYBRID" : "DYN", copyLen, qMs, ok ? 1 : 0);
+    return ok;
 }
 
 struct ContextState {
@@ -863,8 +931,10 @@ static HRESULT STDMETHODCALLTYPE hook_CreateComputePSO(ID3D12Device* dev, const 
             }
             return g_origCreateComputePSO(dev, desc, riid, pp);
         }
+        const bool useScaleAwareIO = (g_gpuPath == GpuPath::RDNA2_SWM) || g_neuralScaleActive;
         if (g_gpuPath == GpuPath::RDNA2_SWM) {
-            const auto& r2Map = g_rdna2Int8Active ? g_r2Int8Shaders : g_r2Shaders;
+            const auto& r2Map = (g_rdna2Int8Active == 0) ? g_r2Shaders
+                              : ((g_rdna2Int8Active == 1) ? g_r2Int8DynShaders : g_r2Int8HybShaders);
             auto it = r2Map.find(pn);
             if (it != r2Map.end()) {
                 D3D12_COMPUTE_PIPELINE_STATE_DESC mod = *desc;
@@ -872,7 +942,10 @@ static HRESULT STDMETHODCALLTYPE hook_CreateComputePSO(ID3D12Device* dev, const 
                 mod.CS.BytecodeLength  = it->second.size;
                 HRESULT hr = g_origCreateComputePSO(dev, &mod, riid, pp);
                 g_replacedPsoCount++;
-                if (FAILED(hr)) {
+                if (SUCCEEDED(hr) && pp && *pp && pn >= 0 && pn <= 190) {
+                    mfg::registerMlfgPassPso(pn, (ID3D12PipelineState*)(*pp));
+                    mfg::registerHotSwapPassMeta(pn, desc, (ID3D12PipelineState*)(*pp));
+                } else if (FAILED(hr)) {
                     logMsg("[RDNA-MLFG] ERROR: RDNA2%s PSO mlfi_4k_pass%d FAILED hr=0x%08lX\n",
                         g_rdna2Int8Active ? "-INT8" : "", pn, hr);
                 }
@@ -886,7 +959,9 @@ static HRESULT STDMETHODCALLTYPE hook_CreateComputePSO(ID3D12Device* dev, const 
                     mod.CS.BytecodeLength  = opt.size;
                     HRESULT hr = g_origCreateComputePSO(dev, &mod, riid, pp);
                     g_replacedPsoCount++;
-                    if (FAILED(hr)) {
+                    if (SUCCEEDED(hr) && pp && *pp && g_neuralScaleActive && pn >= 0 && pn <= 190) {
+                        mfg::registerMlfgPassPso(pn, (ID3D12PipelineState*)(*pp));
+                    } else if (FAILED(hr)) {
                         logMsg("[RDNA-MLFG] ERROR: R3Opt PSO mlfi_4k_pass%d FAILED hr=0x%08lX\n", pn, hr);
                     }
                     return hr;
@@ -900,17 +975,31 @@ static HRESULT STDMETHODCALLTYPE hook_CreateComputePSO(ID3D12Device* dev, const 
                     mod.CS.BytecodeLength  = it->second.size;
                     HRESULT hr = g_origCreateComputePSO(dev, &mod, riid, pp);
                     g_replacedPsoCount++;
-                    if (FAILED(hr)) {
+                    if (SUCCEEDED(hr) && pp && *pp && g_neuralScaleActive && pn >= 0 && pn <= 190) {
+                        mfg::registerMlfgPassPso(pn, (ID3D12PipelineState*)(*pp));
+                    } else if (FAILED(hr)) {
                         logMsg("[RDNA-MLFG] ERROR: Replacement PSO mlfi_4k_pass%d FAILED hr=0x%08lX\n", pn, hr);
                     }
                     return hr;
                 }
             }
         }
-        // Unreplaced pass inside ffxCreateContext: still log if driver rejects it!
+        // Keep 100% stock AMD pass0/pass152/pass190 for 100% profiles (bit-exact HDR/SDR!),
+        // and pre-register scale-aware pass0/152/190 sidecar PSOs for live 75%/50% FAST hot-swap!
         HRESULT hr = g_origCreateComputePSO(dev, desc, riid, pp);
-        if (SUCCEEDED(hr) && pn == 190 && pp && *pp) {
-            mfg::onPass190Created(dev, desc, (ID3D12PipelineState*)(*pp), g_origCreateComputePSO, false);
+        if (SUCCEEDED(hr) && pp && *pp) {
+            if (pn == 190) {
+                mfg::onPass190Created(dev, desc, (ID3D12PipelineState*)(*pp), g_origCreateComputePSO, false);
+                if (useScaleAwareIO) mfg::registerScaledIoPso(dev, 190, desc, g_origCreateComputePSO);
+            } else if (useScaleAwareIO && pn >= 0 && pn <= 190) {
+                mfg::registerMlfgPassPso(pn, (ID3D12PipelineState*)(*pp));
+                if (pn == 0 || pn == 152) {
+                    mfg::registerScaledIoPso(dev, pn, desc, g_origCreateComputePSO);
+                }
+                if (g_gpuPath == GpuPath::RDNA2_SWM) {
+                    mfg::registerHotSwapPassMeta(pn, desc, (ID3D12PipelineState*)(*pp));
+                }
+            }
         } else if (FAILED(hr)) {
             logMsg("[RDNA-MLFG] ERROR: Unreplaced PSO pass=%d (len=%zu) FAILED hr=0x%08lX\n",
                 pn, desc->CS.BytecodeLength, hr);
@@ -1342,14 +1431,20 @@ ffxReturnCode_t ffxCreateContext(ffxContext* context, ffxApiHeader* desc, const 
 
     g_rdna2Int8Active = 0;
     if (g_gpuPath == GpuPath::RDNA2_SWM) {
-        if (g_cfgRdna2Int8 == 1 || g_cfgRdna2Int8 == 2) {
+        // Sync live-selected profile & scale from overlay so resolution changes / context recreates preserve live hot-swaps!
+        g_cfgRdna2Int8   = std::clamp(mfg::getDesiredRdna2Profile(), 0, 3);
+        const int liveSc = mfg::getDesiredNeuralScale();
+        if (liveSc == 0 || liveSc == 50 || liveSc == 75) g_cfgNeuralScale = liveSc;
+        if (g_cfgRdna2Int8 >= 1 && g_cfgRdna2Int8 <= 3) {
             if (loadR2Int8ShaderPack(g_cfgRdna2Int8)) {
                 g_rdna2Int8Active = g_cfgRdna2Int8;
-                logMsg("[RDNA-MLFG] Experimental RDNA 2 INT8 DP4A (%s) mode ACTIVE (RDNA2Int8=%d)\n",
-                    g_rdna2Int8Active == 2 ? "Aggressive Static" : "Safe Dynamic", g_rdna2Int8Active);
+                const char* modeDesc = (g_rdna2Int8Active == 3) ? "FAST (Scaled Neural + Hybrid INT8)" :
+                                       (g_rdna2Int8Active == 2) ? "BALANCED (Hybrid INT8)" : "QUALITY (Dynamic INT8)";
+                logMsg("[RDNA-MLFG] RDNA 2 DP4A INT8 profile %s ACTIVE (RDNA2Int8=%d)\n",
+                    modeDesc, g_rdna2Int8Active);
             } else {
                 logMsg("[RDNA-MLFG] WARNING: RDNA2Int8=%d requested but '%s' not found; falling back to lossless FP16 'rdna2_shaders.bin'. Re-run setup_shaders.bat to build INT8 shaders.\n",
-                    g_cfgRdna2Int8, g_cfgRdna2Int8 == 2 ? "rdna2_int8_static_shaders.bin" : "rdna2_int8_shaders.bin");
+                    g_cfgRdna2Int8, g_cfgRdna2Int8 >= 2 ? "rdna2_int8_static_shaders.bin" : "rdna2_int8_shaders.bin");
             }
         }
         if (g_rdna2Int8Active == 0 && !loadR2ShaderPack()) {
@@ -1371,6 +1466,26 @@ ffxReturnCode_t ffxCreateContext(ffxContext* context, ffxApiHeader* desc, const 
     g_lastInitDefRes = nullptr;
     g_lastInitUpRes  = nullptr;
     g_replacedPsoCount = 0;
+
+    // Configure Neural Resolution Scaling (prebuilds 75% & 50% CB slots on RDNA 2 for live zero-restart hot-swap!)
+    g_neuralScaleActive = false;
+    g_neuralScalePct    = 100;
+    int wantScalePct = 100;
+    if (g_gpuPath == GpuPath::RDNA2_SWM && g_rdna2Int8Active == 3) {
+        wantScalePct = (g_cfgNeuralScale == 50 || g_cfgNeuralScale == 75) ? g_cfgNeuralScale : ((dispW >= 3200u) ? 50 : 75);
+    } else if (g_gpuPath != GpuPath::RDNA4_NATIVE && (g_cfgNeuralScale == 50 || g_cfgNeuralScale == 75)) {
+        wantScalePct = g_cfgNeuralScale;
+    }
+
+    mfg::beginCreateContextPsos();
+    if (mfg::configureNeuralScale(dev, dispW, dispH, wantScalePct, g_gpuPath == GpuPath::RDNA2_SWM)) {
+        g_neuralScaleActive = true;
+        g_neuralScalePct    = wantScalePct;
+    }
+    if (g_gpuPath == GpuPath::RDNA2_SWM) {
+        const int initSet = (g_rdna2Int8Active == 0) ? 0 : ((g_rdna2Int8Active == 1) ? 1 : 2);
+        mfg::beginRdna2HotSwap(initSet);
+    }
 
     const bool needEmulationHooks = (g_gpuPath != GpuPath::RDNA4_NATIVE);
 
@@ -1394,7 +1509,6 @@ ffxReturnCode_t ffxCreateContext(ffxContext* context, ffxApiHeader* desc, const 
         InterlockedExchangePointer(&vt[27], (void*)hook_CreateCommittedResource);
     }
 
-    mfg::beginCreateContextPsos();
     g_inCreateContext = true;
     ffxReturnCode_t rc = callOrigCreateContextUpgrade(context, desc, memCb);
     g_inCreateContext = false;
@@ -1410,10 +1524,22 @@ ffxReturnCode_t ffxCreateContext(ffxContext* context, ffxApiHeader* desc, const 
     }
     VirtualProtect(vt, 32 * sizeof(void*), oldP, &oldP);
 
-    const char* pathLabel = (g_gpuPath == GpuPath::RDNA4_NATIVE) ? "RDNA4 native FP8" :
-                            (g_gpuPath == GpuPath::RDNA3_FP16   ? "RDNA3 FP16" :
-                            (g_rdna2Int8Active == 2             ? "RDNA2 INT8-STATIC" :
-                            (g_rdna2Int8Active == 1             ? "RDNA2 INT8-DYN" : "RDNA2 SW-WMMA")));
+    char pathLabelBuf[64] = {};
+    if (g_gpuPath == GpuPath::RDNA4_NATIVE) {
+        snprintf(pathLabelBuf, sizeof(pathLabelBuf), "RDNA4 NATIVE [FP8]");
+    } else if (g_gpuPath == GpuPath::RDNA3_FP16) {
+        if (g_neuralScaleActive) snprintf(pathLabelBuf, sizeof(pathLabelBuf), "RDNA3 FAST [FP16-SCALE%d]", g_neuralScalePct);
+        else                     snprintf(pathLabelBuf, sizeof(pathLabelBuf), "RDNA3 NATIVE [FP16]");
+    } else if (g_rdna2Int8Active == 3 && g_neuralScaleActive) {
+        snprintf(pathLabelBuf, sizeof(pathLabelBuf), "RDNA2 FAST [INT8-SCALE%d]", g_neuralScalePct);
+    } else if (g_rdna2Int8Active >= 2) {
+        snprintf(pathLabelBuf, sizeof(pathLabelBuf), "RDNA2 BALANCED [INT8-HYBRID]");
+    } else if (g_rdna2Int8Active == 1) {
+        snprintf(pathLabelBuf, sizeof(pathLabelBuf), "RDNA2 QUALITY [INT8-DYN]");
+    } else {
+        snprintf(pathLabelBuf, sizeof(pathLabelBuf), "RDNA2 NATIVE [SW-WMMA]");
+    }
+    const char* pathLabel = pathLabelBuf;
     if (rc == 0) mfg::setTeleBackendPath(pathLabel, g_backendFallbackReason.c_str());
     mfg::onTeleDeviceBound(dev);
     logMsg("[RDNA-MLFG] ffxCreateContext rc=%u ctx=%p path=%s replacedPSOs=%d initDef=%p initUp=%p\n",
@@ -1421,7 +1547,7 @@ ffxReturnCode_t ffxCreateContext(ffxContext* context, ffxApiHeader* desc, const 
         g_replacedPsoCount, g_lastInitDefRes, g_lastInitUpRes);
 
     // Pre-unpack 262,016 B of FP8 E4M3FN weights -> 524,032 B of IEEE FP16 at offset 10,657,152 in upload buffer!
-    // If experimental RDNA2Int8=1 (Dynamic) or 2 (Static) is active, also quantize all INT8 DP4A weight+scale tensors into [INT8_ARENA_BASE..).
+    // If RDNA2Int8=1 (QUALITY), 2 (BALANCED), or 3 (FAST) is active, also quantize all INT8 DP4A weight+scale tensors into [INT8_ARENA_BASE..).
     if (rc == 0 && context && *context && g_lastInitUpRes && g_lastInitDefRes) {
         uint8_t* ptr = nullptr;
         HRESULT hr = g_lastInitUpRes->Map(0, nullptr, (void**)&ptr);
@@ -1431,10 +1557,14 @@ ffxReturnCode_t ffxCreateContext(ffxContext* context, ffxApiHeader* desc, const 
             for (uint64_t i = 0; i < INIT_FP8_LEN; i++) {
                 dstFp16[i] = g_fp8Lut[srcFp8[i]];
             }
-            // Zero any trailing padding bytes in FP16 tail
-            memset((uint8_t*)(dstFp16 + INIT_FP8_LEN), 0, (size_t)(EXTRA_INIT_SIZE - INIT_FP8_LEN * 2));
+            // Zero any trailing padding bytes in FP16 tail (and INT8 arena if starting in NATIVE on RDNA 2)
+            const uint64_t zeroStart = ORIG_INIT_SIZE + INIT_FP8_LEN * 2ULL;
+            const uint64_t allocInit = activeInitSize();
+            if (allocInit > zeroStart) {
+                memset(ptr + zeroStart, 0, (size_t)(allocInit - zeroStart));
+            }
             if (g_rdna2Int8Active > 0) {
-                const bool isStatic = (g_rdna2Int8Active == 2);
+                const bool isStatic = (g_rdna2Int8Active >= 2);
                 LARGE_INTEGER q0{}, q1{};
                 QueryPerformanceCounter(&q0);
                 rdna2_int8::quantizeAllWeights(ptr, isStatic);
@@ -1442,7 +1572,7 @@ ffxReturnCode_t ffxCreateContext(ffxContext* context, ffxApiHeader* desc, const 
                 double qMs = (g_qpcFreq.QuadPart > 0) ? (1000.0 * double(q1.QuadPart - q0.QuadPart) / double(g_qpcFreq.QuadPart)) : 0.0;
                 uint32_t totSz = rdna2_int8::getTotalInitSize(isStatic);
                 logMsg("[RDNA-MLFG] Quantized RDNA2 INT8-%s weight+scale arena at +%u..%u (%u B) in %.2f ms\n",
-                    isStatic ? "STATIC" : "DYN", rdna2_int8::INT8_ARENA_BASE, totSz,
+                    isStatic ? "HYBRID" : "DYN", rdna2_int8::INT8_ARENA_BASE, totSz,
                     totSz - rdna2_int8::INT8_ARENA_BASE, qMs);
             }
             g_lastInitUpRes->Unmap(0, nullptr);
@@ -1450,6 +1580,10 @@ ffxReturnCode_t ffxCreateContext(ffxContext* context, ffxApiHeader* desc, const 
                 (unsigned long long)INIT_FP8_LEN, (unsigned long long)(INIT_FP8_LEN * 2), (unsigned long long)ORIG_INIT_SIZE);
         } else {
             logMsg("[RDNA-MLFG] ERROR: Failed to Map InitializerBuffer upload staging hr=0x%08lX\n", hr);
+        }
+        if (g_gpuPath == GpuPath::RDNA2_SWM) {
+            const int initUpSet = (g_rdna2Int8Active == 1) ? 1 : ((g_rdna2Int8Active >= 2) ? 2 : 0);
+            mfg::attachRdna2HotSwapBuffers(*context, g_lastInitDefRes, g_lastInitUpRes, initUpSet);
         }
         ContextState cs;
         cs.initDef = g_lastInitDefRes;
@@ -1662,8 +1796,10 @@ ffxReturnCode_t ffxDispatch(ffxContext* context, const ffxApiHeader* desc) {
             g_activeCopyCl.store(cl, std::memory_order_release);
             InterlockedExchangePointer(&clvt[15], (void*)hook_CopyBufferRegion);
 
-            ffxReturnCode_t rc = g_origDispatch(context, desc);
-            if (rc == 0 && desc && desc->type == 0x00020003ULL) {
+            ffxReturnCode_t rc = (desc && desc->type == 0x00020003ULL && g_neuralScaleActive)
+                ? mfg::dispatchFrameGenMfg(context, desc, (uint32_t(*)(void*, const void*))g_origDispatch)
+                : g_origDispatch(context, desc);
+            if (rc == 0 && desc && desc->type == 0x00020003ULL && !g_neuralScaleActive) {
                 mfg::onSlowPathFgDispatched();
             }
 
@@ -1677,6 +1813,7 @@ ffxReturnCode_t ffxDispatch(ffxContext* context, const ffxApiHeader* desc) {
                     it->second.dispatchTries++;
                     if (g_didExpandCopy || it->second.dispatchTries >= 16) {
                         it->second.fp16TailUploaded = true;
+                        mfg::markHotSwapWeightsReady(*context);
                         int prev = g_pendingTailUploads.fetch_sub(1, std::memory_order_acq_rel);
                         if (prev <= 0) g_pendingTailUploads.store(0, std::memory_order_release);
                         if (!g_didExpandCopy) {

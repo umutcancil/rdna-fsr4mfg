@@ -65,10 +65,21 @@ float2 unpackHalf2Safe(uint packed) {
     return (x == 65504.0f) ? float2(0.0f, 0.0f) : float2(x, y);
 }
 
+// Scale-aware flow sampling: supports full-size flow texture holding 100%, 75%, or 50% active sub-rect [0..tensorSizes[70].xy)
+float2 sampleFlowScaled(Texture2D<half2> tex, float2 uvIn) {
+    uint texW, texH;
+    tex.GetDimensions(texW, texH);
+    float2 texDim  = max(float2(texW, texH), float2(1.0f, 1.0f));
+    float2 flowDim = max(float2(tensorSizes[70].xy), float2(1.0f, 1.0f));
+    float2 invTex  = 1.0f / texDim;
+    float2 u = clamp(uvIn * (flowDim * invTex), 0.5f * invTex, max(0.5f * invTex, (flowDim - 0.5f) * invTex));
+    return (float2)tex.SampleLevel(g_sampler_linear, u, 0.0f);
+}
+
 // Fast single-sample velocity estimate from dense FP16 optical flow (flow_0to05 ~ -0.5*V)
 float2 fastVel(float2 uvM) {
     float2 uvC = clamp(uvM, generationRectMinUV, generationRectMaxUV);
-    return -2.0f * (float2)rw_output_flow_0to05.SampleLevel(g_sampler_linear, uvC, 0.0f);
+    return -2.0f * sampleFlowScaled(rw_output_flow_0to05, uvC);
 }
 
 // Accurate bidirectional velocity (prefer exact game splat pair s0 - s1 when both valid)
@@ -81,8 +92,8 @@ float2 exactVel(float2 uvM, float2 splat0Dim, float2 splat1Dim) {
     bool ok0 = (raw0.x != 2080340991u) && (raw0.y >= 1u);
     bool ok1 = (raw1.x != 2080340991u) && (raw1.y >= 1u);
     if (ok0 && ok1) return unpackHalf2Safe(raw0.x) - unpackHalf2Safe(raw1.x);
-    float2 f0 = (float2)rw_output_flow_0to05.SampleLevel(g_sampler_linear, uvC, 0.0f);
-    float2 f1 = (float2)rw_output_flow_1to05.SampleLevel(g_sampler_linear, uvC, 0.0f);
+    float2 f0 = sampleFlowScaled(rw_output_flow_0to05, uvC);
+    float2 f1 = sampleFlowScaled(rw_output_flow_1to05, uvC);
     return f1 - f0;
 }
 
@@ -95,7 +106,7 @@ void loadMaskPixel(uint x, uint y, out float2 p01, out float2 p23, out float p4)
 }
 
 void sampleMaskWeights(float2 uvM, float2 imgDim, uint2 maskDim, out float w[5]) {
-    float2 mCoord = max(uvM * imgDim * 0.25f - 0.5f, float2(0.0f, 0.0f));
+    float2 mCoord = max(uvM * float2(maskDim) - 0.5f, float2(0.0f, 0.0f));
     uint2 p0 = min(uint2(floor(mCoord)), maskDim - 1u);
     uint2 p1 = min(p0 + 1u, maskDim - 1u);
     float2 fracW = saturate(mCoord - float2(p0));
@@ -258,8 +269,8 @@ float3 pqToLinear(float3 c, float maxLum) {
         float2 splat0 = unpackHalf2Safe(rawS0.x);
         float2 splat1 = unpackHalf2Safe(rawS1.x);
 
-        float2 flow0 = (float2)rw_output_flow_0to05.SampleLevel(g_sampler_linear, bestUvM, 0.0f);
-        float2 flow1 = (float2)rw_output_flow_1to05.SampleLevel(g_sampler_linear, bestUvM, 0.0f);
+        float2 flow0 = sampleFlowScaled(rw_output_flow_0to05, bestUvM);
+        float2 flow1 = sampleFlowScaled(rw_output_flow_1to05, bestUvM);
 
         // Compute exact time-t warp coordinates:
         // When both splat0 & splat1 are valid, use full unbiased velocity V_splat = splat0 - splat1
@@ -407,6 +418,246 @@ static bool compileHlsl(const std::string& hlslPath, const std::string& dxbcPath
     return exitCode == 0;
 }
 
+static std::string makePass0ScaledHlsl() {
+    return R"HLSL(// Auto-generated scale-aware mlfi_4k_pass0 shader (samples full-res RGB at UV derived from tensorSizes[70])
+cbuffer CsFrameInterpolationConstants : register(b0) {
+    uint2  renderSize;
+    uint2  displaySize;
+    int    reset;
+    uint   backBufferTransferFunction;
+    int    hudlessAttachedFactor;
+    int    dispatchFlags;
+    float2 minMaxLuminance;
+    float2 generationRectMinUV;
+    float2 generationRectMaxUV;
+    uint2  _pad1;
+    float3 debugBarColor;
+    uint   _pad2;
+};
+cbuffer CsTensorSizes : register(b1) {
+    uint4 tensorSizes[92];
+};
+SamplerState      g_sampler_linear : register(s0);
+Texture2D<float4> r_input_rgb0     : register(t1);
+Texture2D<float4> r_input_rgb1     : register(t2);
+RWByteAddressBuffer ScratchBuffer  : register(u0);
+
+float3 linearToPq(float3 rgb, float2 minMaxLum) {
+    float minL = minMaxLum.x * 0.0125f;
+    float span = (minMaxLum.y - minMaxLum.x) * 0.0125f;
+    float3 x = max((rgb - minL) / max(span, 1e-6f), 0.0f);
+    float3 r2020;
+    r2020.r = x.r * 0.627404f + x.g * 0.069097f + x.b * 0.0163916f;
+    r2020.g = x.r * 0.329282f + x.g * 0.919541f + x.b * 0.0880132f;
+    r2020.b = x.r * 0.0433136f + x.g * 0.0113612f + x.b * 0.895595f;
+    float3 y = max(r2020 * 0.03f, 0.0f);
+    float3 p = pow(y, 0.1593017578125f);
+    return pow((0.8359375f + 18.8515625f * p) / (1.0f + 18.6875f * p), 78.84375f);
+}
+
+[numthreads(8, 8, 1)]
+void mlfi_4k_pass0(uint3 tid : SV_DispatchThreadID) {
+    if (tid.x > 479u || tid.y > 287u) return;
+
+    uint2 padDim  = tensorSizes[0].xy;
+    uint2 flowDim = tensorSizes[70].xy;
+
+    float2 uv = (float2(tid.xy) + 0.5f) / float2(flowDim);
+    bool outsideRect = (uv.x > generationRectMaxUV.x || uv.y > generationRectMaxUV.y ||
+                        uv.x < generationRectMinUV.x || uv.y < generationRectMinUV.y);
+    bool oob = (tid.x >= padDim.x || tid.y >= padDim.y ||
+                tid.x >= flowDim.x || tid.y >= flowDim.y || outsideRect);
+
+    float3 c0 = float3(0.0f, 0.0f, 0.0f);
+    float3 c1 = float3(0.0f, 0.0f, 0.0f);
+    if (!oob) {
+        c0 = r_input_rgb0.SampleLevel(g_sampler_linear, uv, 0.0f).rgb;
+        c1 = r_input_rgb1.SampleLevel(g_sampler_linear, uv, 0.0f).rgb;
+        if (backBufferTransferFunction == 2u) {
+            c0 = linearToPq(c0, minMaxLuminance);
+            c1 = linearToPq(c1, minMaxLuminance);
+        }
+    }
+
+    uint addr = (tid.y + 1u) * 17352u + (tid.x + 1u) * 36u;
+    uint p0 = (f32tof16(c0.r) & 0xFFFFu) | (f32tof16(c0.g) << 16u);
+    uint p1 = (f32tof16(c0.b) & 0xFFFFu) | (f32tof16(c1.r) << 16u);
+    uint p2 = (f32tof16(c1.g) & 0xFFFFu) | (f32tof16(c1.b) << 16u);
+    ScratchBuffer.Store(addr +  0u, p0);
+    ScratchBuffer.Store(addr +  4u, p1);
+    ScratchBuffer.Store(addr +  8u, p2);
+    ScratchBuffer.Store(addr + 12u, 0u);
+    ScratchBuffer.Store(addr + 16u, 0u);
+    ScratchBuffer.Store(addr + 20u, 0u);
+    ScratchBuffer.Store(addr + 24u, 0u);
+    ScratchBuffer.Store(addr + 28u, 0u);
+    ScratchBuffer.Store(addr + 32u, 0u);
+}
+)HLSL";
+}
+
+// Scale-aware clean-room mlfi_4k_pass152: samples flow textures using active sub-rect [0..tensorSizes[70].xy)
+// so flow textures stay at full dispW/8 x dispH/8 always, enabling live 100% <-> 75% <-> 50% hot-swap without restart!
+static std::string makePass152ScaledHlsl() {
+    return R"HLSL(
+cbuffer CsFrameInterpolationConstants : register(b0) {
+    uint2  renderSize;
+    uint2  displaySize;
+    int    reset;
+    uint   backBufferTransferFunction;
+    int    hudlessAttachedFactor;
+    int    dispatchFlags;
+    float2 minMaxLuminance;
+    float2 generationRectMinUV;
+    float2 generationRectMaxUV;
+    uint2  _pad1;
+    float3 debugBarColor;
+    uint   _pad2;
+};
+cbuffer CsTensorSizes : register(b1) {
+    uint4 tensorSizes[92];
+};
+SamplerState      g_sampler_linear             : register(s0);
+Texture2D<float4> r_input_rgb0                 : register(t1);
+Texture2D<float4> r_input_rgb1                 : register(t2);
+Texture2D<half2>  rw_output_flow_0to05         : register(t3);
+Texture2D<half2>  rw_output_flow_1to05         : register(t4);
+Texture2D<uint2>  r_input_packed_splatted0to05 : register(t5);
+Texture2D<uint2>  r_input_packed_splatted1to05 : register(t6);
+RWByteAddressBuffer ScratchBuffer              : register(u0);
+
+float2 unpackHalf2Safe(uint packed) {
+    float x = f16tof32(packed & 0xFFFFu);
+    float y = f16tof32(packed >> 16u);
+    return (x == 65504.0f) ? float2(0.0f, 0.0f) : float2(x, y);
+}
+
+float3 linearToPq(float3 rgb, float2 minMaxLum) {
+    float minL = minMaxLum.x * 0.0125f;
+    float span = (minMaxLum.y - minMaxLum.x) * 0.0125f;
+    float3 x = max((rgb - minL) / max(span, 1e-6f), 0.0f);
+    float3 r2020;
+    r2020.r = x.r * 0.627404f + x.g * 0.069097f + x.b * 0.0163916f;
+    r2020.g = x.r * 0.329282f + x.g * 0.919541f + x.b * 0.0880132f;
+    r2020.b = x.r * 0.0433136f + x.g * 0.0113612f + x.b * 0.895595f;
+    float3 y = max(r2020 * 0.03f, 0.0f);
+    float3 p = pow(y, 0.1593017578125f);
+    return pow((0.8359375f + 18.8515625f * p) / (1.0f + 18.6875f * p), 78.84375f);
+}
+
+float3 sampleRgb(Texture2D<float4> tex, float2 uv) {
+    float3 c = tex.SampleLevel(g_sampler_linear, uv, 0.0f).rgb;
+    if (backBufferTransferFunction == 2u) {
+        c = linearToPq(c, minMaxLuminance);
+    }
+    return c;
+}
+
+float2 sampleFlowScaled(Texture2D<half2> tex, float2 uvIn) {
+    uint texW, texH;
+    tex.GetDimensions(texW, texH);
+    float2 texDim  = max(float2(texW, texH), float2(1.0f, 1.0f));
+    float2 flowDim = max(float2(tensorSizes[70].xy), float2(1.0f, 1.0f));
+    float2 invTex  = 1.0f / texDim;
+    float2 u = clamp(uvIn * (flowDim * invTex), 0.5f * invTex, max(0.5f * invTex, (flowDim - 0.5f) * invTex));
+    return (float2)tex.SampleLevel(g_sampler_linear, u, 0.0f);
+}
+
+float sampleSplatValidity(Texture2D<uint2> tex, float2 uvM, float2 dim) {
+    uint4 g0 = tex.GatherRed(g_sampler_linear, uvM);
+    uint4 g1 = tex.GatherGreen(g_sampler_linear, uvM);
+    float4 ok = float4(
+        (g0.x != 2080340991u && g1.x >= 1u) ? 1.0f : 0.0f,
+        (g0.y != 2080340991u && g1.y >= 1u) ? 1.0f : 0.0f,
+        (g0.z != 2080340991u && g1.z >= 1u) ? 1.0f : 0.0f,
+        (g0.w != 2080340991u && g1.w >= 1u) ? 1.0f : 0.0f
+    );
+    float2 f = frac(uvM * dim + 0.5f);
+    float top = lerp(ok.w, ok.z, f.x);
+    float bot = lerp(ok.x, ok.y, f.x);
+    return lerp(top, bot, f.y);
+}
+
+uint packH2(float a, float b) {
+    return (f32tof16(a) & 0xFFFFu) | (f32tof16(b) << 16u);
+}
+
+[numthreads(8, 8, 1)]
+void mlfi_4k_pass152(uint3 tid : SV_DispatchThreadID) {
+    if (tid.x > 959u || tid.y > 539u) return;
+
+    uint2 s2Dim = tensorSizes[72].xy;
+    uint imgW, imgH;
+    r_input_rgb0.GetDimensions(imgW, imgH);
+
+    float2 uv = (float2(tid.xy) + 0.5f) / max(float2(s2Dim), float2(1.0f, 1.0f));
+    bool oob = (tid.x >= s2Dim.x || tid.y >= s2Dim.y ||
+                tid.x >= (imgW >> 2u) || tid.y >= (imgH >> 2u) ||
+                uv.x > generationRectMaxUV.x || uv.y > generationRectMaxUV.y ||
+                uv.x < generationRectMinUV.x || uv.y < generationRectMinUV.y);
+
+    float f[24];
+    [unroll]
+    for (int i = 0; i < 24; i++) f[i] = 0.0f;
+
+    if (!oob) {
+        uint s0W, s0H, s1W, s1H;
+        r_input_packed_splatted0to05.GetDimensions(s0W, s0H);
+        r_input_packed_splatted1to05.GetDimensions(s1W, s1H);
+        float2 splat0Dim = float2(s0W, s0H);
+        float2 splat1Dim = float2(s1W, s1H);
+
+        int2 sc0 = clamp(int2(uv * splat0Dim - 0.5f * (splat0Dim.x / float(s2Dim.x))), int2(0, 0), int2(splat0Dim) - 1);
+        int2 sc1 = clamp(int2(uv * splat1Dim - 0.5f * (splat1Dim.x / float(s2Dim.x))), int2(0, 0), int2(splat1Dim) - 1);
+        float2 splat0 = unpackHalf2Safe(r_input_packed_splatted0to05.Load(int3(sc0, 0)).x);
+        float2 splat1 = unpackHalf2Safe(r_input_packed_splatted1to05.Load(int3(sc1, 0)).x);
+
+        float2 flow0 = sampleFlowScaled(rw_output_flow_0to05, uv);
+        float2 flow1 = sampleFlowScaled(rw_output_flow_1to05, uv);
+
+        float3 cRaw0   = sampleRgb(r_input_rgb0, uv);
+        float3 cRaw1   = sampleRgb(r_input_rgb1, uv);
+        float3 cSplat1 = sampleRgb(r_input_rgb1, clamp(uv - splat1, generationRectMinUV, generationRectMaxUV));
+        float3 cSplat0 = sampleRgb(r_input_rgb0, clamp(uv - splat0, generationRectMinUV, generationRectMaxUV));
+        float3 cFlow0  = sampleRgb(r_input_rgb0, clamp(uv + flow0,  generationRectMinUV, generationRectMaxUV));
+        float3 cFlow1  = sampleRgb(r_input_rgb1, clamp(uv + flow1,  generationRectMinUV, generationRectMaxUV));
+
+        float v0Valid = sampleSplatValidity(r_input_packed_splatted0to05, uv, splat0Dim);
+        float v1Valid = sampleSplatValidity(r_input_packed_splatted1to05, uv, splat1Dim);
+
+        const float3 kLuma = float3(0.299f, 0.587f, 0.114f);
+        float lRaw0   = dot(kLuma, cRaw0);
+        float lRaw1   = dot(kLuma, cRaw1);
+        float lSplat0 = dot(kLuma, cSplat0);
+        float lSplat1 = dot(kLuma, cSplat1);
+        float lFlow0  = dot(kLuma, cFlow0);
+        float lFlow1  = dot(kLuma, cFlow1);
+
+        f[ 0] = cSplat0.r; f[ 1] = cSplat0.g; f[ 2] = cSplat0.b;
+        f[ 3] = cSplat1.r; f[ 4] = cSplat1.g; f[ 5] = cSplat1.b;
+        f[ 6] = cFlow0.r;  f[ 7] = cFlow0.g;  f[ 8] = cFlow0.b;
+        f[ 9] = cFlow1.r;  f[10] = cFlow1.g;  f[11] = cFlow1.b;
+        f[12] = v0Valid;
+        f[13] = v1Valid;
+        f[14] = cRaw0.r;   f[15] = cRaw0.g;   f[16] = cRaw0.b;
+        f[17] = cRaw1.r;   f[18] = cRaw1.g;   f[19] = cRaw1.b;
+        f[20] = abs(lRaw0 - lRaw1);
+        f[21] = abs(lSplat0 - lSplat1);
+        f[22] = abs(lSplat0 - lFlow0);
+        f[23] = abs(lFlow0 - lFlow1);
+    }
+
+    uint addr = (tid.y + 1u) * 46176u + (tid.x + 1u) * 48u;
+    ScratchBuffer.Store2(addr +  0u, uint2(packH2(f[ 0], f[ 1]), packH2(f[ 2], f[ 3])));
+    ScratchBuffer.Store2(addr +  8u, uint2(packH2(f[ 4], f[ 5]), packH2(f[ 6], f[ 7])));
+    ScratchBuffer.Store2(addr + 16u, uint2(packH2(f[ 8], f[ 9]), packH2(f[10], f[11])));
+    ScratchBuffer.Store2(addr + 24u, uint2(packH2(f[12], f[13]), packH2(f[14], f[15])));
+    ScratchBuffer.Store2(addr + 32u, uint2(packH2(f[16], f[17]), packH2(f[18], f[19])));
+    ScratchBuffer.Store2(addr + 40u, uint2(packH2(f[20], f[21]), packH2(f[22], f[23])));
+}
+)HLSL";
+}
+
 int main(int argc, char** argv) {
     if (argc < 4) {
         fprintf(stderr, "Usage: %s <dxc.exe> <work_dir> <out_mfg_pass190_shaders.h>\n", argv[0]);
@@ -480,6 +731,77 @@ int main(int argc, char** argv) {
         fclose(hdr);
         return 1;
     }
+
+    // Also compile scale-aware mlfi_4k_pass0 for RDNA 2 FAST (75%/50% scaled neural pyramid)
+    {
+        std::string hlslPath = g_outDir + "\\pass0_scaled.hlsl";
+        std::string dxbcPath = g_outDir + "\\pass0_scaled.dxbc";
+        std::string src = makePass0ScaledHlsl();
+        FILE* f = fopen(hlslPath.c_str(), "wb");
+        fwrite(src.data(), 1, src.size(), f);
+        fclose(f);
+
+        printf("Compiling pass0_scaled (neural scale-aware)...\n");
+        if (!compileHlsl(hlslPath, dxbcPath, "mlfi_4k_pass0")) {
+            printf("DXC FAILED for pass0_scaled!\n");
+            fclose(hdr);
+            return 1;
+        }
+        FILE* bf = fopen(dxbcPath.c_str(), "rb");
+        fseek(bf, 0, SEEK_END);
+        long sz = ftell(bf);
+        fseek(bf, 0, SEEK_SET);
+        std::vector<uint8_t> bin((size_t)sz);
+        fread(bin.data(), 1, (size_t)sz, bf);
+        fclose(bf);
+        totalBytes += bin.size();
+        totalShaders++;
+        printf("  OK: %s -> %zu bytes\n", dxbcPath.c_str(), bin.size());
+
+        fprintf(hdr, "static const uint8_t k_mfg_pass0_scaled[%zu] = {\n", bin.size());
+        for (size_t i = 0; i < bin.size(); i++) {
+            if (i % 16 == 0) fprintf(hdr, "    ");
+            fprintf(hdr, "0x%02X%s", bin[i], (i + 1 < bin.size()) ? "," : "");
+            if (i % 16 == 15 || i + 1 == bin.size()) fprintf(hdr, "\n");
+        }
+        fprintf(hdr, "};\n\n");
+    }
+
+    // Also compile scale-aware mlfi_4k_pass152 for live 100% <-> 75% <-> 50% hot-swap without resizing flow textures
+    {
+        std::string hlslPath = g_outDir + "\\pass152_scaled.hlsl";
+        std::string dxbcPath = g_outDir + "\\pass152_scaled.dxbc";
+        std::string src = makePass152ScaledHlsl();
+        FILE* f = fopen(hlslPath.c_str(), "wb");
+        fwrite(src.data(), 1, src.size(), f);
+        fclose(f);
+
+        printf("Compiling pass152_scaled (neural scale-aware flow UV)...\n");
+        if (!compileHlsl(hlslPath, dxbcPath, "mlfi_4k_pass152")) {
+            printf("DXC FAILED for pass152_scaled!\n");
+            fclose(hdr);
+            return 1;
+        }
+        FILE* bf = fopen(dxbcPath.c_str(), "rb");
+        fseek(bf, 0, SEEK_END);
+        long sz = ftell(bf);
+        fseek(bf, 0, SEEK_SET);
+        std::vector<uint8_t> bin((size_t)sz);
+        fread(bin.data(), 1, (size_t)sz, bf);
+        fclose(bf);
+        totalBytes += bin.size();
+        totalShaders++;
+        printf("  OK: %s -> %zu bytes\n", dxbcPath.c_str(), bin.size());
+
+        fprintf(hdr, "static const uint8_t k_mfg_pass152_scaled[%zu] = {\n", bin.size());
+        for (size_t i = 0; i < bin.size(); i++) {
+            if (i % 16 == 0) fprintf(hdr, "    ");
+            fprintf(hdr, "0x%02X%s", bin[i], (i + 1 < bin.size()) ? "," : "");
+            if (i % 16 == 15 || i + 1 == bin.size()) fprintf(hdr, "\n");
+        }
+        fprintf(hdr, "};\n\n");
+    }
+
     fclose(hdr);
     printf("Wrote %s (total %zu shaders = %zu bytes)\n", g_outHdr.c_str(), totalShaders, totalBytes);
     return 0;

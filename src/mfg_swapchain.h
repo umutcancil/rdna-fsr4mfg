@@ -19,6 +19,8 @@
 #include <atomic>
 #include <string>
 #include <deque>
+#include <vector>
+#include <memory>
 #include <unordered_map>
 #include <algorithm>
 
@@ -98,10 +100,24 @@ struct EngineState {
 
     // Runtime user-configurable multiplier: 2 (passthrough), 3..6 (3x..6x MFG)
     std::atomic<int> multiplier{2};
-    std::atomic<int> backendArchGen{0}; // 0=uninitialized, 2=RDNA2, 28=RDNA2-DYN, 29=RDNA2-STATIC, 3=RDNA3, 4=RDNA4
-    std::atomic<int> activeRdna2Int8{0}; // live loaded RDNA2 INT8 profile (0=NATIVE, 1=BALANCED, 2=FAST)
+    std::atomic<int> backendArchGen{0}; // 0=uninitialized, 2=RDNA2-NATIVE, 28=RDNA2-QUALITY(DYN), 29=RDNA2-BALANCED(HYB), 30=RDNA2-FAST(SCALED), 3=RDNA3, 4=RDNA4
+    std::atomic<int> activeRdna2Int8{0}; // live loaded RDNA2 profile (0=NATIVE, 1=QUALITY, 2=BALANCED, 3=FAST)
+    std::atomic<int> activeNeuralScalePct{0}; // live loaded neural scale (0=auto/100, 75=75%, 50=50%)
+    std::atomic<int> desiredRdna2Profile{0};  // live hot-swap target profile (0..3)
+    std::atomic<int> desiredNeuralScale{0};   // live hot-swap target FAST scale (0=auto, 75, 50)
+    std::atomic<bool> hotSwapPending{false};
+    std::atomic<bool> hotSwapPsoOverrideActive{false};
+    std::atomic<bool> hasAnyNeuralScaleCtx{false};
     std::atomic<bool> fgConfiguredEnabled{false};
     std::atomic<uint64_t> lastFgDispatchTick{0};
+
+    // Callbacks registered by wrapper.cpp for zero-restart RDNA 2 live profile hot-swap
+    using EnsureR2PackFn    = bool(*)(int shaderSet);
+    using LookupR2ShaderFn  = bool(*)(int shaderSet, int passId, const uint8_t*& outData, size_t& outSize);
+    using QuantizeR2ArenaFn = bool(*)(ID3D12Resource* initUp, bool isStatic, uint8_t* dstArena, size_t dstSize, uint32_t& outBaseOff, uint32_t& outCopyBytes);
+    EnsureR2PackFn    cbEnsureR2Pack    = nullptr;
+    LookupR2ShaderFn  cbLookupR2Shader  = nullptr;
+    QuantizeR2ArenaFn cbQuantizeR2Arena = nullptr;
 
     // Per-context cloned pass190_t PSOs (4K & >4K/8K, covers 2x, 3x, 4x, 5x, 6x uniform time samples!)
     struct Pass190Set {
@@ -117,15 +133,62 @@ struct EngineState {
         ID3D12PipelineState* psoT80 = nullptr;      // t = 4/5  (5x)
         ID3D12PipelineState* psoT83 = nullptr;      // t = 5/6  (6x)
     };
+    struct NeuralScaleState {
+        struct ScaledDisp { UINT gx, gy; uint8_t kind; }; // 0=keep, 1=2D override, 4=1D border (+4 safe)
+        struct ScaleSlot {
+            bool valid = false;
+            D3D12_GPU_VIRTUAL_ADDRESS cbGpuAddr = 0;
+            uint32_t neuralW = 0, neuralH = 0;
+            uint32_t flowW = 0, flowH = 0;
+            uint32_t maskW = 0, maskH = 0;
+            ScaledDisp disp[190] = {};
+        };
+        bool     ready = false;    // true when 75% and/or 50% CB slots are prebuilt
+        bool     active = false;   // true when currently dispatching scaled (75% or 50%)
+        int      scalePct = 100;   // active scale: 100, 75, or 50
+        uint32_t dispW = 0, dispH = 0;
+        ID3D12Resource* cbBuf = nullptr; // 4096 B upload buffer: +0 = 75% CB, +2048 = 50% CB
+        ScaleSlot slot75{};
+        ScaleSlot slot50{};
+        std::vector<std::pair<ID3D12PipelineState*, int>> psoPassMap;
+    };
+    struct HotSwapState {
+        struct PassMeta {
+            ID3D12RootSignature* rootSig = nullptr; // AddRef'd; released on destroy
+            UINT nodeMask = 0;
+            D3D12_PIPELINE_STATE_FLAGS flags = D3D12_PIPELINE_STATE_FLAG_NONE;
+            bool valid = false;
+        };
+        bool enabled = false;        // true on RDNA 2 4K contexts
+        bool weightsReady = false;   // true after Frame 1 InitializerBuffer upload completes
+        int  initShaderSet   = 0;    // 0=NATIVE(FP16), 1=QUALITY(INT8-DYN), 2=BALANCED/FAST(INT8-HYB)
+        int  activeShaderSet = 0;    // currently active shader set (0, 1, or 2)
+        int  uploadedInt8Set = 0;    // currently resident INT8 arena in initDef (0=none, 1=DYN, 2=HYB)
+        ID3D12Resource* initDef = nullptr;      // AddRef'd; released on destroy
+        ID3D12Resource* initUp  = nullptr;      // AddRef'd; released on destroy
+        ID3D12Resource* stageDynUp = nullptr;   // lazy 5.44 MB upload staging for INT8-DYN
+        ID3D12Resource* stageHybUp = nullptr;   // lazy 5.44 MB upload staging for INT8-HYB
+        uint32_t stageDynBase = 0, stageDynBytes = 0;
+        uint32_t stageHybBase = 0, stageHybBytes = 0;
+        PassMeta passMeta[191] = {};
+        ID3D12PipelineState* setPsos[3][191] = {}; // owned ONLY when s != initShaderSet
+        bool setReady[3] = {false, false, false};
+        // Scale-aware I/O PSOs swapped in ONLY when neural scale is active (75%/50%), keeping 100% stock AMD I/O at 100%!
+        ID3D12PipelineState* psoPass0Scaled   = nullptr;
+        ID3D12PipelineState* psoPass152Scaled = nullptr;
+        ID3D12PipelineState* psoPass190Scaled = nullptr;
+    };
     struct ContextPsos {
-        Pass190Set    set4k{};
-        Pass190Set    set8k{};
-        ID3D12Device* fgDevice = nullptr;
+        Pass190Set       set4k{};
+        Pass190Set       set8k{};
+        ID3D12Device*    fgDevice = nullptr;
+        NeuralScaleState scale{};
+        HotSwapState     hotSwap{};
         bool hasAny() const { return set4k.psoStock190 != nullptr || set8k.psoStock190 != nullptr; }
     };
     ContextPsos pendingCreatePsos{};
-    std::unordered_map<void*, ContextPsos> ctxPsos;
-    ContextPsos activeDispatchPsos{};
+    std::unordered_map<void*, std::unique_ptr<ContextPsos>> ctxPsos;
+    ContextPsos* activeDispatchCtx = nullptr;
 
     // 6-slot GPU texture ring holding subsequent generated frames in COMMON state (lazily allocated per active mode!):
     //   3x (1 layer):  [0]=t67                      (G0=t33 in outTex)
@@ -291,10 +354,12 @@ struct EngineState {
     //      origSetPSO) function pair appears -> zero leak & unlimited SwapChain/CL recreations!
     using PfnClSetPSO   = void (STDMETHODCALLTYPE *)(ID3D12GraphicsCommandList*, ID3D12PipelineState*);
     using PfnClDispatch = void (STDMETHODCALLTYPE *)(ID3D12GraphicsCommandList*, UINT, UINT, UINT);
+    using PfnClSetCBV   = void (STDMETHODCALLTYPE *)(ID3D12GraphicsCommandList*, UINT, D3D12_GPU_VIRTUAL_ADDRESS);
     struct ClVtOverride {
         void** vt = nullptr;
         std::atomic<PfnClSetPSO>   origSetPSO{nullptr};
         std::atomic<PfnClDispatch> origDispatch{nullptr};
+        std::atomic<PfnClSetCBV>   origSetCBV{nullptr};
     };
     static constexpr int MAX_CL_VT_OVERRIDES = 32;
     ClVtOverride               clVtOverrides[MAX_CL_VT_OVERRIDES]{};
@@ -302,8 +367,10 @@ struct EngineState {
     std::atomic<uint64_t>      clHookPatchCount{0};
     std::atomic<PfnClSetPSO>   origSetPSO{nullptr};
     std::atomic<PfnClDispatch> origDispatch{nullptr};
+    std::atomic<PfnClSetCBV>   origSetCBV{nullptr};
     std::atomic<ID3D12GraphicsCommandList*> curDispatchCl{nullptr};
     ID3D12PipelineState* curClPso = nullptr;
+    int                  curClPassId = -1;
     ID3D12Resource*      curDispatchOut = nullptr;
     int                  curDispatchMult = 2;
     int                  curDispatchSlot = 0;
@@ -854,12 +921,18 @@ static void initEngine(
     if (cfg.vrrMode < VRR_MANUAL || cfg.vrrMode > VRR_OFF) cfg.vrrMode = VRR_AUTO;
     cfg.vrrManualHz  = std::clamp(cfg.vrrManualHz, 30, 600);
     cfg.dfgTargetFps = std::clamp(cfg.dfgTargetFps, 40, 600);
-    cfg.rdna2Int8    = std::clamp(cfg.rdna2Int8, 0, 2);
+    cfg.rdna2Int8    = std::clamp(cfg.rdna2Int8, 0, 3);
+    if (cfg.neuralScale != 50 && cfg.neuralScale != 75) cfg.neuralScale = 0;
     {
         std::lock_guard<std::mutex> lk(g_mfg.cfgMtx);
         g_mfg.uiCfg = cfg;
     }
     g_mfg.activeRdna2Int8.store(cfg.rdna2Int8, std::memory_order_release);
+    g_mfg.activeNeuralScalePct.store(cfg.neuralScale, std::memory_order_release);
+    g_mfg.desiredRdna2Profile.store(cfg.rdna2Int8, std::memory_order_release);
+    g_mfg.desiredNeuralScale.store(cfg.neuralScale, std::memory_order_release);
+    g_mfg.hotSwapPending.store(false, std::memory_order_release);
+    g_mfg.hotSwapPsoOverrideActive.store(false, std::memory_order_release);
     g_mfg.atomicSelectedMode.store(cfg.selectedMode, std::memory_order_release);
     g_mfg.vrrMode = cfg.vrrMode;
     int startMult = (cfg.selectedMode == MODE_DFG) ? 2 : cfg.selectedMode;
@@ -871,20 +944,38 @@ static void initEngine(
     }
 }
 
+static void setRdna2HotSwapCallbacks(
+    EngineState::EnsureR2PackFn ensureFn,
+    EngineState::LookupR2ShaderFn lookupFn,
+    EngineState::QuantizeR2ArenaFn quantFn)
+{
+    g_mfg.cbEnsureR2Pack    = ensureFn;
+    g_mfg.cbLookupR2Shader  = lookupFn;
+    g_mfg.cbQuantizeR2Arena = quantFn;
+}
+
+static int getDesiredRdna2Profile() { return g_mfg.desiredRdna2Profile.load(std::memory_order_acquire); }
+static int getDesiredNeuralScale()  { return g_mfg.desiredNeuralScale.load(std::memory_order_acquire); }
+
 static void setTeleBackendPath(const char* p, const char* fbReason = nullptr) {
     g_mfg.tele.setBackendPath(p, fbReason);
     int gen = 0;
     if (p) {
         if (strstr(p, "RDNA4"))           gen = 4;
         else if (strstr(p, "RDNA3"))      gen = 3;
-        else if (strstr(p, "INT8-STATIC")) gen = 29;
+        else if (strstr(p, "INT8-SCALE")) gen = 30;
+        else if (strstr(p, "INT8-HYBRID") || strstr(p, "INT8-STATIC")) gen = 29;
         else if (strstr(p, "INT8"))       gen = 28;
         else if (strstr(p, "RDNA2"))      gen = 2;
     }
     g_mfg.backendArchGen.store(gen, std::memory_order_release);
-    if (gen == 2 || gen == 28 || gen == 29) {
-        int liveI8 = (gen == 29) ? 2 : ((gen == 28) ? 1 : 0);
+    if (gen == 2 || gen == 28 || gen == 29 || gen == 30) {
+        int liveI8 = (gen == 30) ? 3 : ((gen == 29) ? 2 : ((gen == 28) ? 1 : 0));
         g_mfg.activeRdna2Int8.store(liveI8, std::memory_order_release);
+    }
+    if (p) {
+        int liveSc = strstr(p, "SCALE50") ? 50 : (strstr(p, "SCALE75") ? 75 : 100);
+        g_mfg.activeNeuralScalePct.store(liveSc, std::memory_order_release);
     }
 }
 static void onTeleDeviceBound(ID3D12Device* dev) { g_mfg.tele.bindAdapterFromDevice(dev); }
@@ -955,9 +1046,16 @@ static void saveSettingsToIni(const OverlaySettings& cfg, int activeMult, bool m
     snprintf(buf, sizeof(buf), "%d", cfg.dfgTargetFps);
     WritePrivateProfileStringA("Settings", "DfgTargetFps", buf, g_mfg.iniPath.c_str());
     const int archGen = g_mfg.backendArchGen.load(std::memory_order_relaxed);
-    if (archGen == 2 || archGen == 28 || archGen == 29) {
-        snprintf(buf, sizeof(buf), "%d", std::clamp(cfg.rdna2Int8, 0, 2));
+    if (archGen == 2 || archGen == 28 || archGen == 29 || archGen == 30) {
+        int clampedI8 = std::clamp(cfg.rdna2Int8, 0, 3);
+        snprintf(buf, sizeof(buf), "%d", clampedI8);
         WritePrivateProfileStringA("Settings", "RDNA2Int8", buf, g_mfg.iniPath.c_str());
+        int saveSc = (clampedI8 == 3 && (cfg.neuralScale == 50 || cfg.neuralScale == 75)) ? cfg.neuralScale : 0;
+        snprintf(buf, sizeof(buf), "%d", saveSc);
+        WritePrivateProfileStringA("Settings", "NeuralScale", buf, g_mfg.iniPath.c_str());
+        g_mfg.desiredRdna2Profile.store(clampedI8, std::memory_order_release);
+        g_mfg.desiredNeuralScale.store(saveSc, std::memory_order_release);
+        g_mfg.hotSwapPending.store(true, std::memory_order_release);
     }
 
     if (g_mfg.log) {
@@ -965,8 +1063,8 @@ static void saveSettingsToIni(const OverlaySettings& cfg, int activeMult, bool m
         char modeStr[16];
         if (cfg.selectedMode == MODE_DFG) snprintf(modeStr, sizeof(modeStr), "DFG");
         else snprintf(modeStr, sizeof(modeStr), "%dX", cfg.selectedMode);
-        g_mfg.log("[RDNA-MLFG] MFG: Settings saved -> Mode=%s (active=%dx) VrrMode=%s(%d) ManualHz=%d DfgAuto=%d DfgTarget=%d RDNA2Int8=%d\n",
-            modeStr, activeMult, vrrStr, cfg.vrrMode, cfg.vrrManualHz, cfg.dfgAuto ? 1 : 0, cfg.dfgTargetFps, cfg.rdna2Int8);
+        g_mfg.log("[RDNA-MLFG] MFG: Settings saved -> Mode=%s (active=%dx) VrrMode=%s(%d) ManualHz=%d DfgAuto=%d DfgTarget=%d RDNA2Int8=%d NeuralScale=%d\n",
+            modeStr, activeMult, vrrStr, cfg.vrrMode, cfg.vrrManualHz, cfg.dfgAuto ? 1 : 0, cfg.dfgTargetFps, cfg.rdna2Int8, cfg.neuralScale);
     }
 }
 
@@ -1099,7 +1197,277 @@ static void releasePass190Set(EngineState::Pass190Set& s) {
 static void releaseContextPsos(EngineState::ContextPsos& cp) {
     releasePass190Set(cp.set4k);
     releasePass190Set(cp.set8k);
+    if (cp.scale.cbBuf) { cp.scale.cbBuf->Release(); cp.scale.cbBuf = nullptr; }
+    cp.scale.slot75 = {};
+    cp.scale.slot50 = {};
+    cp.scale.ready = false;
+    cp.scale.active = false;
+    cp.scale.scalePct = 100;
+    cp.scale.psoPassMap.clear();
+
+    auto& hs = cp.hotSwap;
+    for (int s = 0; s < 3; ++s) {
+        for (int i = 0; i < 191; ++i) {
+            if (hs.setPsos[s][i]) {
+                if (s != hs.initShaderSet) hs.setPsos[s][i]->Release();
+                hs.setPsos[s][i] = nullptr;
+            }
+        }
+        hs.setReady[s] = false;
+    }
+    for (int i = 0; i < 191; ++i) {
+        if (hs.passMeta[i].rootSig) { hs.passMeta[i].rootSig->Release(); hs.passMeta[i].rootSig = nullptr; }
+        hs.passMeta[i].valid = false;
+    }
+    if (hs.stageDynUp) { hs.stageDynUp->Release(); hs.stageDynUp = nullptr; }
+    if (hs.stageHybUp) { hs.stageHybUp->Release(); hs.stageHybUp = nullptr; }
+    if (hs.initDef)    { hs.initDef->Release();    hs.initDef = nullptr; }
+    if (hs.initUp)     { hs.initUp->Release();     hs.initUp = nullptr; }
+    if (hs.psoPass0Scaled)   { hs.psoPass0Scaled->Release();   hs.psoPass0Scaled = nullptr; }
+    if (hs.psoPass152Scaled) { hs.psoPass152Scaled->Release(); hs.psoPass152Scaled = nullptr; }
+    if (hs.psoPass190Scaled) { hs.psoPass190Scaled->Release(); hs.psoPass190Scaled = nullptr; }
+    hs.enabled = false;
+    hs.weightsReady = false;
     cp.fgDevice = nullptr;
+}
+
+static const EngineState::NeuralScaleState::ScaleSlot* activeScaleSlot(const EngineState::NeuralScaleState& sc) {
+    if (!sc.active) return nullptr;
+    if (sc.scalePct == 50 && sc.slot50.valid) return &sc.slot50;
+    if (sc.scalePct == 75 && sc.slot75.valid) return &sc.slot75;
+    return nullptr;
+}
+
+static bool buildNeuralScaleSlot(
+    uint32_t dispW, uint32_t dispH, int scalePct,
+    uint8_t* cbDst, D3D12_GPU_VIRTUAL_ADDRESS cbGpuAddr,
+    EngineState::NeuralScaleState::ScaleSlot& slot)
+{
+    slot = {};
+    uint32_t neuralW = (scalePct == 50) ? ((dispW / 2u) & ~7u) : (((dispW * 3u) / 4u) & ~7u);
+    uint32_t neuralH = (scalePct == 50) ? ((dispH / 2u) & ~7u) : (((dispH * 3u) / 4u) & ~7u);
+    if (neuralW < 960u || neuralH < 540u) return false;
+
+    const uint32_t flowW = neuralW / 8u;
+    const uint32_t flowH = neuralH / 8u;
+    const uint32_t W1 = (flowW + 31u) & ~31u;
+    const uint32_t H1 = (flowH + 31u) & ~31u;
+    const uint32_t W2 = ((neuralW / 4u) + 3u) & ~3u;
+    const uint32_t H2 = ((neuralH / 4u) + 3u) & ~3u;
+
+    static const uint8_t kStage1Shifts[70] = {
+        0,0,1,1,1,0,1,1,1,0,2,3,3,4,4,4,4,4,4,4,4,4,3,2,1,0,2,2,3,3,3,3,3,3,3,3,3,2,1,0,
+        0,1,1,2,2,2,2,2,2,2,2,2,1,0,0,0,1,1,2,2,2,2,2,2,2,2,2,1,0,0
+    };
+    uint32_t ts[92 * 4] = {};
+    for (int i = 0; i < 70; ++i) {
+        ts[i * 4 + 0] = W1 >> kStage1Shifts[i];
+        ts[i * 4 + 1] = H1 >> kStage1Shifts[i];
+    }
+    ts[70 * 4 + 0] = flowW; ts[70 * 4 + 1] = flowH;
+    ts[71 * 4 + 0] = flowW; ts[71 * 4 + 1] = flowH;
+    for (int i = 72; i <= 90; ++i) {
+        uint32_t div = (i >= 79 && i <= 83) ? 4u : ((i >= 74 && i <= 88) ? 2u : 1u);
+        ts[i * 4 + 0] = W2 / div;
+        ts[i * 4 + 1] = H2 / div;
+    }
+    ts[91 * 4 + 0] = dispW;
+    ts[91 * 4 + 1] = dispH;
+    memcpy(cbDst, ts, sizeof(ts));
+
+    // Verified 190-pass dispatch rule table (0=keep, 1=S1(W1,H1), 2=FL(flowW,flowH), 3=S2(W2,H2), 4=1D border)
+    struct Rule { uint8_t src; uint16_t dx; uint8_t dy; };
+    static const Rule kDispRules[190] = {
+        {1,8,8},{4,0,0},{1,64,2},{4,0,0},{1,64,2},{4,0,0},{1,64,2},{4,0,0},{1,32,2},{4,0,0},
+        {1,64,2},{4,0,0},{1,64,2},{4,0,0},{1,64,2},{4,0,0},{1,32,2},{4,0,0},{1,32,32},{4,0,0},
+        {1,128,8},{4,0,0},{1,128,8},{4,0,0},{1,256,16},{4,0,0},{1,256,16},{4,0,0},{0,0,0},{1,256,16},
+        {4,0,0},{0,0,0},{1,256,16},{4,0,0},{0,0,0},{1,256,16},{4,0,0},{0,0,0},{1,256,16},{4,0,0},
+        {0,0,0},{1,256,16},{4,0,0},{0,0,0},{1,256,16},{4,0,0},{0,0,0},{1,256,16},{4,0,0},{0,0,0},
+        {1,256,16},{4,0,0},{1,128,8},{4,0,0},{1,64,2},{4,0,0},{4,0,0},{1,128,4},{4,0,0},{1,128,4},
+        {4,0,0},{1,128,8},{4,0,0},{1,256,8},{4,0,0},{1,256,8},{4,0,0},{1,256,8},{4,0,0},{1,256,8},
+        {4,0,0},{1,256,8},{4,0,0},{1,256,8},{4,0,0},{1,256,8},{4,0,0},{1,256,8},{4,0,0},{1,128,8},
+        {4,0,0},{1,64,4},{4,0,0},{1,32,1},{4,0,0},{4,0,0},{1,64,2},{4,0,0},{1,64,2},{4,0,0},
+        {1,64,4},{4,0,0},{1,128,4},{4,0,0},{1,128,4},{4,0,0},{1,128,4},{4,0,0},{1,128,4},{4,0,0},
+        {1,128,4},{4,0,0},{1,128,4},{4,0,0},{1,128,4},{4,0,0},{1,128,4},{4,0,0},{1,64,4},{4,0,0},
+        {1,32,2},{4,0,0},{1,32,1},{4,0,0},{4,0,0},{1,64,2},{4,0,0},{1,64,2},{4,0,0},{1,128,4},
+        {4,0,0},{1,128,4},{4,0,0},{0,0,0},{1,128,4},{4,0,0},{0,0,0},{1,128,4},{4,0,0},{0,0,0},
+        {1,128,4},{4,0,0},{0,0,0},{1,128,4},{4,0,0},{0,0,0},{1,128,4},{4,0,0},{0,0,0},{1,128,4},
+        {4,0,0},{0,0,0},{1,128,4},{4,0,0},{0,0,0},{1,64,4},{4,0,0},{1,32,2},{4,0,0},{1,32,1},
+        {4,0,0},{2,8,8},{3,8,8},{4,0,0},{3,32,1},{4,0,0},{3,64,2},{4,0,0},{3,32,2},{4,0,0},
+        {3,32,2},{4,0,0},{3,32,2},{4,0,0},{3,32,2},{4,0,0},{3,128,4},{4,0,0},{3,64,4},{4,0,0},
+        {3,64,4},{4,0,0},{3,64,4},{4,0,0},{3,64,4},{4,0,0},{3,64,4},{4,0,0},{3,32,2},{4,0,0},
+        {3,32,2},{4,0,0},{3,32,2},{4,0,0},{3,32,2},{4,0,0},{3,32,2},{4,0,0},{3,32,1},{4,0,0}
+    };
+    for (int i = 0; i < 190; ++i) {
+        const auto& r = kDispRules[i];
+        if (r.src == 0) {
+            slot.disp[i] = {0u, 0u, 0};
+        } else if (r.src == 4) {
+            slot.disp[i] = {0u, 0u, 4};
+        } else {
+            uint32_t sw = (r.src == 1) ? W1 : ((r.src == 2) ? flowW : W2);
+            uint32_t sh = (r.src == 1) ? H1 : ((r.src == 2) ? flowH : H2);
+            UINT gx = (sw + r.dx - 1u) / r.dx;
+            UINT gy = (sh + r.dy - 1u) / r.dy;
+            slot.disp[i] = {gx, gy, 1};
+        }
+    }
+    slot.valid = true;
+    slot.cbGpuAddr = cbGpuAddr;
+    slot.neuralW = neuralW; slot.neuralH = neuralH;
+    slot.flowW = flowW;     slot.flowH = flowH;
+    slot.maskW = W2;        slot.maskH = H2;
+    return true;
+}
+
+static bool configureNeuralScale(ID3D12Device* dev, uint32_t dispW, uint32_t dispH, int initialScalePct, bool prebuildAll = false) {
+    auto& sc = g_mfg.pendingCreatePsos.scale;
+    if (sc.cbBuf) { sc.cbBuf->Release(); sc.cbBuf = nullptr; }
+    sc = {};
+    sc.dispW = dispW;
+    sc.dispH = dispH;
+    if (!dev || dispW < 1280u || dispH < 720u || dispW > 3840u || dispH > 2160u) {
+        return false;
+    }
+    const bool wantInit = (initialScalePct == 75 || initialScalePct == 50);
+    if (!wantInit && !prebuildAll) return false;
+
+    D3D12_HEAP_PROPERTIES uhp{D3D12_HEAP_TYPE_UPLOAD};
+    D3D12_RESOURCE_DESC bd{};
+    bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    bd.Width = 4096; bd.Height = 1; bd.DepthOrArraySize = 1; bd.MipLevels = 1;
+    bd.SampleDesc.Count = 1; bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    if (FAILED(dev->CreateCommittedResource(&uhp, D3D12_HEAP_FLAG_NONE, &bd,
+            D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&sc.cbBuf))) || !sc.cbBuf) {
+        return false;
+    }
+    uint8_t* ptr = nullptr;
+    if (FAILED(sc.cbBuf->Map(0, nullptr, (void**)&ptr)) || !ptr) {
+        sc.cbBuf->Release(); sc.cbBuf = nullptr;
+        return false;
+    }
+    memset(ptr, 0, 4096);
+    const D3D12_GPU_VIRTUAL_ADDRESS baseAddr = sc.cbBuf->GetGPUVirtualAddress();
+    buildNeuralScaleSlot(dispW, dispH, 75, ptr + 0,    baseAddr + 0ULL,    sc.slot75);
+    buildNeuralScaleSlot(dispW, dispH, 50, ptr + 2048, baseAddr + 2048ULL, sc.slot50);
+    sc.cbBuf->Unmap(0, nullptr);
+
+    sc.ready = (sc.slot75.valid || sc.slot50.valid);
+    if (!sc.ready) {
+        sc.cbBuf->Release(); sc.cbBuf = nullptr;
+        return false;
+    }
+    if (initialScalePct == 50 && sc.slot50.valid) {
+        sc.active = true;
+        sc.scalePct = 50;
+    } else if (initialScalePct == 75 && sc.slot75.valid) {
+        sc.active = true;
+        sc.scalePct = 75;
+    } else {
+        sc.active = false;
+        sc.scalePct = 100;
+    }
+    if (sc.active && g_mfg.log) {
+        const auto* sl = activeScaleSlot(sc);
+        if (sl) {
+            g_mfg.log("[RDNA-MLFG] Neural Scale %d%% ACTIVE: display=%ux%u -> neural=%ux%u (flow=%ux%u, mask=%ux%u, pass190=100%% full-res)\n",
+                sc.scalePct, dispW, dispH, sl->neuralW, sl->neuralH, sl->flowW, sl->flowH, sl->maskW, sl->maskH);
+        }
+    }
+    return sc.active;
+}
+
+static void beginRdna2HotSwap(int initShaderSet) {
+    auto& hs = g_mfg.pendingCreatePsos.hotSwap;
+    hs.enabled = true;
+    hs.weightsReady = false;
+    hs.initShaderSet = std::clamp(initShaderSet, 0, 2);
+    hs.activeShaderSet = hs.initShaderSet;
+    hs.setReady[hs.initShaderSet] = true;
+}
+
+static void registerHotSwapPassMeta(int passId, const D3D12_COMPUTE_PIPELINE_STATE_DESC* desc, ID3D12PipelineState* pso) {
+    auto& hs = g_mfg.pendingCreatePsos.hotSwap;
+    if (!hs.enabled || !desc || !pso || passId < 0 || passId > 190) return;
+    if (desc->pRootSignature) {
+        if (hs.passMeta[passId].rootSig) hs.passMeta[passId].rootSig->Release();
+        hs.passMeta[passId].rootSig = desc->pRootSignature;
+        hs.passMeta[passId].rootSig->AddRef();
+        hs.passMeta[passId].nodeMask = desc->NodeMask;
+        hs.passMeta[passId].flags    = desc->Flags;
+        hs.passMeta[passId].valid    = true;
+    }
+    hs.setPsos[hs.initShaderSet][passId] = pso; // non-owning; owned by AMD context
+}
+
+static void attachRdna2HotSwapBuffers(void* ctx, ID3D12Resource* initDef, ID3D12Resource* initUp, int uploadedInt8Set) {
+    if (!ctx || !initDef || !initUp) return;
+    std::lock_guard<std::mutex> lk(g_mfg.mtx);
+    auto it = g_mfg.ctxPsos.find(ctx);
+    if (it == g_mfg.ctxPsos.end() || !it->second || !it->second->hotSwap.enabled) return;
+    auto& hs = it->second->hotSwap;
+    if (hs.initDef) hs.initDef->Release();
+    if (hs.initUp)  hs.initUp->Release();
+    hs.initDef = initDef; hs.initDef->AddRef();
+    hs.initUp  = initUp;  hs.initUp->AddRef();
+    hs.uploadedInt8Set = uploadedInt8Set;
+}
+
+static void markHotSwapWeightsReady(void* ctx) {
+    if (!ctx) return;
+    std::lock_guard<std::mutex> lk(g_mfg.mtx);
+    auto it = g_mfg.ctxPsos.find(ctx);
+    if (it != g_mfg.ctxPsos.end() && it->second && it->second->hotSwap.enabled) {
+        it->second->hotSwap.weightsReady = true;
+    }
+}
+
+static void registerScaledIoPso(
+    ID3D12Device* dev, int passId, const D3D12_COMPUTE_PIPELINE_STATE_DESC* desc,
+    HRESULT (STDMETHODCALLTYPE *origCreateComputePSO)(ID3D12Device*, const D3D12_COMPUTE_PIPELINE_STATE_DESC*, REFIID, void**))
+{
+    if (!dev || !desc || !origCreateComputePSO) return;
+    if (!g_mfg.pendingCreatePsos.scale.ready && !g_mfg.pendingCreatePsos.hotSwap.enabled) return;
+    auto& hs = g_mfg.pendingCreatePsos.hotSwap;
+    D3D12_COMPUTE_PIPELINE_STATE_DESC mod = *desc;
+    ID3D12PipelineState** dstSlot = nullptr;
+    const char* tag = "";
+    if (passId == 0) {
+        mod.CS.pShaderBytecode = k_mfg_pass0_scaled;
+        mod.CS.BytecodeLength  = sizeof(k_mfg_pass0_scaled);
+        dstSlot = &hs.psoPass0Scaled;
+        tag = "pass0_scaled";
+    } else if (passId == 152) {
+        mod.CS.pShaderBytecode = k_mfg_pass152_scaled;
+        mod.CS.BytecodeLength  = sizeof(k_mfg_pass152_scaled);
+        dstSlot = &hs.psoPass152Scaled;
+        tag = "pass152_scaled";
+    } else if (passId == 190) {
+        mod.CS.pShaderBytecode = k_mfg_pass190_t50;
+        mod.CS.BytecodeLength  = sizeof(k_mfg_pass190_t50);
+        dstSlot = &hs.psoPass190Scaled;
+        tag = "pass190_t50";
+    } else {
+        return;
+    }
+    if (*dstSlot) { (*dstSlot)->Release(); *dstSlot = nullptr; }
+    HRESULT hr = origCreateComputePSO(dev, &mod, IID_PPV_ARGS(dstSlot));
+    if (FAILED(hr) && g_mfg.log) {
+        g_mfg.log("[RDNA-MLFG] ERROR: registerScaledIoPso(%s) FAILED hr=0x%08lX\n", tag, hr);
+    }
+}
+
+static void registerMlfgPassPso(int passId, ID3D12PipelineState* pso) {
+    if (!pso || passId < 0 || passId > 190) return;
+    if (!g_mfg.pendingCreatePsos.scale.ready && !g_mfg.pendingCreatePsos.hotSwap.enabled) return;
+    g_mfg.pendingCreatePsos.scale.psoPassMap.push_back({pso, passId});
+}
+
+static int findMlfgPassId(const EngineState::NeuralScaleState& sc, ID3D12PipelineState* pso) {
+    if (!pso || sc.psoPassMap.empty()) return -1;
+    auto it = std::lower_bound(sc.psoPassMap.begin(), sc.psoPassMap.end(), pso,
+        [](const std::pair<ID3D12PipelineState*, int>& a, ID3D12PipelineState* b) { return a.first < b; });
+    return (it != sc.psoPassMap.end() && it->first == pso) ? it->second : -1;
 }
 
 static void beginCreateContextPsos() {
@@ -1107,24 +1475,36 @@ static void beginCreateContextPsos() {
 }
 
 static void commitCreateContextPsos(void* ctx) {
-    EngineState::ContextPsos oldToRelease{};
-    bool hasOld = false;
+    std::unique_ptr<EngineState::ContextPsos> oldToRelease;
     if (ctx && g_mfg.pendingCreatePsos.hasAny()) {
+        if (!g_mfg.pendingCreatePsos.scale.psoPassMap.empty()) {
+            auto& pm = g_mfg.pendingCreatePsos.scale.psoPassMap;
+            std::sort(pm.begin(), pm.end(),
+                [](const auto& a, const auto& b) { return a.first < b.first; });
+        }
+        auto up = std::make_unique<EngineState::ContextPsos>(std::move(g_mfg.pendingCreatePsos));
+        g_mfg.pendingCreatePsos = {};
         std::lock_guard<std::mutex> lk(g_mfg.mtx);
         auto it = g_mfg.ctxPsos.find(ctx);
         if (it != g_mfg.ctxPsos.end()) {
-            oldToRelease = it->second;
-            hasOld = true;
+            oldToRelease = std::move(it->second);
         }
-        g_mfg.lastFgDevice.store(g_mfg.pendingCreatePsos.fgDevice, std::memory_order_release);
-        g_mfg.ctxPsos[ctx] = g_mfg.pendingCreatePsos;
-        g_mfg.pendingCreatePsos = {};
+        g_mfg.lastFgDevice.store(up->fgDevice, std::memory_order_release);
+        g_mfg.ctxPsos[ctx] = std::move(up);
+        bool anySc = false, anyOv = false;
+        for (const auto& kv : g_mfg.ctxPsos) {
+            if (!kv.second) continue;
+            if (kv.second->scale.active) anySc = true;
+            if (kv.second->hotSwap.enabled && kv.second->hotSwap.activeShaderSet != kv.second->hotSwap.initShaderSet) anyOv = true;
+        }
+        g_mfg.hasAnyNeuralScaleCtx.store(anySc, std::memory_order_release);
+        g_mfg.hotSwapPsoOverrideActive.store(anyOv, std::memory_order_release);
     } else {
         releaseContextPsos(g_mfg.pendingCreatePsos);
     }
-    if (hasOld) {
+    if (oldToRelease) {
         waitForActiveDispatchesZero(500);
-        releaseContextPsos(oldToRelease);
+        releaseContextPsos(*oldToRelease);
     }
 }
 
@@ -1158,20 +1538,26 @@ static void beginDestroyContext(void* ctx) {
 
 static void finishDestroyContext(void* ctx) {
     if (!ctx) return;
-    EngineState::ContextPsos toRelease{};
-    bool found = false;
+    std::unique_ptr<EngineState::ContextPsos> toRelease;
     {
         std::lock_guard<std::mutex> lk(g_mfg.mtx);
         auto it = g_mfg.ctxPsos.find(ctx);
         if (it != g_mfg.ctxPsos.end()) {
-            toRelease = it->second;
+            toRelease = std::move(it->second);
             g_mfg.ctxPsos.erase(it);
-            found = true;
         }
+        bool anySc = false, anyOv = false;
+        for (const auto& kv : g_mfg.ctxPsos) {
+            if (!kv.second) continue;
+            if (kv.second->scale.active) anySc = true;
+            if (kv.second->hotSwap.enabled && kv.second->hotSwap.activeShaderSet != kv.second->hotSwap.initShaderSet) anyOv = true;
+        }
+        g_mfg.hasAnyNeuralScaleCtx.store(anySc, std::memory_order_release);
+        g_mfg.hotSwapPsoOverrideActive.store(anyOv, std::memory_order_release);
     }
-    if (found) {
+    if (toRelease) {
         waitForActiveDispatchesZero(500);
-        releaseContextPsos(toRelease);
+        releaseContextPsos(*toRelease);
     }
 }
 
@@ -1222,6 +1608,14 @@ static void onPass190Created(
         dst.psoT75 = clone(k_mfg_pass190_t75, sizeof(k_mfg_pass190_t75), "t75");
         dst.psoT80 = clone(k_mfg_pass190_t80, sizeof(k_mfg_pass190_t80), "t80");
         dst.psoT83 = clone(k_mfg_pass190_t83, sizeof(k_mfg_pass190_t83), "t83");
+        if (g_mfg.pendingCreatePsos.scale.ready || g_mfg.pendingCreatePsos.hotSwap.enabled) {
+            registerMlfgPassPso(190, stockPso);
+            registerMlfgPassPso(190, dst.psoT17); registerMlfgPassPso(190, dst.psoT20);
+            registerMlfgPassPso(190, dst.psoT25); registerMlfgPassPso(190, dst.psoT33);
+            registerMlfgPassPso(190, dst.psoT40); registerMlfgPassPso(190, dst.psoT60);
+            registerMlfgPassPso(190, dst.psoT67); registerMlfgPassPso(190, dst.psoT75);
+            registerMlfgPassPso(190, dst.psoT80); registerMlfgPassPso(190, dst.psoT83);
+        }
     }
     if (g_mfg.log) {
         g_mfg.log("[RDNA-MLFG] MFG: Cloned 10 %s pass190_t PSOs for 2x-6x (stock=%p t17=%p t20=%p t25=%p t33=%p t40=%p t60=%p t67=%p t75=%p t80=%p t83=%p)\n",
@@ -1472,7 +1866,8 @@ static void submitSubFrameBlitAsync(
             g_mfg.backendArchGen.load(std::memory_order_relaxed),
             g_mfg.tele.telemetryEnabled.load(std::memory_order_relaxed),
             g_mfg.tele.collectLogState.load(std::memory_order_relaxed),
-            g_mfg.activeRdna2Int8.load(std::memory_order_relaxed));
+            g_mfg.activeRdna2Int8.load(std::memory_order_relaxed),
+            g_mfg.activeNeuralScalePct.load(std::memory_order_relaxed));
     }
 
     submitPresentCmdAsync(slot);
@@ -1505,6 +1900,24 @@ static void copyOutToExtra(ID3D12GraphicsCommandList* cl, ID3D12Resource* dst) {
 static void STDMETHODCALLTYPE hook_MfgSetPSO(ID3D12GraphicsCommandList* cl, ID3D12PipelineState* pso) {
     if (cl == g_mfg.curDispatchCl.load(std::memory_order_acquire)) {
         g_mfg.curClPso = pso;
+        const auto* cp = g_mfg.activeDispatchCtx;
+        if (cp) {
+            const int pid = findMlfgPassId(cp->scale, pso);
+            g_mfg.curClPassId = pid;
+            if (pid >= 0 && pid <= 190) {
+                if (activeScaleSlot(cp->scale) != nullptr) {
+                    if (pid == 0   && cp->hotSwap.psoPass0Scaled)   pso = cp->hotSwap.psoPass0Scaled;
+                    else if (pid == 152 && cp->hotSwap.psoPass152Scaled) pso = cp->hotSwap.psoPass152Scaled;
+                    else if (pid == 190 && cp->hotSwap.psoPass190Scaled) pso = cp->hotSwap.psoPass190Scaled;
+                }
+                if (cp->hotSwap.enabled && cp->hotSwap.activeShaderSet != cp->hotSwap.initShaderSet) {
+                    ID3D12PipelineState* alt = cp->hotSwap.setPsos[cp->hotSwap.activeShaderSet][pid];
+                    if (alt) pso = alt;
+                }
+            }
+        } else {
+            g_mfg.curClPassId = -1;
+        }
     }
     auto psoFn = g_mfg.origSetPSO.load(std::memory_order_acquire);
     const int ovCnt = g_mfg.clVtOverrideCount.load(std::memory_order_acquire);
@@ -1518,6 +1931,34 @@ static void STDMETHODCALLTYPE hook_MfgSetPSO(ID3D12GraphicsCommandList* cl, ID3D
         }
     }
     psoFn(cl, pso);
+}
+
+static void STDMETHODCALLTYPE hook_MfgSetCBV(ID3D12GraphicsCommandList* cl, UINT slot, D3D12_GPU_VIRTUAL_ADDRESS addr) {
+    if (cl == g_mfg.curDispatchCl.load(std::memory_order_acquire)) {
+        const auto* cp = g_mfg.activeDispatchCtx;
+        const auto* sl = cp ? activeScaleSlot(cp->scale) : nullptr;
+        const int pid = g_mfg.curClPassId;
+        if (sl && sl->cbGpuAddr != 0 && pid >= 0) {
+            // pass0, pass152, pass190 bind b0 at slot=2 and b1 (CsTensorSizes) at slot=3;
+            // all other 188 passes bind ONLY b1 (CsTensorSizes) at slot=1 or slot=2.
+            const bool isTensorSizes = (pid == 0 || pid == 152 || pid == 190) ? (slot == 3u) : true;
+            if (isTensorSizes) {
+                addr = sl->cbGpuAddr;
+            }
+        }
+    }
+    auto cbvFn = g_mfg.origSetCBV.load(std::memory_order_acquire);
+    const int ovCnt = g_mfg.clVtOverrideCount.load(std::memory_order_acquire);
+    if (ovCnt > 0) {
+        void** vt = *(void***)cl;
+        for (int i = 0; i < ovCnt; ++i) {
+            if (g_mfg.clVtOverrides[i].vt == vt) {
+                cbvFn = g_mfg.clVtOverrides[i].origSetCBV.load(std::memory_order_acquire);
+                break;
+            }
+        }
+    }
+    cbvFn(cl, slot, addr);
 }
 
 static void STDMETHODCALLTYPE hook_MfgDispatch(ID3D12GraphicsCommandList* cl, UINT gx, UINT gy, UINT gz) {
@@ -1535,27 +1976,29 @@ static void STDMETHODCALLTYPE hook_MfgDispatch(ID3D12GraphicsCommandList* cl, UI
         }
     }
     if (cl == g_mfg.curDispatchCl.load(std::memory_order_acquire)) {
-        const auto& cp = g_mfg.activeDispatchPsos;
+        const auto* cp = g_mfg.activeDispatchCtx;
         const int s = g_mfg.curDispatchSlot;
         const EngineState::Pass190Set* ps = nullptr;
-        if (cp.set4k.psoStock190 && g_mfg.curClPso == cp.set4k.psoStock190)      ps = &cp.set4k;
-        else if (cp.set8k.psoStock190 && g_mfg.curClPso == cp.set8k.psoStock190) ps = &cp.set8k;
-        if (ps && g_mfg.curDispatchOut) {
+        if (cp && cp->set4k.psoStock190 && g_mfg.curClPso == cp->set4k.psoStock190)      ps = &cp->set4k;
+        else if (cp && cp->set8k.psoStock190 && g_mfg.curClPso == cp->set8k.psoStock190) ps = &cp->set8k;
+        if (ps && g_mfg.curDispatchOut && g_mfg.curDispatchMult >= 3) {
             // Reverse chronological dispatch: write LATER sub-frames into extraRing, and leave the FIRST sub-frame
             // (3x: t33, 4x: t25, 5x: t20, 6x: t17) directly in AMD's outTex so AMD blits it straight into bb0!
             // Eliminates savedLastTex + 2 full-frame 3D-queue CopyResource passes + 4 barriers EVERY frame!
+            ID3D12PipelineState* psoT50 = (activeScaleSlot(cp->scale) && cp->hotSwap.psoPass190Scaled)
+                ? cp->hotSwap.psoPass190Scaled : ps->psoStock190;
             if (g_mfg.curDispatchMult == 3 && ps->psoT33 && ps->psoT67 && g_mfg.extraRing[s][0]) {
                 psoFn(cl, ps->psoT67); dispFn(cl, gx, gy, gz); copyOutToExtra(cl, g_mfg.extraRing[s][0]);
                 psoFn(cl, ps->psoT33); dispFn(cl, gx, gy, gz);
-                psoFn(cl, ps->psoStock190);
+                psoFn(cl, psoT50);
                 g_mfg.dispatchedExtra = true;
                 return;
             } else if (g_mfg.curDispatchMult == 4 && ps->psoT25 && ps->psoT75 &&
                        g_mfg.extraRing[s][0] && g_mfg.extraRing[s][1]) {
-                psoFn(cl, ps->psoT75);      dispFn(cl, gx, gy, gz); copyOutToExtra(cl, g_mfg.extraRing[s][1]);
-                psoFn(cl, ps->psoStock190); dispFn(cl, gx, gy, gz); copyOutToExtra(cl, g_mfg.extraRing[s][0]);
-                psoFn(cl, ps->psoT25);      dispFn(cl, gx, gy, gz);
-                psoFn(cl, ps->psoStock190);
+                psoFn(cl, ps->psoT75); dispFn(cl, gx, gy, gz); copyOutToExtra(cl, g_mfg.extraRing[s][1]);
+                psoFn(cl, psoT50);     dispFn(cl, gx, gy, gz); copyOutToExtra(cl, g_mfg.extraRing[s][0]);
+                psoFn(cl, ps->psoT25); dispFn(cl, gx, gy, gz);
+                psoFn(cl, psoT50);
                 g_mfg.dispatchedExtra = true;
                 return;
             } else if (g_mfg.curDispatchMult == 5 && ps->psoT20 && ps->psoT40 && ps->psoT60 && ps->psoT80 &&
@@ -1564,19 +2007,30 @@ static void STDMETHODCALLTYPE hook_MfgDispatch(ID3D12GraphicsCommandList* cl, UI
                 psoFn(cl, ps->psoT60); dispFn(cl, gx, gy, gz); copyOutToExtra(cl, g_mfg.extraRing[s][1]);
                 psoFn(cl, ps->psoT40); dispFn(cl, gx, gy, gz); copyOutToExtra(cl, g_mfg.extraRing[s][0]);
                 psoFn(cl, ps->psoT20); dispFn(cl, gx, gy, gz);
-                psoFn(cl, ps->psoStock190);
+                psoFn(cl, psoT50);
                 g_mfg.dispatchedExtra = true;
                 return;
             } else if (g_mfg.curDispatchMult == 6 && ps->psoT17 && ps->psoT33 && ps->psoT67 && ps->psoT83 &&
                        g_mfg.extraRing[s][0] && g_mfg.extraRing[s][1] && g_mfg.extraRing[s][2] && g_mfg.extraRing[s][3]) {
-                psoFn(cl, ps->psoT83);      dispFn(cl, gx, gy, gz); copyOutToExtra(cl, g_mfg.extraRing[s][3]);
-                psoFn(cl, ps->psoT67);      dispFn(cl, gx, gy, gz); copyOutToExtra(cl, g_mfg.extraRing[s][2]);
-                psoFn(cl, ps->psoStock190); dispFn(cl, gx, gy, gz); copyOutToExtra(cl, g_mfg.extraRing[s][1]);
-                psoFn(cl, ps->psoT33);      dispFn(cl, gx, gy, gz); copyOutToExtra(cl, g_mfg.extraRing[s][0]);
-                psoFn(cl, ps->psoT17);      dispFn(cl, gx, gy, gz);
-                psoFn(cl, ps->psoStock190);
+                psoFn(cl, ps->psoT83); dispFn(cl, gx, gy, gz); copyOutToExtra(cl, g_mfg.extraRing[s][3]);
+                psoFn(cl, ps->psoT67); dispFn(cl, gx, gy, gz); copyOutToExtra(cl, g_mfg.extraRing[s][2]);
+                psoFn(cl, psoT50);     dispFn(cl, gx, gy, gz); copyOutToExtra(cl, g_mfg.extraRing[s][1]);
+                psoFn(cl, ps->psoT33); dispFn(cl, gx, gy, gz); copyOutToExtra(cl, g_mfg.extraRing[s][0]);
+                psoFn(cl, ps->psoT17); dispFn(cl, gx, gy, gz);
+                psoFn(cl, psoT50);
                 g_mfg.dispatchedExtra = true;
                 return;
+            }
+        }
+        // Scaled neural pyramid (FAST): shrink pass0..pass189 dispatch grid; leave pass190 at 100% full display res!
+        const auto* sl = cp ? activeScaleSlot(cp->scale) : nullptr;
+        if (sl && g_mfg.curClPassId >= 0 && g_mfg.curClPassId < 190) {
+            const auto& sd = sl->disp[g_mfg.curClPassId];
+            if (sd.kind == 1) {
+                gx = sd.gx;
+                gy = sd.gy;
+            } else if (sd.kind == 4) {
+                gx = gx + 4u; // 1D border-zeroers guard via CsTensorSizes; +4 guarantees >= scaled alignment
             }
         }
     }
@@ -1591,31 +2045,33 @@ static bool ensureClVtableHookedLocked(ID3D12GraphicsCommandList* cl) {
     // 1. Live slot check (zero VirtualProtect, zero table scan; automatically catches heap-address reuse & Reset swaps!)
     auto curDisp = (EngineState::PfnClDispatch)clvt[14];
     auto curPso  = (EngineState::PfnClSetPSO)clvt[25];
-    if (curDisp == &hook_MfgDispatch && curPso == &hook_MfgSetPSO) {
+    auto curCbv  = (EngineState::PfnClSetCBV)clvt[37];
+    if (curDisp == &hook_MfgDispatch && curPso == &hook_MfgSetPSO && curCbv == &hook_MfgSetCBV) {
         return true;
     }
-    if (!curDisp || !curPso || curDisp == &hook_MfgDispatch || curPso == &hook_MfgSetPSO) {
+    if (!curDisp || !curPso || !curCbv || curDisp == &hook_MfgDispatch || curPso == &hook_MfgSetPSO || curCbv == &hook_MfgSetCBV) {
         return false;
     }
 
-    // 2. Deduplicate by actual implementation function pair (origDispatch, origSetPSO):
-    //    Per-CL heap vtables all share the same D3D12Core/driver functions -> ZERO table slots consumed!
+    // 2. Deduplicate by actual implementation function triple (origDispatch, origSetPSO, origSetCBV):
     auto primDisp = g_mfg.origDispatch.load(std::memory_order_relaxed);
     auto primPso  = g_mfg.origSetPSO.load(std::memory_order_relaxed);
+    auto primCbv  = g_mfg.origSetCBV.load(std::memory_order_relaxed);
     const int ovCnt = g_mfg.clVtOverrideCount.load(std::memory_order_relaxed);
     bool isSharedFn = false;
 
-    if (!primDisp || !primPso) {
+    if (!primDisp || !primPso || !primCbv) {
         g_mfg.origDispatch.store(curDisp, std::memory_order_release);
         g_mfg.origSetPSO.store(curPso, std::memory_order_release);
+        g_mfg.origSetCBV.store(curCbv, std::memory_order_release);
         isSharedFn = true;
-    } else if (curDisp == primDisp && curPso == primPso) {
+    } else if (curDisp == primDisp && curPso == primPso && curCbv == primCbv) {
         isSharedFn = true;
-        // If this heap address previously belonged to an override vtable and was recycled, refresh it cleanly!
         for (int i = 0; i < ovCnt; ++i) {
             if (g_mfg.clVtOverrides[i].vt == clvt) {
                 g_mfg.clVtOverrides[i].origDispatch.store(curDisp, std::memory_order_release);
                 g_mfg.clVtOverrides[i].origSetPSO.store(curPso, std::memory_order_release);
+                g_mfg.clVtOverrides[i].origSetCBV.store(curCbv, std::memory_order_release);
                 break;
             }
         }
@@ -1625,6 +2081,7 @@ static bool ensureClVtableHookedLocked(ID3D12GraphicsCommandList* cl) {
             if (g_mfg.clVtOverrides[i].vt == clvt) {
                 g_mfg.clVtOverrides[i].origDispatch.store(curDisp, std::memory_order_release);
                 g_mfg.clVtOverrides[i].origSetPSO.store(curPso, std::memory_order_release);
+                g_mfg.clVtOverrides[i].origSetCBV.store(curCbv, std::memory_order_release);
                 found = i;
                 break;
             }
@@ -1632,30 +2089,32 @@ static bool ensureClVtableHookedLocked(ID3D12GraphicsCommandList* cl) {
         if (found < 0) {
             if (ovCnt >= EngineState::MAX_CL_VT_OVERRIDES) {
                 if (g_mfg.log) {
-                    g_mfg.log("[RDNA-MLFG] MFG: CL hook override table full (vt=%p disp=%p pso=%p)\n",
-                        clvt, (void*)curDisp, (void*)curPso);
+                    g_mfg.log("[RDNA-MLFG] MFG: CL hook override table full (vt=%p disp=%p pso=%p cbv=%p)\n",
+                        clvt, (void*)curDisp, (void*)curPso, (void*)curCbv);
                 }
                 return false;
             }
             g_mfg.clVtOverrides[ovCnt].vt = clvt;
             g_mfg.clVtOverrides[ovCnt].origDispatch.store(curDisp, std::memory_order_release);
             g_mfg.clVtOverrides[ovCnt].origSetPSO.store(curPso, std::memory_order_release);
+            g_mfg.clVtOverrides[ovCnt].origSetCBV.store(curCbv, std::memory_order_release);
             g_mfg.clVtOverrideCount.store(ovCnt + 1, std::memory_order_release);
         }
     }
 
     DWORD oldP = 0;
-    if (!VirtualProtect(&clvt[14], 16 * sizeof(void*), PAGE_READWRITE, &oldP)) return false;
+    if (!VirtualProtect(&clvt[14], 26 * sizeof(void*), PAGE_READWRITE, &oldP)) return false;
     InterlockedExchangePointer(&clvt[14], (void*)&hook_MfgDispatch);
     InterlockedExchangePointer(&clvt[25], (void*)&hook_MfgSetPSO);
+    InterlockedExchangePointer(&clvt[37], (void*)&hook_MfgSetCBV);
     if (oldP != PAGE_READWRITE) {
-        VirtualProtect(&clvt[14], 16 * sizeof(void*), oldP, &oldP);
+        VirtualProtect(&clvt[14], 26 * sizeof(void*), oldP, &oldP);
     }
 
     const uint64_t patchNum = g_mfg.clHookPatchCount.fetch_add(1, std::memory_order_relaxed) + 1;
     if (g_mfg.log && (patchNum <= 8 || !isSharedFn || (patchNum % 50) == 0)) {
-        g_mfg.log("[RDNA-MLFG] MFG: Installed thread-safe CL hook #%llu (vt=%p disp=%p pso=%p sharedFn=%d overrides=%d)\n",
-            (unsigned long long)patchNum, clvt, (void*)curDisp, (void*)curPso,
+        g_mfg.log("[RDNA-MLFG] MFG: Installed thread-safe CL hook #%llu (vt=%p disp=%p pso=%p cbv=%p sharedFn=%d overrides=%d)\n",
+            (unsigned long long)patchNum, clvt, (void*)curDisp, (void*)curPso, (void*)curCbv,
             isSharedFn ? 1 : 0, g_mfg.clVtOverrideCount.load(std::memory_order_relaxed));
     }
     return true;
@@ -1718,7 +2177,27 @@ static HRESULT handleProxyPresent(
     bool collectLog  = false;
     const int curArchGen = g_mfg.backendArchGen.load(std::memory_order_relaxed);
     const int curLiveI8  = g_mfg.activeRdna2Int8.load(std::memory_order_relaxed);
-    if (g_mfg.overlay.pollInput(g_mfg.gameHwnd, cfg, monHz, &toggleBench, teleOn, &collectLog, curArchGen, curLiveI8)) {
+    const int curLiveSc  = g_mfg.activeNeuralScalePct.load(std::memory_order_relaxed);
+    bool uiChanged = g_mfg.overlay.pollInput(g_mfg.gameHwnd, cfg, monHz, &toggleBench, teleOn, &collectLog, curArchGen, curLiveI8, curLiveSc);
+    static const bool s_testHotSwap = (GetEnvironmentVariableA("MLFG_TEST_HOTSWAP", nullptr, 0) > 0);
+    if (s_testHotSwap) {
+        static int s_hsFrame = 0;
+        s_hsFrame++;
+        // Automated 7-step live zero-restart hot-swap verification sequence (only when MLFG_TEST_HOTSWAP is set)
+        struct Step { int frame; int prof; int sc; };
+        static const Step kSteps[] = {
+            { 8, 1, 0}, {16, 2, 0}, {24, 3, 75}, {32, 3, 50}, {40, 3, 75}, {48, 0, 0}, {56, 3, 50}
+        };
+        for (const auto& st : kSteps) {
+            if (s_hsFrame == st.frame) {
+                cfg.rdna2Int8 = st.prof;
+                cfg.neuralScale = st.sc;
+                uiChanged = true;
+                break;
+            }
+        }
+    }
+    if (uiChanged) {
         bool multChanged = false;
         if (cfg.selectedMode != MODE_DFG && curMult != cfg.selectedMode) {
             curMult = cfg.selectedMode;
@@ -2553,6 +3032,156 @@ static bool tryHandleSwapChainCreate(
     return false;
 }
 
+// Apply pending zero-restart RDNA 2 profile / neural scale hot-swap right before origDispatch on `cl`!
+static void applyPendingHotSwapLocked(EngineState::ContextPsos& cp, ID3D12GraphicsCommandList* cl) {
+    auto& hs = cp.hotSwap;
+    if (!hs.enabled || !hs.weightsReady || !cp.fgDevice || !cl) return;
+
+    const int wantProfile  = std::clamp(g_mfg.desiredRdna2Profile.load(std::memory_order_acquire), 0, 3);
+    const int wantScaleCfg = g_mfg.desiredNeuralScale.load(std::memory_order_acquire);
+    const int wantSet      = (wantProfile == 0) ? 0 : ((wantProfile == 1) ? 1 : 2);
+    int wantScalePct = 100;
+    if (wantProfile == 3) {
+        const int autoPct = (cp.scale.dispW >= 3200u) ? 50 : 75;
+        const int effPct  = (wantScaleCfg == 50 || wantScaleCfg == 75) ? wantScaleCfg : autoPct;
+        if (effPct == 50 && cp.scale.slot50.valid)      wantScalePct = 50;
+        else if (effPct == 75 && cp.scale.slot75.valid) wantScalePct = 75;
+    }
+
+    if (wantSet == hs.activeShaderSet && wantScalePct == cp.scale.scalePct) {
+        g_mfg.hotSwapPending.store(false, std::memory_order_release);
+        return;
+    }
+
+    const int prevSet = hs.activeShaderSet;
+    double compileMs = 0.0;
+    bool didWeightCopy = false;
+
+    if (wantSet != hs.activeShaderSet) {
+        if (!hs.setReady[wantSet]) {
+            if (!g_mfg.cbEnsureR2Pack || !g_mfg.cbLookupR2Shader || !g_mfg.cbEnsureR2Pack(wantSet)) {
+                if (g_mfg.log) {
+                    g_mfg.log("[RDNA-MLFG] HOT-SWAP WARN: Shader pack for profile=%d (set=%d) not found; keeping current profile.\n",
+                        wantProfile, wantSet);
+                }
+                int curLive = g_mfg.activeRdna2Int8.load(std::memory_order_relaxed);
+                g_mfg.desiredRdna2Profile.store(curLive, std::memory_order_release);
+                { std::lock_guard<std::mutex> clk(g_mfg.cfgMtx); g_mfg.uiCfg.rdna2Int8 = curLive; }
+                g_mfg.hotSwapPending.store(false, std::memory_order_release);
+                return;
+            }
+            LARGE_INTEGER c0{}, c1{};
+            QueryPerformanceCounter(&c0);
+            int created = 0;
+            for (int pid = 0; pid <= 190; ++pid) {
+                if (!hs.passMeta[pid].valid || !hs.passMeta[pid].rootSig) continue;
+                const uint8_t* bc = nullptr;
+                size_t sz = 0;
+                if (!g_mfg.cbLookupR2Shader(wantSet, pid, bc, sz) || !bc || sz == 0) continue;
+                D3D12_COMPUTE_PIPELINE_STATE_DESC d{};
+                d.pRootSignature = hs.passMeta[pid].rootSig;
+                d.CS.pShaderBytecode = bc;
+                d.CS.BytecodeLength  = sz;
+                d.NodeMask = hs.passMeta[pid].nodeMask;
+                d.Flags    = hs.passMeta[pid].flags;
+                ID3D12PipelineState* p = nullptr;
+                HRESULT hr = cp.fgDevice->CreateComputePipelineState(&d, IID_PPV_ARGS(&p));
+                if (SUCCEEDED(hr) && p) {
+                    hs.setPsos[wantSet][pid] = p;
+                    created++;
+                } else if (g_mfg.log) {
+                    g_mfg.log("[RDNA-MLFG] HOT-SWAP ERROR: PSO pass%d (set=%d) failed hr=0x%08lX\n", pid, wantSet, hr);
+                }
+            }
+            QueryPerformanceCounter(&c1);
+            if (g_mfg.qpcFreq.QuadPart > 0) {
+                compileMs = 1000.0 * double(c1.QuadPart - c0.QuadPart) / double(g_mfg.qpcFreq.QuadPart);
+            }
+            if (created < 90) {
+                if (g_mfg.log) g_mfg.log("[RDNA-MLFG] HOT-SWAP ERROR: Only compiled %d PSOs for set=%d; aborting swap.\n", created, wantSet);
+                for (int pid = 0; pid <= 190; ++pid) {
+                    if (hs.setPsos[wantSet][pid]) { hs.setPsos[wantSet][pid]->Release(); hs.setPsos[wantSet][pid] = nullptr; }
+                }
+                int curLive = g_mfg.activeRdna2Int8.load(std::memory_order_relaxed);
+                g_mfg.desiredRdna2Profile.store(curLive, std::memory_order_release);
+                g_mfg.hotSwapPending.store(false, std::memory_order_release);
+                return;
+            }
+            hs.setReady[wantSet] = true;
+        }
+
+        // If switching into an INT8 set (1=DYN or 2=HYB) whose weights aren't currently resident in initDef, copy 5.44 MB on GPU!
+        if ((wantSet == 1 || wantSet == 2) && hs.uploadedInt8Set != wantSet && hs.initDef && hs.initUp && g_mfg.cbQuantizeR2Arena) {
+            const bool isStatic = (wantSet == 2);
+            ID3D12Resource*& stageBuf = isStatic ? hs.stageHybUp : hs.stageDynUp;
+            uint32_t& baseOff   = isStatic ? hs.stageHybBase  : hs.stageDynBase;
+            uint32_t& copyBytes = isStatic ? hs.stageHybBytes : hs.stageDynBytes;
+            if (!stageBuf) {
+                constexpr uint64_t kMaxArenaBytes = 6ULL * 1024ULL * 1024ULL;
+                D3D12_HEAP_PROPERTIES uhp{D3D12_HEAP_TYPE_UPLOAD};
+                D3D12_RESOURCE_DESC bd{};
+                bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+                bd.Width = kMaxArenaBytes; bd.Height = 1; bd.DepthOrArraySize = 1; bd.MipLevels = 1;
+                bd.SampleDesc.Count = 1; bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+                if (SUCCEEDED(cp.fgDevice->CreateCommittedResource(&uhp, D3D12_HEAP_FLAG_NONE, &bd,
+                        D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&stageBuf))) && stageBuf) {
+                    uint8_t* dstPtr = nullptr;
+                    if (SUCCEEDED(stageBuf->Map(0, nullptr, (void**)&dstPtr)) && dstPtr) {
+                        bool ok = g_mfg.cbQuantizeR2Arena(hs.initUp, isStatic, dstPtr, (size_t)kMaxArenaBytes, baseOff, copyBytes);
+                        stageBuf->Unmap(0, nullptr);
+                        if (!ok || copyBytes == 0 || copyBytes > kMaxArenaBytes) {
+                            stageBuf->Release(); stageBuf = nullptr;
+                        }
+                    } else {
+                        stageBuf->Release(); stageBuf = nullptr;
+                    }
+                }
+            }
+            if (stageBuf && copyBytes > 0) {
+                D3D12_RESOURCE_BARRIER b0{};
+                b0.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                b0.Transition = {hs.initDef, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                 D3D12_RESOURCE_STATE_COPY_DEST};
+                cl->ResourceBarrier(1, &b0);
+                cl->CopyBufferRegion(hs.initDef, (UINT64)baseOff, stageBuf, 0ULL, (UINT64)copyBytes);
+                D3D12_RESOURCE_BARRIER b1{};
+                b1.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                b1.Transition = {hs.initDef, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                 D3D12_RESOURCE_STATE_COPY_DEST,
+                                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+                cl->ResourceBarrier(1, &b1);
+                hs.uploadedInt8Set = wantSet;
+                didWeightCopy = true;
+            }
+        }
+        hs.activeShaderSet = wantSet;
+    }
+
+    cp.scale.scalePct = wantScalePct;
+    cp.scale.active   = (wantScalePct == 75 || wantScalePct == 50);
+
+    g_mfg.hotSwapPsoOverrideActive.store(hs.activeShaderSet != hs.initShaderSet, std::memory_order_release);
+    g_mfg.hasAnyNeuralScaleCtx.store(cp.scale.active, std::memory_order_release);
+    g_mfg.hotSwapPending.store(false, std::memory_order_release);
+
+    char label[64] = {};
+    if (wantProfile == 3 && cp.scale.active) {
+        snprintf(label, sizeof(label), "RDNA2 FAST [INT8-SCALE%d]", wantScalePct);
+    } else if (hs.activeShaderSet == 2) {
+        snprintf(label, sizeof(label), "RDNA2 BALANCED [INT8-HYBRID]");
+    } else if (hs.activeShaderSet == 1) {
+        snprintf(label, sizeof(label), "RDNA2 QUALITY [INT8-DYN]");
+    } else {
+        snprintf(label, sizeof(label), "RDNA2 NATIVE [SW-WMMA]");
+    }
+    setTeleBackendPath(label);
+    if (g_mfg.log) {
+        g_mfg.log("[RDNA-MLFG] LIVE HOT-SWAP -> %s (psoSet=%d->%d, weightCopy=%d, scale=%d%%, compileMs=%.1f)\n",
+            label, prevSet, hs.activeShaderSet, didWeightCopy ? 1 : 0, wantScalePct, compileMs);
+    }
+}
+
 // Called from ffxDispatch(0x00020003) on Game Thread (sync) or Worker Thread (async)
 static uint32_t dispatchFrameGenMfg(
     void* contextPtr, const void* desc,
@@ -2592,7 +3221,11 @@ static uint32_t dispatchFrameGenMfg(
     auto* cl = *(ID3D12GraphicsCommandList* const*)(raw + 16);
     auto* out0 = *(ID3D12Resource* const*)(raw + 72);
 
-    if (mult <= 2 || isResetFrame || !contextPtr || !cl || !out0 ||
+    const bool needNeuralScale  = g_mfg.hasAnyNeuralScaleCtx.load(std::memory_order_acquire);
+    const bool needPsoSwap      = g_mfg.hotSwapPsoOverrideActive.load(std::memory_order_acquire);
+    const bool hotSwapRequested = g_mfg.hotSwapPending.load(std::memory_order_acquire);
+
+    if ((mult <= 2 && !needNeuralScale && !needPsoSwap && !hotSwapRequested) || isResetFrame || !contextPtr || !cl || !out0 ||
         g_mfg.scShuttingDown.load(std::memory_order_seq_cst) ||
         g_mfg.scResizing.load(std::memory_order_seq_cst)) {
         ID3D12Device* tsDev = g_mfg.lastFgDevice.load(std::memory_order_acquire);
@@ -2614,34 +3247,56 @@ static uint32_t dispatchFrameGenMfg(
     void* ctx = *(void**)contextPtr;
     std::lock_guard<std::mutex> dlk(g_mfg.dispatchMtx);
 
-    bool readyMfg = false;
-    bool clHooked = false;
+    EngineState::ContextPsos* cp = nullptr;
     ID3D12Device* fgDev = nullptr;
     ID3D12CommandQueue* pqSnap = nullptr;
-    int slot = -1;
     {
         std::lock_guard<std::mutex> lk(g_mfg.mtx);
         auto it = g_mfg.ctxPsos.find(ctx);
-        if (it != g_mfg.ctxPsos.end() && it->second.hasAny() && it->second.fgDevice &&
+        if (it != g_mfg.ctxPsos.end() && it->second && it->second->hasAny() && it->second->fgDevice &&
             !g_mfg.scShuttingDown.load(std::memory_order_seq_cst) &&
-            !g_mfg.scResizing.load(std::memory_order_seq_cst) &&
-            ensureExtraTextures(it->second.fgDevice, out0, mult - 2))
+            !g_mfg.scResizing.load(std::memory_order_seq_cst))
         {
-            slot = (int)(g_mfg.writeSlotSeq.fetch_add(1, std::memory_order_relaxed) % RING_SLOTS);
-            g_mfg.activeDispatchPsos = it->second;
-            fgDev = it->second.fgDevice;
+            cp = it->second.get();
+            fgDev = cp->fgDevice;
             pqSnap = g_mfg.presentQueue;
+        }
+    }
+
+    // Apply any pending live zero-restart RDNA 2 profile/scale switch BEFORE hooking/recording origDispatch!
+    if (cp && hotSwapRequested) {
+        applyPendingHotSwapLocked(*cp, cl);
+    }
+
+    bool readyHook = false;
+    bool clHooked = false;
+    int slot = -1;
+    int effMult = mult;
+    if (cp && fgDev &&
+        !g_mfg.scShuttingDown.load(std::memory_order_seq_cst) &&
+        !g_mfg.scResizing.load(std::memory_order_seq_cst))
+    {
+        std::lock_guard<std::mutex> lk(g_mfg.mtx);
+        const bool wantMfg = (mult >= 3) && ensureExtraTextures(fgDev, out0, mult - 2);
+        const bool wantScale = cp->scale.active;
+        const bool wantPsoOv = cp->hotSwap.enabled && (cp->hotSwap.activeShaderSet != cp->hotSwap.initShaderSet);
+        if (wantMfg || wantScale || wantPsoOv) {
+            effMult = wantMfg ? mult : 2;
+            slot = wantMfg ? (int)(g_mfg.writeSlotSeq.fetch_add(1, std::memory_order_relaxed) % RING_SLOTS) : -1;
+            g_mfg.activeDispatchCtx = cp;
             clHooked = ensureClVtableHookedLocked(cl);
-            readyMfg = true;
+            readyHook = true;
         }
     }
     // g_mfg.mtx is released BEFORE origDispatch()!
 
-    if (!readyMfg) {
+    if (!readyHook) {
+        int tsSlot = (fgDev && cl) ? g_mfg.tele.gpuTs.beginMlfg(fgDev, pqSnap, cl) : -1;
         LARGE_INTEGER d0{}, d1{};
         QueryPerformanceCounter(&d0);
         uint32_t rc = origDispatch(contextPtr, desc);
         QueryPerformanceCounter(&d1);
+        g_mfg.tele.gpuTs.endMlfg(cl, tsSlot);
         if (g_mfg.qpcFreq.QuadPart > 0) {
             g_mfg.lastDispatchMs.store(1000.0 * double(d1.QuadPart - d0.QuadPart) / double(g_mfg.qpcFreq.QuadPart), std::memory_order_relaxed);
         }
@@ -2650,8 +3305,9 @@ static uint32_t dispatchFrameGenMfg(
     }
 
     g_mfg.curClPso = nullptr;
+    g_mfg.curClPassId = -1;
     g_mfg.curDispatchOut = out0;
-    g_mfg.curDispatchMult = mult;
+    g_mfg.curDispatchMult = effMult;
     g_mfg.curDispatchSlot = slot;
     g_mfg.dispatchedExtra = false;
     if (clHooked) {
@@ -2666,13 +3322,14 @@ static uint32_t dispatchFrameGenMfg(
     g_mfg.tele.gpuTs.endMlfg(cl, tsSlot);
 
     g_mfg.curDispatchCl.store(nullptr, std::memory_order_release);
+    g_mfg.activeDispatchCtx = nullptr;
 
     if (g_mfg.qpcFreq.QuadPart > 0) {
         g_mfg.lastDispatchMs.store(1000.0 * double(d1.QuadPart - d0.QuadPart) / double(g_mfg.qpcFreq.QuadPart), std::memory_order_relaxed);
     }
 
     if (rc == 0) {
-        if (g_mfg.dispatchedExtra) pushFgPair(mult, slot, mult - 2);
+        if (g_mfg.dispatchedExtra) pushFgPair(effMult, slot, effMult - 2);
         else                       pushFgPair(2, -1, 0);
     }
     return rc;
