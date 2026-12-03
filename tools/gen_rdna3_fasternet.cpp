@@ -1,3 +1,5 @@
+// Copyright (c) 2026 versodv. All Rights Reserved.
+// Licensed under the Source-Available (All Rights Reserved) license in LICENSE.
 // Generates Multi-Wave LDS-Pipelined Zero-Alloca RDNA 3 FP16 HW-WMMA FasterNet shaders
 // for all 13 FasterNet passes (158..184 + 176):
 //  - 3-wave (48-ch) / 4-wave (64-ch + pass176) parallelizes 3x3 conv, PW1, PW2, and 2x2 upsample

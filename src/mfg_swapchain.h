@@ -1,3 +1,5 @@
+// Copyright (c) 2026 versodv. All Rights Reserved.
+// Licensed under the Source-Available (All Rights Reserved) license in LICENSE.
 #pragma once
 // Multi-Frame Generation (DFG / 2x-6x) SwapChain & Synthesis Engine (Lock-Step FIFO + Zero-Stall Ring)
 // Key Guarantees:

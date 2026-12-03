@@ -2,10 +2,10 @@
 
 [![Latest Release](https://img.shields.io/github/v/release/versodv/rdna-fsr4mfg?label=Release&color=c266fa)](https://github.com/versodv/rdna-fsr4mfg/releases/latest)
 [![CI Build & Audit](https://github.com/versodv/rdna-fsr4mfg/actions/workflows/ci.yml/badge.svg)](https://github.com/versodv/rdna-fsr4mfg/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![License: Source-Available](https://img.shields.io/badge/License-Source--Available%20(All%20Rights%20Reserved)-orange.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20DX12-0078D6)](README.md)
 
-This project is an open-source DirectX 12 wrapper and Multi-Frame Generation engine (`DFG`, `2×`–`6×`) for AMD FidelityFX FSR 4.0.2 MLFG, built without requiring OptiScaler. It targets single-player PC gamers using AMD RDNA 4, RDNA 3/3.5, and RDNA 2 GPUs on Windows 10 or Windows 11. To use it, you need the release archive (`amd_fidelityfx_framegeneration_dx12.dll`, `~2.2 MB`) and your own user-supplied official AMD FSR 4.0.2 DLL.
+This project is a source-available DirectX 12 wrapper and Multi-Frame Generation engine (`DFG`, `2×`–`6×`) for AMD FidelityFX FSR 4.0.2 MLFG, built without requiring OptiScaler. It targets single-player PC gamers using AMD RDNA 4, RDNA 3/3.5, and RDNA 2 GPUs on Windows 10 or Windows 11. To use it, you need the release archive (`amd_fidelityfx_framegeneration_dx12.dll`, `~2.2 MB`) and your own user-supplied official AMD FSR 4.0.2 DLL.
 
 > [!NOTE]
 > **`v1.5.5.1` Optimization Patch Released:** Pure optimization update on top of `v1.5.5` Stable (**zero shader rebuild required** when upgrading from `v1.5.4` or `v1.5.5`!). Cuts first RDNA 2 live hot-swap stall **`22×` (`994.5 ms → ~43 ms`)** via SSE4.1 `MOVNTDQA` Write-Combined streaming loads + static FP16→FP32 LUT (`~670 ms → ~32 ms` INT8 quantization), optimizes parametric `pass190` (`2×–6×` on RDNA 2/3/4) & `pass152_scaled` with SGPR hoisting / coherent dead-branch fetch skipping, skips 3 no-op dispatches on RDNA 2 `BALANCED`/`FAST`, and eliminates CPU/UX overhead via an `O(1)` 512-slot PSO hash table, `60 Hz` menu-closed input polling, and `350 ms` debounced `.ini` writes. Download from [Releases](https://github.com/versodv/rdna-fsr4mfg/releases).
@@ -224,5 +224,5 @@ Optional flags: `-DxcPath <path>`, `-MingwBin <dir>`, `-SkipShaders`, `-Jobs <N>
 
 ## Disclaimer & License
 
-This project is an independent open-source project under the [MIT License](LICENSE) and has **no affiliation with or endorsement from AMD**. You must provide your own copy of the official AMD FSR DLLs, and using them remains subject to their applicable AMD EULAs.  
+This project is an independent **source-available** project governed by its **[All Rights Reserved License](LICENSE)** (view, audit, and personal local builds permitted; redistribution, derivative distribution, and commercial use prohibited without written permission from `versodv`) and has **no affiliation with or endorsement from AMD**. You must provide your own copy of the official AMD FSR DLLs, and using them remains subject to their applicable AMD EULAs.  
 "AMD", "Radeon", "RDNA", and "FidelityFX" are trademarks of Advanced Micro Devices, Inc. `third_party/ffx_sdk/` redistributes official AMD FidelityFX SDK C headers under their original MIT License.

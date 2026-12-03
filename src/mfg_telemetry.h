@@ -1,3 +1,5 @@
+// Copyright (c) 2026 versodv. All Rights Reserved.
+// Licensed under the Source-Available (All Rights Reserved) license in LICENSE.
 #pragma once
 // Comprehensive Zero-Dependency DX12 Telemetry, Graphics Profile & Multi-Mode Benchmark Engine
 // Captures across ANY DX12 game (both FG=OFF and FG=ON 2x..6x/DFG):

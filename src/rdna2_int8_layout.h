@@ -1,3 +1,5 @@
+// Copyright (c) 2026 versodv. All Rights Reserved.
+// Licensed under the Source-Available (All Rights Reserved) license in LICENSE.
 #pragma once
 // Shared RDNA 2 Experimental INT8 (DP4A / dot4add_i8packed) Weight + Scale Arena Layout.
 // Supports TWO distinct opt-in profiles:

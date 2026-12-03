@@ -7,7 +7,8 @@ Thank you for your interest in contributing to **rdna-fsr4mfg**!
 To keep this project legally safe and source-only:
 - **Never commit proprietary binaries** (such as AMD's `amd_fidelityfx_framegeneration_dx12.dll` or any extracted model weights).
 - **Never commit derived DXIL shader blobs or prebuilt DLLs** (`island_shaders_4k.h`, `rdna2_shaders.bin`, `.dxbc`, `.dxil`, `.cso`, `.ll`, `.dll`). All shader artifacts must be generated locally on the user's machine via `scripts/build.ps1`.
-- Only submit original C++, HLSL, PowerShell, documentation, and MIT/permissively-licensed code.
+- Only submit original C++, HLSL, PowerShell, and documentation code that you have the right to contribute. By opening a Pull Request, you agree that your contribution may be included and maintained by `versodv` under the repository's [Source-Available (All Rights Reserved) License](LICENSE).
+- Forks are permitted solely for local personal builds and submitting upstream Pull Requests — redistributing modified builds or re-hosting this project without written permission is prohibited.
 
 ## Development Workflow
 

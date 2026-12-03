@@ -1,3 +1,5 @@
+// Copyright (c) 2026 versodv. All Rights Reserved.
+// Licensed under the Source-Available (All Rights Reserved) license in LICENSE.
 #pragma once
 // Zero-dependency DX12 Compute In-Game Overlay for Dynamic Multi-Frame Generation (DFG / 2x / 3x / 4x)
 // Renders a crisp dark-glass interactive HUD onto ANY DXGI SwapChain backbuffer via a 448x256 CopyTextureRegion patch.

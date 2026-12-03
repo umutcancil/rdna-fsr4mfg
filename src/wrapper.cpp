@@ -1,3 +1,5 @@
+// Copyright (c) 2026 versodv. All Rights Reserved.
+// Licensed under the Source-Available (All Rights Reserved) license in LICENSE.
 #include <windows.h>
 #include <d3d12.h>
 #include <dxgi1_4.h>
