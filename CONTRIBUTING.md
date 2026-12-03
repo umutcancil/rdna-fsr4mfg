@@ -1,6 +1,6 @@
 # Contributing
 
-Thank you for your interest in contributing to **rdna-fsr4mfg**!
+Thank you for your interest in **NoExcuse** (`noexcuse-fg`)!
 
 ## Binary & Copyright Policy (Strict)
 

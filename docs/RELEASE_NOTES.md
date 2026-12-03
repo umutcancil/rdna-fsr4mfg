@@ -1,4 +1,4 @@
-# __TAG__ — Pure Optimization Patch (22× Faster Live Hot-Swap, `pass190` & CPU Hot-Path Polish)
+# NoExcuse __TAG__ (`noexcuse-fg`) — Pure Optimization Patch (22× Faster Live Hot-Swap, `pass190` & CPU Hot-Path Polish)
 
 > [!NOTE]
 > **Optimization Patch (`__TAG__`):** Pure performance & polish release on top of **`v1.5.5` Stable** — zero new features, **zero shader pack rebuild** when upgrading from `v1.5.4` or `v1.5.5`!

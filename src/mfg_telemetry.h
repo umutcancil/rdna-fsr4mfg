@@ -1509,7 +1509,7 @@ private:
         char buf[512];
         std::string out;
         out += "\n========================================================================================================================================\n";
-        snprintf(buf, sizeof(buf), "  RDNA MLFG + MFG BENCHMARK REPORT - %s (%s)\n", title, reason ? reason : "auto");
+        snprintf(buf, sizeof(buf), "  NOEXCUSE (noexcuse-fg) BENCHMARK REPORT - %s (%s)\n", title, reason ? reason : "auto");
         out += buf;
         out += "========================================================================================================================================\n";
         snprintf(buf, sizeof(buf), "  Version : %s\n", prof.versionStr.c_str());

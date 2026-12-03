@@ -521,13 +521,13 @@ public:
                 }
             } else if (fgActive) {
                 if (cfg.selectedMode == MODE_DFG) {
-                    snprintf(line, sizeof(line), "DFG(%dX) | %3.0f->%3.0f FPS", activeMult, baseFps, outFps);
+                    snprintf(line, sizeof(line), "NOEXCUSE DFG(%dX) | %3.0f->%3.0f", activeMult, baseFps, outFps);
                 } else {
-                    snprintf(line, sizeof(line), "MLFG %dX | %3.0f->%3.0f FPS", activeMult, baseFps, outFps);
+                    snprintf(line, sizeof(line), "NOEXCUSE %dX | %3.0f->%3.0f FPS", activeMult, baseFps, outFps);
                 }
             } else {
-                if (cfg.selectedMode == MODE_DFG) snprintf(line, sizeof(line), "DFG(%dX) | OFF %3.0f FPS", activeMult, baseFps);
-                else snprintf(line, sizeof(line), "MLFG %dX | OFF %3.0f FPS", activeMult, baseFps);
+                if (cfg.selectedMode == MODE_DFG) snprintf(line, sizeof(line), "NOEXCUSE DFG(%dX) | OFF %3.0f", activeMult, baseFps);
+                else snprintf(line, sizeof(line), "NOEXCUSE %dX | OFF %3.0f FPS", activeMult, baseFps);
             }
             writeRow(cb, 0, line);
         } else {
@@ -544,7 +544,7 @@ public:
             char hdrLine[81];
             memset(hdrLine, ' ', 80);
             hdrLine[80] = '\0';
-            const char* title = "RDNA MLFG 4.0.2";
+            const char* title = "NOEXCUSE";
             memcpy(hdrLine, title, strlen(title));
             const size_t blen = strlen(hdrBtn);
             const size_t bcol = (blen <= 23u) ? (40u - blen) : 17u;
