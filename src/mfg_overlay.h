@@ -127,6 +127,11 @@ public:
     {
         if (outToggleBench) *outToggleBench = false;
         if (outCollectLog)  *outCollectLog = false;
+        const uint64_t pollNow = GetTickCount64();
+        if (!m_menuOpen && m_lastPollTick != 0 && (pollNow - m_lastPollTick) < 16ULL) {
+            return false;
+        }
+        m_lastPollTick = pollNow;
         HWND fg = GetForegroundWindow();
         if (fg) {
             static const DWORD s_curPid = GetCurrentProcessId();
@@ -728,6 +733,7 @@ private:
     uint8_t*        m_cbMapped = nullptr;
     D3D12_GPU_VIRTUAL_ADDRESS m_cbGpuVa = 0;
     UINT            m_cbSlotIdx = 0;
+    uint64_t        m_lastPollTick = 0;
 
     static DXGI_FORMAT stripSrgb(DXGI_FORMAT f) {
         if (f == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB) return DXGI_FORMAT_R8G8B8A8_UNORM;

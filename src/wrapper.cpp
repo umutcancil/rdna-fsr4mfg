@@ -589,11 +589,11 @@ static void ensureLoaded() {
         }
         char exePath[MAX_PATH] = {};
         GetModuleFileNameA(nullptr, exePath, MAX_PATH);
-        const char* kBanner = "v1.5.5-RDNA-MLFG-MFG-6X-Telemetry";
+        const char* kBanner = "v1.5.5.1-RDNA-MLFG-MFG-6X-Telemetry";
         logMsg("[RDNA-MLFG] %s Initializing (mode=%s self=%s pid=%lu exe=%s dir=%s scratchTarget=%llu B)\n",
             kBanner, g_monolithicMode ? "MONOLITHIC(amd_fidelityfx_dx12)" : "MODULAR(framegeneration)",
             selfFileName.c_str(), (unsigned long)GetCurrentProcessId(), exePath, dir.c_str(), (unsigned long long)NEW_SCRATCH_SIZE);
-        mfg::initEngine(logMsg, iniPath, initOverlayCfg, dir, g_localDir, exePath, "1.5.5", g_cfgTelemetry, g_cfgGpuTimestamps);
+        mfg::initEngine(logMsg, iniPath, initOverlayCfg, dir, g_localDir, exePath, "1.5.5.1", g_cfgTelemetry, g_cfgGpuTimestamps);
         mfg::setRdna2HotSwapCallbacks(ensureR2PackBySet, lookupR2ShaderBySet, quantizeR2ArenaCallback);
         logMsg("[RDNA-MLFG] Config: FrameGenMultiplier=%dx AutoVrrCap=%d ForceSyncPacing=%d TargetBaseFps=%d EnablePacingStats=%d DebugPacingLines=%d ForceRDNA2=%d RDNA2Int8=%d NeuralScale=%d AllowAbove4K=%d DisableLog=%d GpuTimestamps=%d Telemetry=%d (ini=%s)\n",
             g_cfgFrameGenMultiplier, (int)g_cfgAutoVrrCap, (int)g_cfgForceSync, g_cfgTargetBaseFps, (int)g_cfgEnablePacingStats, (int)g_cfgDebugPacingLines,
@@ -859,25 +859,21 @@ static bool quantizeR2ArenaCallback(
     uint32_t& outBaseOff, uint32_t& outCopyBytes)
 {
     if (!initUp || !dstArena) return false;
-    uint8_t* ptr = nullptr;
-    if (FAILED(initUp->Map(0, nullptr, (void**)&ptr)) || !ptr) return false;
     LARGE_INTEGER q0{}, q1{};
     QueryPerformanceCounter(&q0);
-    rdna2_int8::quantizeAllWeights(ptr, isStatic);
-    QueryPerformanceCounter(&q1);
-    const uint32_t baseOff = rdna2_int8::INT8_ARENA_BASE;
-    const uint32_t totSz   = rdna2_int8::getTotalInitSize(isStatic);
-    const uint32_t copyLen = (totSz > baseOff) ? (totSz - baseOff) : 0u;
-    bool ok = (copyLen > 0u && copyLen <= dstSize);
-    if (ok) {
-        memcpy(dstArena, ptr + baseOff, copyLen);
-        outBaseOff   = baseOff;
-        outCopyBytes = copyLen;
+    // Fast path: if already cached in RAM, never even Map() initUp!
+    bool ok = rdna2_int8::quantizeAllWeightsToArena(nullptr, isStatic, dstArena, dstSize, outBaseOff, outCopyBytes);
+    if (!ok) {
+        uint8_t* ptr = nullptr;
+        if (FAILED(initUp->Map(0, nullptr, (void**)&ptr)) || !ptr) return false;
+        ok = rdna2_int8::quantizeAllWeightsToArena(ptr, isStatic, dstArena, dstSize, outBaseOff, outCopyBytes);
+        D3D12_RANGE writtenNone{0, 0};
+        initUp->Unmap(0, &writtenNone);
     }
-    initUp->Unmap(0, nullptr);
+    QueryPerformanceCounter(&q1);
     double qMs = (g_qpcFreq.QuadPart > 0) ? (1000.0 * double(q1.QuadPart - q0.QuadPart) / double(g_qpcFreq.QuadPart)) : 0.0;
     logMsg("[RDNA-MLFG] Hot-swap quantized RDNA2 INT8-%s arena (%u B) in %.2f ms (ok=%d)\n",
-        isStatic ? "HYBRID" : "DYN", copyLen, qMs, ok ? 1 : 0);
+        isStatic ? "HYBRID" : "DYN", outCopyBytes, qMs, ok ? 1 : 0);
     return ok;
 }
 
@@ -1552,10 +1548,11 @@ ffxReturnCode_t ffxCreateContext(ffxContext* context, ffxApiHeader* desc, const 
         uint8_t* ptr = nullptr;
         HRESULT hr = g_lastInitUpRes->Map(0, nullptr, (void**)&ptr);
         if (SUCCEEDED(hr) && ptr) {
-            const uint8_t* srcFp8 = ptr + INIT_FP8_START;
+            std::vector<uint8_t> fp8Sys(INIT_FP8_LEN);
+            rdna2_int8::copyFromWriteCombined(fp8Sys.data(), ptr + INIT_FP8_START, INIT_FP8_LEN);
             uint16_t* dstFp16 = (uint16_t*)(ptr + ORIG_INIT_SIZE);
             for (uint64_t i = 0; i < INIT_FP8_LEN; i++) {
-                dstFp16[i] = g_fp8Lut[srcFp8[i]];
+                dstFp16[i] = g_fp8Lut[fp8Sys[i]];
             }
             // Zero any trailing padding bytes in FP16 tail (and INT8 arena if starting in NATIVE on RDNA 2)
             const uint64_t zeroStart = ORIG_INIT_SIZE + INIT_FP8_LEN * 2ULL;
@@ -1840,6 +1837,7 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID) {
         g_selfMod = hinst;
         DisableThreadLibraryCalls(hinst);
     } else if (reason == DLL_PROCESS_DETACH) {
+        mfg::flushPendingIniSave(true);
         mfg::flushSessionBenchmark("dll-detach");
         if (g_cfgEnablePacingStats) flushPacingReport("detach", true);
         shutdownWinmmHighResTimer();

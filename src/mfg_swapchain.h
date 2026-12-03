@@ -95,8 +95,14 @@ struct EngineState {
     std::mutex mtx;
     std::mutex dispatchMtx;
     std::mutex queueMtx;
+    std::mutex iniSaveMtx;
     LogFn log = nullptr;
     std::string iniPath;
+    std::atomic<bool> iniDirtyAtomic{false};
+    bool              iniDirty = false;
+    uint64_t          iniDirtyAtTick = 0;
+    OverlaySettings   pendingIniCfg{};
+    int               pendingIniMult = 2;
 
     // Runtime user-configurable multiplier: 2 (passthrough), 3..6 (3x..6x MFG)
     std::atomic<int> multiplier{2};
@@ -150,6 +156,10 @@ struct EngineState {
         ID3D12Resource* cbBuf = nullptr; // 4096 B upload buffer: +0 = 75% CB, +2048 = 50% CB
         ScaleSlot slot75{};
         ScaleSlot slot50{};
+        static constexpr uint32_t PSO_HASH_CAP = 512u; // power-of-2, <=37% load factor (~8 KB L1d-resident)
+        struct PsoHashSlot { ID3D12PipelineState* key; int passId; };
+        PsoHashSlot psoHash[PSO_HASH_CAP] = {};
+        bool        psoHashReady = false;
         std::vector<std::pair<ID3D12PipelineState*, int>> psoPassMap;
     };
     struct HotSwapState {
@@ -1018,17 +1028,23 @@ static void onSlowPathFgDispatched() {
     g_mfg.presentQueueFifo.push_back({false, 2, -1, 0});
 }
 
-static void saveSettingsToIni(const OverlaySettings& cfg, int activeMult, bool multChanged) {
-    g_mfg.vrrNextProxyQpc = 0;
-    g_mfg.haveRealTarget = false;
-    g_mfg.vrrMode = cfg.vrrMode;
-    g_mfg.atomicSelectedMode.store(cfg.selectedMode, std::memory_order_release);
-    if (multChanged) {
-        g_mfg.lastRealFramePresentQpc.store(0, std::memory_order_release);
-        g_mfg.requestPacerReset.store(1, std::memory_order_release);
-        g_mfg.diagPresentLogsLeft.store(16, std::memory_order_release);
-    }
+static void flushPendingIniSave(bool force = false) {
     if (g_mfg.iniPath.empty()) return;
+    if (!force && !g_mfg.iniDirtyAtomic.load(std::memory_order_relaxed)) return;
+    OverlaySettings cfg{};
+    int activeMult = 2;
+    {
+        std::lock_guard<std::mutex> ilk(g_mfg.iniSaveMtx);
+        if (!g_mfg.iniDirty) {
+            g_mfg.iniDirtyAtomic.store(false, std::memory_order_relaxed);
+            return;
+        }
+        if (!force && (GetTickCount64() - g_mfg.iniDirtyAtTick) < 350ULL) return;
+        cfg = g_mfg.pendingIniCfg;
+        activeMult = g_mfg.pendingIniMult;
+        g_mfg.iniDirty = false;
+        g_mfg.iniDirtyAtomic.store(false, std::memory_order_release);
+    }
     char buf[32];
     if (cfg.selectedMode == MODE_DFG) {
         WritePrivateProfileStringA("Settings", "FrameGenMode", "DFG", g_mfg.iniPath.c_str());
@@ -1053,9 +1069,34 @@ static void saveSettingsToIni(const OverlaySettings& cfg, int activeMult, bool m
         int saveSc = (clampedI8 == 3 && (cfg.neuralScale == 50 || cfg.neuralScale == 75)) ? cfg.neuralScale : 0;
         snprintf(buf, sizeof(buf), "%d", saveSc);
         WritePrivateProfileStringA("Settings", "NeuralScale", buf, g_mfg.iniPath.c_str());
+    }
+}
+
+static void saveSettingsToIni(const OverlaySettings& cfg, int activeMult, bool multChanged) {
+    g_mfg.vrrNextProxyQpc = 0;
+    g_mfg.haveRealTarget = false;
+    g_mfg.vrrMode = cfg.vrrMode;
+    g_mfg.atomicSelectedMode.store(cfg.selectedMode, std::memory_order_release);
+    if (multChanged) {
+        g_mfg.lastRealFramePresentQpc.store(0, std::memory_order_release);
+        g_mfg.requestPacerReset.store(1, std::memory_order_release);
+        g_mfg.diagPresentLogsLeft.store(16, std::memory_order_release);
+    }
+    const int archGen = g_mfg.backendArchGen.load(std::memory_order_relaxed);
+    if (archGen == 2 || archGen == 28 || archGen == 29 || archGen == 30) {
+        int clampedI8 = std::clamp(cfg.rdna2Int8, 0, 3);
+        int saveSc = (clampedI8 == 3 && (cfg.neuralScale == 50 || cfg.neuralScale == 75)) ? cfg.neuralScale : 0;
         g_mfg.desiredRdna2Profile.store(clampedI8, std::memory_order_release);
         g_mfg.desiredNeuralScale.store(saveSc, std::memory_order_release);
         g_mfg.hotSwapPending.store(true, std::memory_order_release);
+    }
+    if (!g_mfg.iniPath.empty()) {
+        std::lock_guard<std::mutex> ilk(g_mfg.iniSaveMtx);
+        g_mfg.pendingIniCfg = cfg;
+        g_mfg.pendingIniMult = activeMult;
+        g_mfg.iniDirty = true;
+        g_mfg.iniDirtyAtTick = GetTickCount64();
+        g_mfg.iniDirtyAtomic.store(true, std::memory_order_release);
     }
 
     if (g_mfg.log) {
@@ -1203,6 +1244,8 @@ static void releaseContextPsos(EngineState::ContextPsos& cp) {
     cp.scale.ready = false;
     cp.scale.active = false;
     cp.scale.scalePct = 100;
+    memset(cp.scale.psoHash, 0, sizeof(cp.scale.psoHash));
+    cp.scale.psoHashReady = false;
     cp.scale.psoPassMap.clear();
 
     auto& hs = cp.hotSwap;
@@ -1463,11 +1506,23 @@ static void registerMlfgPassPso(int passId, ID3D12PipelineState* pso) {
     g_mfg.pendingCreatePsos.scale.psoPassMap.push_back({pso, passId});
 }
 
-static int findMlfgPassId(const EngineState::NeuralScaleState& sc, ID3D12PipelineState* pso) {
-    if (!pso || sc.psoPassMap.empty()) return -1;
-    auto it = std::lower_bound(sc.psoPassMap.begin(), sc.psoPassMap.end(), pso,
-        [](const std::pair<ID3D12PipelineState*, int>& a, ID3D12PipelineState* b) { return a.first < b; });
-    return (it != sc.psoPassMap.end() && it->first == pso) ? it->second : -1;
+static inline uint32_t hashPsoPtr(ID3D12PipelineState* pso) {
+    uint64_t v = (uint64_t)(uintptr_t)pso;
+    v ^= (v >> 16);
+    v *= 0x9E3779B97F4A7C15ULL;
+    return (uint32_t)(v >> 55) & (EngineState::NeuralScaleState::PSO_HASH_CAP - 1u);
+}
+
+static inline int findMlfgPassId(const EngineState::NeuralScaleState& sc, ID3D12PipelineState* pso) {
+    if (!pso || !sc.psoHashReady) return -1;
+    uint32_t idx = hashPsoPtr(pso);
+    constexpr uint32_t kMask = EngineState::NeuralScaleState::PSO_HASH_CAP - 1u;
+    for (uint32_t step = 0; step < EngineState::NeuralScaleState::PSO_HASH_CAP; ++step) {
+        const auto& sl = sc.psoHash[(idx + step) & kMask];
+        if (!sl.key) return -1;
+        if (sl.key == pso) return sl.passId;
+    }
+    return -1;
 }
 
 static void beginCreateContextPsos() {
@@ -1477,10 +1532,26 @@ static void beginCreateContextPsos() {
 static void commitCreateContextPsos(void* ctx) {
     std::unique_ptr<EngineState::ContextPsos> oldToRelease;
     if (ctx && g_mfg.pendingCreatePsos.hasAny()) {
-        if (!g_mfg.pendingCreatePsos.scale.psoPassMap.empty()) {
-            auto& pm = g_mfg.pendingCreatePsos.scale.psoPassMap;
-            std::sort(pm.begin(), pm.end(),
-                [](const auto& a, const auto& b) { return a.first < b.first; });
+        auto& sc = g_mfg.pendingCreatePsos.scale;
+        memset(sc.psoHash, 0, sizeof(sc.psoHash));
+        sc.psoHashReady = false;
+        if (!sc.psoPassMap.empty()) {
+            constexpr uint32_t kMask = EngineState::NeuralScaleState::PSO_HASH_CAP - 1u;
+            for (const auto& kv : sc.psoPassMap) {
+                if (!kv.first) continue;
+                uint32_t idx = hashPsoPtr(kv.first);
+                for (uint32_t step = 0; step < EngineState::NeuralScaleState::PSO_HASH_CAP; ++step) {
+                    auto& sl = sc.psoHash[(idx + step) & kMask];
+                    if (!sl.key || sl.key == kv.first) {
+                        sl.key = kv.first;
+                        sl.passId = kv.second;
+                        break;
+                    }
+                }
+            }
+            sc.psoHashReady = true;
+            sc.psoPassMap.clear();
+            sc.psoPassMap.shrink_to_fit();
         }
         auto up = std::make_unique<EngineState::ContextPsos>(std::move(g_mfg.pendingCreatePsos));
         g_mfg.pendingCreatePsos = {};
@@ -1523,6 +1594,7 @@ static void beginDestroyContext(void* ctx) {
     if (isSc) {
         // Wait until any in-flight handleRealPresent / handleProxyPresent has cleanly exited!
         waitForActivePresentsZero(500);
+        flushPendingIniSave(true);
         g_mfg.tele.flushSessionReport("swapchain-destroy");
         std::lock_guard<std::mutex> lk(g_mfg.mtx);
         if (g_mfg.log) {
@@ -1919,9 +1991,10 @@ static void STDMETHODCALLTYPE hook_MfgSetPSO(ID3D12GraphicsCommandList* cl, ID3D
             g_mfg.curClPassId = -1;
         }
     }
-    auto psoFn = g_mfg.origSetPSO.load(std::memory_order_acquire);
-    const int ovCnt = g_mfg.clVtOverrideCount.load(std::memory_order_acquire);
+    auto psoFn = g_mfg.origSetPSO.load(std::memory_order_relaxed);
+    const int ovCnt = g_mfg.clVtOverrideCount.load(std::memory_order_relaxed);
     if (ovCnt > 0) {
+        std::atomic_thread_fence(std::memory_order_acquire);
         void** vt = *(void***)cl;
         for (int i = 0; i < ovCnt; ++i) {
             if (g_mfg.clVtOverrides[i].vt == vt) {
@@ -1947,9 +2020,10 @@ static void STDMETHODCALLTYPE hook_MfgSetCBV(ID3D12GraphicsCommandList* cl, UINT
             }
         }
     }
-    auto cbvFn = g_mfg.origSetCBV.load(std::memory_order_acquire);
-    const int ovCnt = g_mfg.clVtOverrideCount.load(std::memory_order_acquire);
+    auto cbvFn = g_mfg.origSetCBV.load(std::memory_order_relaxed);
+    const int ovCnt = g_mfg.clVtOverrideCount.load(std::memory_order_relaxed);
     if (ovCnt > 0) {
+        std::atomic_thread_fence(std::memory_order_acquire);
         void** vt = *(void***)cl;
         for (int i = 0; i < ovCnt; ++i) {
             if (g_mfg.clVtOverrides[i].vt == vt) {
@@ -1962,15 +2036,16 @@ static void STDMETHODCALLTYPE hook_MfgSetCBV(ID3D12GraphicsCommandList* cl, UINT
 }
 
 static void STDMETHODCALLTYPE hook_MfgDispatch(ID3D12GraphicsCommandList* cl, UINT gx, UINT gy, UINT gz) {
-    auto dispFn = g_mfg.origDispatch.load(std::memory_order_acquire);
-    auto psoFn  = g_mfg.origSetPSO.load(std::memory_order_acquire);
-    const int ovCnt = g_mfg.clVtOverrideCount.load(std::memory_order_acquire);
+    auto dispFn = g_mfg.origDispatch.load(std::memory_order_relaxed);
+    const int ovCnt = g_mfg.clVtOverrideCount.load(std::memory_order_relaxed);
+    int matchedOv = -1;
     if (ovCnt > 0) {
+        std::atomic_thread_fence(std::memory_order_acquire);
         void** vt = *(void***)cl;
         for (int i = 0; i < ovCnt; ++i) {
             if (g_mfg.clVtOverrides[i].vt == vt) {
                 dispFn = g_mfg.clVtOverrides[i].origDispatch.load(std::memory_order_acquire);
-                psoFn  = g_mfg.clVtOverrides[i].origSetPSO.load(std::memory_order_acquire);
+                matchedOv = i;
                 break;
             }
         }
@@ -1982,6 +2057,9 @@ static void STDMETHODCALLTYPE hook_MfgDispatch(ID3D12GraphicsCommandList* cl, UI
         if (cp && cp->set4k.psoStock190 && g_mfg.curClPso == cp->set4k.psoStock190)      ps = &cp->set4k;
         else if (cp && cp->set8k.psoStock190 && g_mfg.curClPso == cp->set8k.psoStock190) ps = &cp->set8k;
         if (ps && g_mfg.curDispatchOut && g_mfg.curDispatchMult >= 3) {
+            auto psoFn = (matchedOv >= 0)
+                ? g_mfg.clVtOverrides[matchedOv].origSetPSO.load(std::memory_order_acquire)
+                : g_mfg.origSetPSO.load(std::memory_order_relaxed);
             // Reverse chronological dispatch: write LATER sub-frames into extraRing, and leave the FIRST sub-frame
             // (3x: t33, 4x: t25, 5x: t20, 6x: t17) directly in AMD's outTex so AMD blits it straight into bb0!
             // Eliminates savedLastTex + 2 full-frame 3D-queue CopyResource passes + 4 barriers EVERY frame!
@@ -2021,6 +2099,11 @@ static void STDMETHODCALLTYPE hook_MfgDispatch(ID3D12GraphicsCommandList* cl, UI
                 g_mfg.dispatchedExtra = true;
                 return;
             }
+        }
+        // Skip 3 guaranteed no-op odd passes (179, 181, 183) on RDNA 2 BALANCED/FAST (activeShaderSet == 2)
+        if (cp && cp->hotSwap.activeShaderSet == 2 &&
+            (g_mfg.curClPassId == 179 || g_mfg.curClPassId == 181 || g_mfg.curClPassId == 183)) {
+            return;
         }
         // Scaled neural pyramid (FAST): shrink pass0..pass189 dispatch grid; leave pass190 at 100% full display res!
         const auto* sl = cp ? activeScaleSlot(cp->scale) : nullptr;
@@ -2215,6 +2298,8 @@ static HRESULT handleProxyPresent(
         g_mfg.dfgBlockedDownMult = 0;
         g_mfg.dfgProbeFailUtil = 0.0;
         saveSettingsToIni(cfg, curMult, multChanged);
+    } else if (g_mfg.iniDirtyAtomic.load(std::memory_order_relaxed)) {
+        flushPendingIniSave(false);
     }
     if (toggleBench) {
         bool nowRec = g_mfg.tele.toggleManualBenchmark();

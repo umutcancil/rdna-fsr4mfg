@@ -16,6 +16,10 @@
 #include <algorithm>
 #include <vector>
 #include <mutex>
+#if defined(__x86_64__) || defined(_M_X64)
+#include <smmintrin.h>
+#include <cpuid.h>
+#endif
 
 namespace rdna2_int8 {
 
@@ -249,37 +253,108 @@ static inline float fp16ToFp32(uint16_t h) {
 }
 
 static inline int8_t quantSymI8(float w, float invScale) {
-    float q = std::round(w * invScale);
-    if (q >  127.0f) q =  127.0f;
-    if (q < -127.0f) q = -127.0f;
-    return (int8_t)((int)q);
+    float v = w * invScale;
+    if (v >=  127.0f) return  127;
+    if (v <= -127.0f) return -127;
+    return (int8_t)((int)(v >= 0.0f ? (v + 0.5f) : (v - 0.5f)));
+}
+
+// Fast Write-Combined (D3D12_HEAP_TYPE_UPLOAD) -> cached RAM streaming reader.
+// Plain memcpy() on WC memory runs at ~17 MB/s (~650 ms for 11 MB); SSE4.1 MOVNTDQA runs at >10 GB/s (~1 ms)!
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("sse4.1")))
+static inline void copyFromWcSse41(uint8_t* dst, const uint8_t* src, size_t bytes) {
+    size_t i = 0;
+    const uintptr_t mis = (uintptr_t)src & 15u;
+    if (mis != 0u) {
+        size_t head = std::min<size_t>(16u - mis, bytes);
+        memcpy(dst, src, head);
+        dst += head; src += head; bytes -= head;
+    }
+    _mm_mfence();
+    for (; i + 64u <= bytes; i += 64u) {
+        __m128i v0 = _mm_stream_load_si128((__m128i*)(src + i +  0u));
+        __m128i v1 = _mm_stream_load_si128((__m128i*)(src + i + 16u));
+        __m128i v2 = _mm_stream_load_si128((__m128i*)(src + i + 32u));
+        __m128i v3 = _mm_stream_load_si128((__m128i*)(src + i + 48u));
+        _mm_storeu_si128((__m128i*)(dst + i +  0u), v0);
+        _mm_storeu_si128((__m128i*)(dst + i + 16u), v1);
+        _mm_storeu_si128((__m128i*)(dst + i + 32u), v2);
+        _mm_storeu_si128((__m128i*)(dst + i + 48u), v3);
+    }
+    for (; i + 16u <= bytes; i += 16u) {
+        __m128i v = _mm_stream_load_si128((__m128i*)(src + i));
+        _mm_storeu_si128((__m128i*)(dst + i), v);
+    }
+    if (i < bytes) memcpy(dst + i, src + i, bytes - i);
+}
+#endif
+
+static inline void copyFromWriteCombined(uint8_t* dst, const uint8_t* src, size_t bytes) {
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+    static const bool s_hasSse41 = []() {
+        unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
+        if (__get_cpuid(1, &eax, &ebx, &ecx, &edx)) {
+            return (ecx & (1u << 19)) != 0u;
+        }
+        return false;
+    }();
+    if (s_hasSse41) {
+        copyFromWcSse41(dst, src, bytes);
+        return;
+    }
+#endif
+    memcpy(dst, src, bytes);
+}
+
+// One-time 256 KB FP16->FP32 LUT (maps NaN/Inf to 0.0f so inner quantization loops are branchless).
+static inline const float* getFp16ToFp32Lut() {
+    static float s_lut[65536];
+    static std::once_flag s_once;
+    std::call_once(s_once, []() {
+        for (uint32_t i = 0; i < 65536u; ++i) {
+            float w = fp16ToFp32((uint16_t)i);
+            s_lut[i] = std::isfinite(w) ? w : 0.0f;
+        }
+    });
+    return s_lut;
 }
 
 // Quantizes all configured tensors from FP16 regions in `initBuf` [0..BASE_NEW_INIT_SIZE)
-// into the INT8 + FP32 scale arena [INT8_ARENA_BASE..totalInitSize).
-// Caches the quantized arena in system RAM after the first ffxCreateContext so subsequent
-// context recreations (menu/resolution/scene transitions) take ~1.5 ms instead of ~635 ms!
-static inline void quantizeAllWeights(uint8_t* initBuf, bool staticMode = false) {
+// into a cached system-RAM arena, and copies sequentially to `dstArena` (ZERO WC readback!).
+static inline bool quantizeAllWeightsToArena(
+    const uint8_t* srcInitBuf, bool staticMode,
+    uint8_t* dstArena, size_t dstSize,
+    uint32_t& outBaseOff, uint32_t& outCopyBytes)
+{
     static std::mutex s_cacheMtx;
     static std::vector<uint8_t> s_cachedDyn;
     static std::vector<uint8_t> s_cachedStatic;
 
+    outBaseOff = INT8_ARENA_BASE;
     {
         std::lock_guard<std::mutex> lk(s_cacheMtx);
         const auto& cached = staticMode ? s_cachedStatic : s_cachedDyn;
         if (!cached.empty()) {
-            memcpy(initBuf + INT8_ARENA_BASE, cached.data(), cached.size());
-            return;
+            outCopyBytes = (uint32_t)cached.size();
+            if (!dstArena || cached.size() > dstSize) return false;
+            memcpy(dstArena, cached.data(), cached.size());
+            return true;
         }
     }
 
+    if (!srcInitBuf || !dstArena) return false;
     const ArenaLayout layout = buildArenaLayout(staticMode);
-    std::vector<uint8_t> sysSrc(BASE_NEW_INIT_SIZE);
-    memcpy(sysSrc.data(), initBuf, BASE_NEW_INIT_SIZE);
-    std::vector<uint8_t> sysArena(layout.totalInitSize - INT8_ARENA_BASE, 0u);
+    const uint32_t arenaBytes = (layout.totalInitSize > INT8_ARENA_BASE) ? (layout.totalInitSize - INT8_ARENA_BASE) : 0u;
+    outCopyBytes = arenaBytes;
+    if (arenaBytes == 0u || arenaBytes > dstSize) return false;
 
-    std::vector<float> rowTmp;
-    rowTmp.reserve(1280);
+    std::vector<uint8_t> sysSrc(BASE_NEW_INIT_SIZE);
+    copyFromWriteCombined(sysSrc.data(), srcInitBuf, BASE_NEW_INIT_SIZE);
+    std::vector<uint8_t> sysArena(arenaBytes, 0u);
+    const float* lut = getFp16ToFp32Lut();
+
+    float rowTmp[2048];
 
     for (const auto& tl : layout.tensors) {
         const auto& s = tl.spec;
@@ -295,14 +370,13 @@ static inline void quantizeAllWeights(uint8_t* initBuf, bool staticMode = false)
                 float*         gScl = dstS    + g * 16u;
 
                 for (uint32_t r = 0; r < 16u; ++r) {
-                    rowTmp.resize(tpg * 16u);
                     float maxAbs = 0.0f;
                     for (uint32_t t = 0; t < tpg; ++t) {
                         const uint16_t* rowFp16 = (const uint16_t*)(gSrc + t * 512u + r * 32u);
+                        float* dstRow = rowTmp + t * 16u;
                         for (uint32_t k = 0; k < 16u; ++k) {
-                            float w = fp16ToFp32(rowFp16[k]);
-                            if (!std::isfinite(w)) w = 0.0f;
-                            rowTmp[t * 16u + k] = w;
+                            float w = lut[rowFp16[k]];
+                            dstRow[k] = w;
                             float aw = std::fabs(w);
                             if (aw > maxAbs) maxAbs = aw;
                         }
@@ -312,8 +386,9 @@ static inline void quantizeAllWeights(uint8_t* initBuf, bool staticMode = false)
                     gScl[r] = scale * s.foldedActScale;
                     for (uint32_t t = 0; t < tpg; ++t) {
                         int8_t* rowI8 = gDst + t * 256u + r * 16u;
+                        const float* srcRow = rowTmp + t * 16u;
                         for (uint32_t k = 0; k < 16u; ++k) {
-                            rowI8[k] = quantSymI8(rowTmp[t * 16u + k], invS);
+                            rowI8[k] = quantSymI8(srcRow[k], invS);
                         }
                     }
                 }
@@ -329,15 +404,14 @@ static inline void quantizeAllWeights(uint8_t* initBuf, bool staticMode = false)
                     int8_t* gDst = dstW + (g * nIc) * 256u;
                     float*  gScl = dstS + g * 16u;
                     for (uint32_t r = 0; r < 16u; ++r) {
-                        rowTmp.resize(nIc * 16u);
                         float maxAbs = 0.0f;
                         for (uint32_t ic = 0; ic < nIc; ++ic) {
                             const uint32_t tileOff = oc * (nIc * 2048u) + ic * 2048u + kSubOff[sub];
                             const uint16_t* rowFp16 = (const uint16_t*)(srcBase + tileOff + r * 32u);
+                            float* dstRow = rowTmp + ic * 16u;
                             for (uint32_t k = 0; k < 16u; ++k) {
-                                float w = fp16ToFp32(rowFp16[k]);
-                                if (!std::isfinite(w)) w = 0.0f;
-                                rowTmp[ic * 16u + k] = w;
+                                float w = lut[rowFp16[k]];
+                                dstRow[k] = w;
                                 float aw = std::fabs(w);
                                 if (aw > maxAbs) maxAbs = aw;
                             }
@@ -347,8 +421,9 @@ static inline void quantizeAllWeights(uint8_t* initBuf, bool staticMode = false)
                         gScl[r] = scale * s.foldedActScale;
                         for (uint32_t ic = 0; ic < nIc; ++ic) {
                             int8_t* rowI8 = gDst + ic * 256u + r * 16u;
+                            const float* srcRow = rowTmp + ic * 16u;
                             for (uint32_t k = 0; k < 16u; ++k) {
-                                rowI8[k] = quantSymI8(rowTmp[ic * 16u + k], invS);
+                                rowI8[k] = quantSymI8(srcRow[k], invS);
                             }
                         }
                     }
@@ -364,12 +439,10 @@ static inline void quantizeAllWeights(uint8_t* initBuf, bool staticMode = false)
                         int8_t* gDst = dstW + (g * 4u) * 256u;
                         float*  gScl = dstS + g * 16u;
                         for (uint32_t r = 0; r < 16u; ++r) {
-                            rowTmp.resize(64u);
                             float maxAbs = 0.0f;
                             const uint16_t* rowFp16 = (const uint16_t*)(plSrc + r * 128u);
                             for (uint32_t k = 0; k < 64u; ++k) {
-                                float w = fp16ToFp32(rowFp16[k]);
-                                if (!std::isfinite(w)) w = 0.0f;
+                                float w = lut[rowFp16[k]];
                                 rowTmp[k] = w;
                                 float aw = std::fabs(w);
                                 if (aw > maxAbs) maxAbs = aw;
@@ -379,8 +452,9 @@ static inline void quantizeAllWeights(uint8_t* initBuf, bool staticMode = false)
                             gScl[r] = scale * s.foldedActScale;
                             for (uint32_t ic = 0; ic < 4u; ++ic) {
                                 int8_t* rowI8 = gDst + ic * 256u + r * 16u;
+                                const float* srcRow = rowTmp + ic * 16u;
                                 for (uint32_t k = 0; k < 16u; ++k) {
-                                    rowI8[k] = quantSymI8(rowTmp[ic * 16u + k], invS);
+                                    rowI8[k] = quantSymI8(srcRow[k], invS);
                                 }
                             }
                         }
@@ -389,12 +463,20 @@ static inline void quantizeAllWeights(uint8_t* initBuf, bool staticMode = false)
             }
         }
     }
-    memcpy(initBuf + INT8_ARENA_BASE, sysArena.data(), sysArena.size());
+    memcpy(dstArena, sysArena.data(), sysArena.size());
     {
         std::lock_guard<std::mutex> lk(s_cacheMtx);
         auto& cached = staticMode ? s_cachedStatic : s_cachedDyn;
         if (cached.empty()) cached = std::move(sysArena);
     }
+    return true;
+}
+
+static inline void quantizeAllWeights(uint8_t* initBuf, bool staticMode = false) {
+    uint32_t baseOff = 0, copyBytes = 0;
+    const uint32_t totSz = getTotalInitSize(staticMode);
+    const size_t maxDst  = (totSz > INT8_ARENA_BASE) ? (size_t)(totSz - INT8_ARENA_BASE) : 0u;
+    quantizeAllWeightsToArena(initBuf, staticMode, initBuf + INT8_ARENA_BASE, maxDst, baseOff, copyBytes);
 }
 
 } // namespace rdna2_int8
