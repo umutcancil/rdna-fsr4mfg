@@ -117,11 +117,11 @@ Only configurations backed by evidence in this repository and its benchmark/veri
 
 | GPU Generation | Card | Game / Suite | Version | Status |
 | :--- | :--- | :--- | :--- | :--- |
-| RDNA 3 | AMD Radeon RX 7800 XT | Cyberpunk 2077 (1440p), Crimson Desert (1440p, `2×–6×` + `DFG`) & DX12 Verification Suite | v1.0.0–v1.5.5 | Tested |
+| RDNA 3 | AMD Radeon RX 7800 XT | Cyberpunk 2077 (1440p), Crimson Desert (1440p, `2×–6×` + `DFG`), Resident Evil Requiem (1440p HDR10 PQ, `2×–6×` + `DFG` & `ForceRDNA2=1`) & DX12 Verification Suite | v1.0.0–v1.5.5.3 | Tested |
 | RDNA 3 / 3.5 | Other RX 7000 GPUs & 780M / 890M / 8060S APUs | — | — | Untested (`TODO` — reports welcome) |
 | RDNA 2 | AMD Radeon RX 6800 | Cyberpunk 2077 (1440p, `NATIVE / QUALITY / BALANCED / FAST 75% / FAST 50%`, `2×–6×` & `DFG AUTO` @ 240 Hz) | v1.5.2–v1.5.5 | Tested (`FAST 75%` `3.30 ms` · `FAST 50%` `2.81 ms` verified on real hardware) |
 | RDNA 2 | AMD Radeon RX 6700 XT | Cyberpunk 2077 | v1.5.3 | Tested |
-| RDNA 4 | RX 9060 / 9070 / 9070 XT | Native FP8 + MFG-Only hook path | v1.4.8–v1.5.5.2 | Tested on RX 9070 XT (works, no logs yet — [submit RDNA 4 log](.github/ISSUE_TEMPLATE/rdna4_test_report.yml)) |
+| RDNA 4 | RX 9060 / 9070 / 9070 XT | Native FP8 + MFG-Only hook path | v1.4.8–v1.5.5.3 | Tested on RX 9070 XT (works, no logs yet — [submit RDNA 4 log](.github/ISSUE_TEMPLATE/rdna4_test_report.yml)) |
 
 - **VRR-Capped Jitter (`RX 7800 XT`):** `0.03 ms` measured sub-frame jitter in `4×` (`57.9 Base → 231.6 Out FPS` @ 240 Hz).
 - **Uncapped Throughput (`RX 7800 XT`, `VRR: OFF`):** `92.14` avg base FPS reaching `277–325 FPS` in `3×` and `335–412.6 FPS` in `4×` (up to `722.5 FPS` in menus).
@@ -133,11 +133,12 @@ Only configurations backed by evidence in this repository and its benchmark/veri
 | :--- | :--- | :--- | :--- | :--- |
 | Cyberpunk 2077 | DX12 (`WRAP_DX12`) | RX 7800 XT, RX 6800, RX 6700 XT (`v1.5.3`) | DFG / 2×–6× | Primary test title at 1440p; `Home` overlay, Anti-Lag 2 (`0x0C`) and VRR cap verified |
 | Crimson Desert | DX12 (`Modular FG`) | RX 7800 XT | DFG / 2×–6× | 1440p FSR Quality (`Async=OFF`, `HUDLess=YES`, `Anti-Lag 2`), `fifo=2` verified across `2×–6×` |
+| Resident Evil Requiem | DX12 (`Modular FG`, auto-upgraded to FSR 4.0.2) | RX 7800 XT (RDNA 3 & `ForceRDNA2=1`) | DFG / 2×–6× | RE Engine, 1440p HDR10 PQ, FSR Quality `67%`, `HUDLess=YES`, `Async=OFF`; up to `381.2 FPS` @ `6×` (`0.10 ms` jitter) on RDNA 3 and `229.2 FPS` @ `4×` / `278.2 FPS` @ `5×` in RDNA 2 `FAST 75%` final boss fight |
 | *Game Name (Template)* | DX12 (`Modular` / `Monolithic`) | `TODO` | `TODO` | Add via PR or [Bug Report](.github/ISSUE_TEMPLATE/bug_report.yml) |
 
 ### Known Issues
 
-- **RDNA 4 Unverified on Silicon:** RDNA 4 Native FP8 + MFG-Only detection and `pass190` hooking have not yet been tested on physical RX 9000 hardware.
+- **RDNA 4 Formal Telemetry Pending:** Confirmed working on RX 9070 XT, but formal `COLLECT LOG` / benchmark reports from physical RX 9000 hardware are still pending.
 - **Resolutions Above 4K (`>3840×2160`):** RDNA 3/3.5 and RDNA 2 shadow islands cover up to 4K; when `AllowAbove4K=0` (default), higher resolutions fall back cleanly for safety.
 - **Anti-Lag 2 Input Latency Numbers:** Hardware click-to-photon measurements (`Anti-Lag 2 ON vs. OFF`) are `TODO` in [docs/BENCHMARKS.md](docs/BENCHMARKS.md#7-input-latency-hardware-measurement-template--anti-lag-2-on-vs-off).
 - *Report Template:* Use **Home -> COLLECT LOG [ENTER]** in-game and attach the generated `mlfg_log_*.txt` via `.github/ISSUE_TEMPLATE/`.

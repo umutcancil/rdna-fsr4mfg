@@ -68,6 +68,29 @@
 
 *Session stress test: **110+ live hot-swaps** (`5.7 / 6.3 ms` first warm PSO compile, `0.0 ms` all subsequent switches), `97,463` total presents, `18,314` MFG bursts, `21,838` Anti-Lag 2 tags, `0` errors, flat `5570–5572 MB` VRAM (`0 MB` drift), `3× = 229.1 FPS` (`0.20 ms` jitter), `4× = 249.8 FPS` (`0.16 ms` jitter).*
 
+## Tested Games & Live *Resident Evil Requiem* Verification (`__TAG__`)
+
+### Verified Compatible Games
+| Game | Engine | API / FSR Layout | Tested GPU | Working Modes |
+| :--- | :--- | :--- | :--- | :---: |
+| **Cyberpunk 2077** | REDengine 4 | DX12 (`WRAP_DX12`) | RX 7800 XT, RX 6800, RX 6700 XT | `DFG / 2×–6×` |
+| **Crimson Desert** | BlackSpace Engine | DX12 (`Modular FG`) | RX 7800 XT | `DFG / 2×–6×` |
+| **Resident Evil Requiem** (`re9.exe`) | RE Engine | DX12 (`Modular FG`, auto-upgraded to FSR 4.0.2) | RX 7800 XT (RDNA 3 & `ForceRDNA2=1`) | `DFG / 2×–6×` |
+
+### *Resident Evil Requiem* (`2560×1440 @ 240 Hz`, HDR10 PQ, FSR Quality `67%`, `HUDLess=YES`, `Async=OFF`)
+- **RDNA 3 `NATIVE` (`82,888` real presents, `17,036` MFG bursts, `0` errors):**
+  - `FG=OFF`: `120.8 Base / 121.8 Out` (`0.98 ms` jitter)
+  - `2×`: **`143.1 FPS`** (`71.4` base, `92.9` 1% Low, `0.17 ms` jitter, `1.41 ms` MLFG GPU)
+  - `3×` (`126.0 s`): **`215.5 FPS`** (`71.9` base, `170.1` 1% Low, `139.0` 0.1% Low, `0.14 ms` jitter, `1.61 ms` MLFG GPU)
+  - `4×`: **`264.7 FPS`** (`66.1` base, `215.9` 1% Low, `0.10 ms` jitter, `1.89 ms` MLFG GPU)
+  - `5×` (`67.7 s`): **`336.3 FPS`** (`67.3` base, `232.6` 1% Low, `209.3` 0.1% Low, `0.10 ms` jitter, `2.04 ms` MLFG GPU)
+  - `6×` (`28.1 s`): **`381.2 FPS`** (`63.6` base, `293.8` 1% Low, `210.1` 0.1% Low, `0.10 ms` jitter, `2.29 ms` MLFG GPU)
+  - `DFG AUTO` @ 240 Hz: **`217.7 FPS`** (`0.13 ms` jitter, `1.85 ms` MLFG GPU)
+- **RDNA 2 Path (`ForceRDNA2=1`, Final Boss Fight, `v1.5.5.2` `'R2S2'` Packs & Default `FAST 75%`, `0` errors):**
+  - `4×` (`184.0 s` continuous boss fight): **`229.2 FPS`** (`57.3` base, `186.8` 1% Low, `0.14 ms` jitter, `2.18 ms` avg MLFG GPU; `FAST 75%` bursts **`1.90–2.18 ms`**, `242–248 FPS`)
+  - `5×`: **`278.2 FPS`** (`55.7` base, `210.4` 1% Low, `0.15 ms` jitter, `2.66 ms` MLFG GPU)
+  - Live 4-profile hot-swap during `4×` boss fight (`0.0 ms` subsequent switches): **`NATIVE` `2.81–2.84 ms` → `QUALITY` (`47/78` DP4A) `2.57–2.66 ms` → `BALANCED` (`'R2S2'`) `2.48 ms` → `FAST 75%` `1.90–2.18 ms`**.
+
 ## PSNR & Sustained GPU Timing Verification (RX 7800 XT, `2560×1440`, `__TAG__`)
 
 ### A) 4-Scene OOD OutRGB PSNR vs RDNA 3 HW-WMMA Reference (`ood_psnr.exe`)
