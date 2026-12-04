@@ -38,7 +38,7 @@ struct OverlaySettings {
     int  vrrManualHz  = 144;      // manual monitor Hz (30..600)
     bool dfgAuto      = true;     // true = fill VRR cap with 0.00ms jitter, false = manual target FPS
     int  dfgTargetFps = 180;      // manual DFG target output FPS (40..600)
-    int  rdna2Int8    = 0;        // RDNA 2 profile: 0=NATIVE (FP16), 1=QUALITY (INT8 DYN), 2=BALANCED (INT8 HYB), 3=FAST (SCALED INT8)
+    int  rdna2Int8    = 3;        // RDNA 2 profile: 0=NATIVE (FP16), 1=QUALITY (INT8 DYN), 2=BALANCED (INT8 HYB), 3=FAST (SCALED INT8, default)
     int  neuralScale  = 0;        // FAST neural scale: 0=Auto (75% <=1440p, 50% 4K), 75=75%, 50=50%
 };
 

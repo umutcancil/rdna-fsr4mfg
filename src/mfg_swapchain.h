@@ -109,9 +109,9 @@ struct EngineState {
     // Runtime user-configurable multiplier: 2 (passthrough), 3..6 (3x..6x MFG)
     std::atomic<int> multiplier{2};
     std::atomic<int> backendArchGen{0}; // 0=uninitialized, 2=RDNA2-NATIVE, 28=RDNA2-QUALITY(DYN), 29=RDNA2-BALANCED(HYB), 30=RDNA2-FAST(SCALED), 3=RDNA3, 4=RDNA4
-    std::atomic<int> activeRdna2Int8{0}; // live loaded RDNA2 profile (0=NATIVE, 1=QUALITY, 2=BALANCED, 3=FAST)
+    std::atomic<int> activeRdna2Int8{3}; // live loaded RDNA2 profile (0=NATIVE, 1=QUALITY, 2=BALANCED, 3=FAST)
     std::atomic<int> activeNeuralScalePct{0}; // live loaded neural scale (0=auto/100, 75=75%, 50=50%)
-    std::atomic<int> desiredRdna2Profile{0};  // live hot-swap target profile (0..3)
+    std::atomic<int> desiredRdna2Profile{3};  // live hot-swap target profile (0..3)
     std::atomic<int> desiredNeuralScale{0};   // live hot-swap target FAST scale (0=auto, 75, 50)
     std::atomic<bool> hotSwapPending{false};
     std::atomic<bool> hotSwapPsoOverrideActive{false};

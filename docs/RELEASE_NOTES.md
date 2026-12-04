@@ -1,13 +1,14 @@
-# NoExcuse __TAG__ (`noexcuse-fg`) — Official `NoExcuse` Rebrand, Source-Available License & `v1.5.5.x` Optimization Polish
+# NoExcuse __TAG__ (`noexcuse-fg`) — RDNA 2 `FAST 75%` Default, DP4A Quality/Speed Upgrades & Telemetry Fix
 
 > [!NOTE]
-> **Optimization & Brand Release (`__TAG__`):** First official **`NoExcuse` (`noexcuse-fg`)** release archive (`__ZIPNAME__`) featuring the **`NOEXCUSE`** in-game `[Home]` overlay & installer identity, the **Source-Available (All Rights Reserved)** license (`LICENSE`), updated RDNA 4 hardware status (reported working on **RX 9070 XT**; formal logs pending), **RDNA 2 DP4A INT8 optimization upgrades**, and all `v1.5.5.1` optimizations:
+> **Release (`__TAG__`):** Makes **`FAST 75%`** (`RDNA2Int8=3`, auto `75%` ≤1440p / `50%` at 4K with 100% full-res `pass190` synthesis) the new out-of-the-box default on **RDNA 2** (RDNA 3 and RDNA 4 stay 100% `NATIVE`), fixes `FLT_MAX` `SDR max nits` formatting in benchmark reports (verified live in *Resident Evil Requiem* HDR10 PQ), and includes all `v1.5.5.2` RDNA 2 DP4A INT8 & `v1.5.5.1` optimizations:
 > - **RDNA 2 `QUALITY` DP4A Expansion (`19/78 → 47/78` INT8 passes):** Enabled `Res48/96/192_preq` (2× MAC reduction: `129 dot2add → 65 dot4add`) and `FN48-up` Dynamic INT8 PreQ (`41.23 dB` SDR / `39.85 dB` Night / `39.60 dB` HDR / `19.80 dB` FastM).
 > - **RDNA 2 `BALANCED` Quality Jump (`+5.24 dB` SDR / `+2.37 dB` Night / `+2.28 dB` HDR):** Separated `K_SCALE_FN48_DOWN=48` / `FN48_UP=96`, tightened backbone static scales (`Res48=5`, `Res96=7`, `Planar=6`, `Res128=4`), kept `pass156` FP16, and enabled dynamic `pass50`/`pass88` (`35.28 / 35.57 / 36.12 / 16.79 dB`, also benefiting `FAST 75%` and `FAST 50%`). Bumped `rdna2_int8_static_shaders.bin` pack magic to `'R2S2'`.
 > - **22× Faster First RDNA 2 Live Hot-Swap (`994.5 ms → ~43–45 ms`):** Replaced plain `memcpy` reads from Write-Combined (`UPLOAD`) memory with SSE4.1 `MOVNTDQA` streaming loads (`copyFromWriteCombined`), eliminated the `5.83 MB` WC readback, and added a 256 KB static FP16→FP32 LUT + branchless `quantSymI8()` — dropping INT8 arena quantization from **`~670 ms` → `~32–34 ms`** (`~20×` faster).
 > - **Optimized `pass190` (`2×–6×` on RDNA 2/3/4) & `pass152_scaled`:** Hoisted flow-dimension reciprocals to SGPRs, reduced `sampleMaskWeights` live VGPR pressure (`20 → 5`), added coherent softmax dead-branch texture-fetch skipping (`w[i] <= 1e-4f`), and skipped 3 guaranteed no-op odd dispatches (`pass179/181/183`) on RDNA 2 `BALANCED`/`FAST`.
 > - **Zero-Hitch CPU / UX Hot Paths:** Replaced per-pass `std::lower_bound` (`191×/frame`) with an `O(1)` 512-slot L1d-resident PSO hash table (`~8 KB`), throttled menu-closed hotkey polling to `60 Hz` (`4×–10×` fewer kernel syscalls), relaxed fast-path CL hook atomics, and debounced `.ini` disk writes (`350 ms`, with guaranteed flush on SwapChain destroy & DLL detach) to eliminate rapid-keypress disk hitches.
 > - **HDR 1000-nit Accuracy Verified:** Full DXIL audit of stock AMD `pass0/152/190` vs `pass0_scaled/pass152_scaled/pass190_t50` confirmed 100% identical PQ constants (`0.08 dB` / `0.01 dB` INT8 vs FP16 ceiling) and bit-exact PSNR across all 5 RDNA 2 modes.
+> **Upgrading from `v1.5.5.2`:** **Zero shader rebuild required** — just replace the DLL (or run `install_game.bat`).
 > **Upgrading from `v1.5.5.1` or earlier:** Running **`install_game.bat`** (or `setup_shaders.bat`) automatically refreshes local shader packs to `v1.5.5.2` (~20 s) on RDNA 2/3/3.5; RDNA 4 continues with zero shader packs.
 
 > [!CAUTION]
@@ -31,10 +32,10 @@
 
 ### 2. New 4-Profile RDNA 2 Ladder + `FAST` Scaled-Neural Engine (`75%` & `50%`)
 - **4 Clean Profiles** (`RDNA2Int8=0/1/2/3`):
-  - **`NATIVE` (`0`, Default):** FP16 SW-WMMA (`100%` res, stock AMD `pass0/152/190`).
+  - **`NATIVE` (`0`):** FP16 SW-WMMA (`100%` res, stock AMD `pass0/152/190`).
   - **`QUALITY` (`1`):** Dynamic INT8 DP4A (`100%` res, stock AMD `pass0/152/190`).
   - **`BALANCED` (`2`):** Hybrid Static + Dynamic INT8 (`100%` res, stock AMD `pass0/152/190`).
-  - **`FAST` (`3`, Recommended):** Hybrid INT8 on a **`75%`** (default ≤1440p) or **`50%`** (default 4K) internal neural grid (`pass0..pass189`) feeding **100% full-resolution `pass190` synthesis** with 100% full-resolution game depth & motion vectors (`splat0/splat1`), reusing the `'R2S2'` `rdna2_int8_static_shaders.bin` pack.
+  - **`FAST` (`3`, Default on RDNA 2):** Hybrid INT8 on a **`75%`** (default ≤1440p) or **`50%`** (default 4K) internal neural grid (`pass0..pass189`) feeding **100% full-resolution `pass190` synthesis** with 100% full-resolution game depth & motion vectors (`splat0/splat1`), reusing the `'R2S2'` `rdna2_int8_static_shaders.bin` pack.
 - **Sidecar Scaled I/O PSOs (`psoPass0Scaled` / `psoPass152Scaled` / `psoPass190Scaled`):**
   - Scaled I/O shaders are compiled as sidecar PSOs and swapped in **only** when `75%` or `50%` scale is active.
   - All `100%` profiles (`NATIVE`, `QUALITY`, `BALANCED`) execute **100% unmodified stock AMD `pass0`, `pass152`, and `pass190`**, restoring bit-exact `v1.5.4` SDR/Night/HDR PSNR (`49.32 dB` SDR / `49.74 dB` Night / `48.77 dB` HDR 1000-nit).

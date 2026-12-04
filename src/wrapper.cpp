@@ -250,7 +250,7 @@ static const char* kExpectedOrigSha256 = "E6843252F58B0341A0D80F6A20BC0D840643EE
 // Runtime configuration (loaded from rdna3_mlfg.ini next to DLL, overridable via env vars)
 static bool g_cfgDisableLog       = false;
 static bool g_cfgForceRdna2       = false;
-static int  g_cfgRdna2Int8        = 0; // 0=NATIVE(FP16), 1=QUALITY(INT8-DYN), 2=BALANCED(INT8-HYBRID), 3=FAST(Scaled+INT8)
+static int  g_cfgRdna2Int8        = 3; // 0=NATIVE(FP16), 1=QUALITY(INT8-DYN), 2=BALANCED(INT8-HYBRID), 3=FAST(Scaled+INT8, default on RDNA 2)
 static int  g_cfgNeuralScale      = 0; // 0=auto (75% @ <=1440p / 50% @ 4K for FAST), or explicit 75 / 50 override
 static bool g_cfgForceSync        = false;
 static bool g_cfgAllowAbove4K     = false;
@@ -509,7 +509,7 @@ static void ensureLoaded() {
         g_cfgForceRdna2        = readBoolEnvOrIni("MLFG_FORCE_RDNA2",   iniPath.c_str(), "ForceRDNA2",        false);
         {
             char ibuf[32] = {};
-            g_cfgRdna2Int8 = 0;
+            g_cfgRdna2Int8 = 3;
             if (GetEnvironmentVariableA("MLFG_RDNA2_INT8", ibuf, sizeof(ibuf)) > 0 ||
                 GetPrivateProfileStringA("Settings", "RDNA2Int8", "", ibuf, sizeof(ibuf), iniPath.c_str()) > 0) {
                 if (_stricmp(ibuf, "3") == 0 || _stricmp(ibuf, "fast") == 0 || _stricmp(ibuf, "scaled") == 0) g_cfgRdna2Int8 = 3;
@@ -591,11 +591,11 @@ static void ensureLoaded() {
         }
         char exePath[MAX_PATH] = {};
         GetModuleFileNameA(nullptr, exePath, MAX_PATH);
-        const char* kBanner = "NoExcuse v1.5.5.2 (noexcuse-fg | RDNA-MLFG-MFG-6X)";
+        const char* kBanner = "NoExcuse v1.5.5.3 (noexcuse-fg | RDNA-MLFG-MFG-6X)";
         logMsg("[RDNA-MLFG] %s Initializing (mode=%s self=%s pid=%lu exe=%s dir=%s scratchTarget=%llu B)\n",
             kBanner, g_monolithicMode ? "MONOLITHIC(amd_fidelityfx_dx12)" : "MODULAR(framegeneration)",
             selfFileName.c_str(), (unsigned long)GetCurrentProcessId(), exePath, dir.c_str(), (unsigned long long)NEW_SCRATCH_SIZE);
-        mfg::initEngine(logMsg, iniPath, initOverlayCfg, dir, g_localDir, exePath, "1.5.5.2", g_cfgTelemetry, g_cfgGpuTimestamps);
+        mfg::initEngine(logMsg, iniPath, initOverlayCfg, dir, g_localDir, exePath, "1.5.5.3", g_cfgTelemetry, g_cfgGpuTimestamps);
         mfg::setRdna2HotSwapCallbacks(ensureR2PackBySet, lookupR2ShaderBySet, quantizeR2ArenaCallback);
         logMsg("[RDNA-MLFG] Config: FrameGenMultiplier=%dx AutoVrrCap=%d ForceSyncPacing=%d TargetBaseFps=%d EnablePacingStats=%d DebugPacingLines=%d ForceRDNA2=%d RDNA2Int8=%d NeuralScale=%d AllowAbove4K=%d DisableLog=%d GpuTimestamps=%d Telemetry=%d (ini=%s)\n",
             g_cfgFrameGenMultiplier, (int)g_cfgAutoVrrCap, (int)g_cfgForceSync, g_cfgTargetBaseFps, (int)g_cfgEnablePacingStats, (int)g_cfgDebugPacingLines,

@@ -171,7 +171,7 @@ struct RecentOutSample {
 
 struct GraphicsProfile {
     // System info
-    std::string versionStr = "1.5.5.2";
+    std::string versionStr = "1.5.5.3";
     std::string exeName;
     std::string exePath;
     std::string gameDir;
@@ -407,7 +407,7 @@ public:
 
     void init(
         TeleLogFn logFn, const std::string& dllDir, const std::string& localDir, const std::string& exePath,
-        const char* version = "1.5.5.2", bool enableTele = true, bool enableGpuTs = true,
+        const char* version = "1.5.5.3", bool enableTele = true, bool enableGpuTs = true,
         const std::string& cfgIniPath = "")
     {
         telemetryEnabled.store(enableTele, std::memory_order_release);
@@ -580,8 +580,8 @@ public:
     void onFgDispatchMeta(uint32_t transferFunc, float minLum, float maxLum) {
         std::lock_guard<std::mutex> lk(mtx);
         prof.transferFunc = transferFunc;
-        prof.minLumNits = minLum;
-        prof.maxLumNits = maxLum;
+        prof.minLumNits = (std::isfinite(minLum) && minLum >= 0.0f && minLum <= 100000.0f) ? minLum : 0.0f;
+        prof.maxLumNits = (std::isfinite(maxLum) && maxLum >= 0.0f && maxLum <= 100000.0f) ? maxLum : 0.0f;
     }
 
     void onSwapChainInfo(uint32_t w, uint32_t h, DXGI_FORMAT fmt, UINT bufCount, UINT flags, int monHz, bool isFs) {
