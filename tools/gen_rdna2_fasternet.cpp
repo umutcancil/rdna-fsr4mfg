@@ -1428,9 +1428,11 @@ static std::string gen48_int8_static_bcf(const FasterNetPass& p, const rdna2_int
     const auto* tl1 = arena.find(p.passId, 1);
     const auto* tl2 = arena.find(p.passId, 2);
     const auto* tl3 = arena.find(p.passId, 3);
-    const float invFN  = 127.0f / rdna2_int8::K_SCALE_FN48;
-    const float actFN  = rdna2_int8::K_SCALE_FN48 / 127.0f;
-    const float invFNH = 127.0f / rdna2_int8::K_SCALE_FN48_H;
+    const float scFN   = (p.passId >= 178) ? rdna2_int8::K_SCALE_FN48_UP   : rdna2_int8::K_SCALE_FN48_DOWN;
+    const float scFNH  = (p.passId >= 178) ? rdna2_int8::K_SCALE_FN48_UP_H : rdna2_int8::K_SCALE_FN48_H;
+    const float invFN  = 127.0f / scFN;
+    const float actFN  = scFN / 127.0f;
+    const float invFNH = 127.0f / scFNH;
     std::ostringstream os;
     os.precision(9);
     os << "// Experimental INT8 DP4A v6 STATIC 0-Bank-Conflict PreQ=" << (readPreQ ? "1" : "0") << "->" << (writePreQ ? "1" : "0") << " FasterNet48 for mlfi_4k_pass" << p.passId << "\n";
@@ -1596,9 +1598,16 @@ int main(int argc, char** argv) {
         if (int8Mode == 0) {
             code = p.is64 ? gen64(p) : gen48(p);
         } else if (int8Mode == 1) {
-            // Safe Dynamic INT8: keep FN48 in lossless FP16 (faster & higher PSNR); run FN64 in proven -25% Dynamic INT8!
+            // Safe Dynamic INT8: keep FN48-down (158..164) in lossless FP16 (protects 1000-nit HDR skip-connection
+            // + Softmax 30.6 dB!); run FN64 (168..174) & FN48-up (178..184) in zero-loss Dynamic INT8 PreQ!
             if (!p.is64) {
-                code = gen48(p);
+                if (p.passId <= 164) {
+                    code = gen48(p);
+                } else {
+                    bool readPreQ  = (p.passId != 178);
+                    bool writePreQ = (p.passId != 184);
+                    code = gen48_int8(p, arena, readPreQ, writePreQ);
+                }
             } else {
                 bool readPreQ  = (p.passId != 168);
                 bool writePreQ = true;

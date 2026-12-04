@@ -1,4 +1,4 @@
-// Copyright (c) 2026 versodv. All Rights Reserved.
+﻿// Copyright (c) 2026 versodv. All Rights Reserved.
 // Licensed under the Source-Available (All Rights Reserved) license in LICENSE.
 #pragma once
 // Shared RDNA 2 Experimental INT8 (DP4A / dot4add_i8packed) Weight + Scale Arena Layout.
@@ -36,15 +36,18 @@ static constexpr uint32_t INT8_ARENA_BASE     = 11181568u; // 256-byte aligned r
 // clamping to [-127, +127] ensures safe saturation with zero wraparound on OOD inputs).
 static constexpr float K_SCALE_RES192   =  3.0f;
 static constexpr float K_SCALE_RES128   =  4.0f;
-static constexpr float K_SCALE_RES96    = 16.0f;
-static constexpr float K_SCALE_RES48    = 12.0f;
+static constexpr float K_SCALE_RES96    = 7.0f;
+static constexpr float K_SCALE_RES48    = 5.0f;
 static constexpr float K_SCALE_P154_IN  = 48.0f;
 static constexpr float K_SCALE_P154_OUT = 24.0f;
-static constexpr float K_SCALE_FN48     = 48.0f;
-static constexpr float K_SCALE_FN48_H   = 48.0f;
+static constexpr float K_SCALE_FN48      = 48.0f;
+static constexpr float K_SCALE_FN48_H    = 48.0f;
+static constexpr float K_SCALE_FN48_DOWN = 48.0f;
+static constexpr float K_SCALE_FN48_UP   = 96.0f;
+static constexpr float K_SCALE_FN48_UP_H = 96.0f;
 static constexpr float K_SCALE_FN64     = 48.0f;
 static constexpr float K_SCALE_FN64_H   = 48.0f;
-static constexpr float K_SCALE_PLANAR   =  8.0f;
+static constexpr float K_SCALE_PLANAR   =  6.0f;
 
 static constexpr uint32_t initFp16Off(uint32_t origOff) {
     return FP16_ISLAND_START + 2u * (origOff - FP16_ISLAND_ORIG);
@@ -89,13 +92,15 @@ static inline std::vector<TensorSpec> buildTensorSpecs(bool staticMode = false) 
         {178, 10592384u}, {180, 10604672u}, {182, 10616960u}, {184, 10629248u},
     };
     for (const auto& p : kFn48) {
+        const float fnS  = (p.id >= 178) ? K_SCALE_FN48_UP   : K_SCALE_FN48_DOWN;
+        const float fnSH = (p.id >= 178) ? K_SCALE_FN48_UP_H : K_SCALE_FN48_H;
         if (staticMode) {
-            v.push_back({p.id, 1, KIND_TILED_16x16, initFp16Off(p.w0),          1u, 9u, 1u, sAct(K_SCALE_FN48)});
+            v.push_back({p.id, 1, KIND_TILED_16x16, initFp16Off(p.w0),          1u, 9u, 1u, sAct(fnS)});
         } else {
             v.push_back({p.id, 1, KIND_TILED_16x16, initFp16Off(p.w0),          3u, 3u, 1u, 1.0f});
         }
-        v.push_back({p.id, 2, KIND_TILED_16x16, initFp16Off(p.w0 + 2432u),  6u, 3u, 6u, sAct(K_SCALE_FN48)});
-        v.push_back({p.id, 3, KIND_TILED_16x16, initFp16Off(p.w0 + 7424u),  3u, 6u, 3u, sAct(K_SCALE_FN48_H)});
+        v.push_back({p.id, 2, KIND_TILED_16x16, initFp16Off(p.w0 + 2432u),  6u, 3u, 6u, sAct(fnS)});
+        v.push_back({p.id, 3, KIND_TILED_16x16, initFp16Off(p.w0 + 7424u),  3u, 6u, 3u, sAct(fnSH)});
     }
 
     // 2. FasterNet 64 (5 passes: 168, 170, 172, 174, 176)
@@ -127,7 +132,7 @@ static inline std::vector<TensorSpec> buildTensorSpecs(bool staticMode = false) 
     v.push_back({186, 0, KIND_UPSAMPLE_2x2, initFp16Off(10641536u), 2u * 4u,                          3u,                     2u, 1.0f}); // dynamic in both INT8 profiles (faster & 0% clip!)
 
     // kUpsample2x2 (50, 79, 108)
-    v.push_back({ 50, 0, KIND_UPSAMPLE_2x2, 5745152u,  6u * 4u, 12u, 6u, sAct(K_SCALE_PLANAR)});
+    v.push_back({ 50, 0, KIND_UPSAMPLE_2x2, 5745152u,  6u * 4u, 12u, 6u, 1.0f}); // dynamic in both INT8 profiles
     v.push_back({ 79, 0, KIND_UPSAMPLE_2x2, 8425472u,  4u * 4u,  8u, 4u, sAct(K_SCALE_RES128)});
     v.push_back({108, 0, KIND_UPSAMPLE_2x2, 9921280u,  3u * 4u,  6u, 3u, sAct(K_SCALE_RES96)});
 
@@ -141,7 +146,7 @@ static inline std::vector<TensorSpec> buildTensorSpecs(bool staticMode = false) 
 
     // kPlanar3x3 (59, 88)
     v.push_back({59, 0, KIND_TILED_16x16, 5922048u, staticMode ? 4u : (4u * 4u * 3u), staticMode ? 36u : 3u, 4u, sAct(K_SCALE_PLANAR)});
-    v.push_back({88, 0, KIND_TILED_16x16, 8512128u, staticMode ? 3u : (3u * 3u * 3u), staticMode ? 27u : 3u, 3u, sAct(K_SCALE_PLANAR)});
+    v.push_back({88, 0, KIND_TILED_16x16, 8512128u, 3u * 3u * 3u, 3u, 3u, 1.0f}); // dynamic in both INT8 profiles
 
     // kStride2 (57, 86, 119)
     v.push_back({ 57, 0, KIND_TILED_16x16, 5905408u, staticMode ? 4u : (4u * 2u), staticMode ? 8u : 4u, 4u, sAct(K_SCALE_PLANAR)});
@@ -175,7 +180,7 @@ static inline std::vector<TensorSpec> buildTensorSpecs(bool staticMode = false) 
         v.push_back({p.id, 0, KIND_TILED_16x16, p.w0, staticMode ? 8u : (8u * 8u * 3u), staticMode ? 72u : 3u, 8u, sAct(K_SCALE_RES128)});
     }
 
-    // kRes192 (26..47: 8x 192->192 3x3 ResBlocks — highest arithmetic intensity in entire network!)
+    // kRes192 (26..47: 8x 192->192 3x3 ResBlocks -- highest arithmetic intensity in entire network!)
     static const struct { int id; uint32_t w0; } kR192[] = {
         {26,  430592u}, {29, 1094912u}, {32, 1759232u}, {35, 2423552u},
         {38, 3087872u}, {41, 3752192u}, {44, 4416512u}, {47, 5080832u},

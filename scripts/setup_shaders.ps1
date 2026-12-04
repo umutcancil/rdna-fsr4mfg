@@ -25,7 +25,7 @@ $ScriptDir  = $PSScriptRoot
 $LocalCache = Join-Path $env:LOCALAPPDATA "RDNA3-MLFG"
 
 Write-Host "=====================================================================" -ForegroundColor Cyan
-Write-Host "  RDNA 4 / 3 / 2 FSR 4.0.2 MLFG + MFG — Global Shader & Core Setup" -ForegroundColor Cyan
+Write-Host "  NoExcuse (noexcuse-fg) — Global Shader & Core Setup (RDNA 4/3/2)" -ForegroundColor Cyan
 Write-Host "=====================================================================" -ForegroundColor Cyan
 
 function Test-IsOurProxyDll([string]$Path) {
@@ -33,7 +33,7 @@ function Test-IsOurProxyDll([string]$Path) {
     $len = (Get-Item $Path).Length
     if ($len -lt 15MB) {
         $fvi = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($Path)
-        if ($fvi.ProductName -like "*RDNA*" -or $fvi.FileDescription -like "*RDNA*" -or $fvi.LegalCopyright -like "*Zero Derived*") {
+        if ($fvi.ProductName -like "*NoExcuse*" -or $fvi.FileDescription -like "*NoExcuse*" -or $fvi.ProductName -like "*RDNA*" -or $fvi.FileDescription -like "*RDNA*" -or $fvi.LegalCopyright -like "*Zero Derived*" -or $fvi.LegalCopyright -like "*versodv*") {
             return $true
         }
     }
@@ -548,7 +548,7 @@ try {
     $r2Out = Join-Path $TargetDir "rdna2_shaders.bin"
     Invoke-Checked (Join-Path $ToolsDir "pack_rdna2.exe") @($R2Dir, $IslandDir, $r2Out)
 
-    Write-Host "[3b/4] Building experimental RDNA 2 INT8 DP4A (lossy) shader pack (57 INT8 + 36 FP16 passes)..." -ForegroundColor Cyan
+    Write-Host "[3b/4] Building experimental RDNA 2 INT8 DP4A (lossy) shader pack (47 INT8 + 46 FP16 passes)..." -ForegroundColor Cyan
     Copy-Item (Join-Path $R2Dir "*.dxbc") $R2Int8Dir -Force
     Invoke-Checked (Join-Path $ToolsDir "gen_rdna2_conv.exe")       @($R2Int8Dir, "--int8")
     Invoke-Checked (Join-Path $ToolsDir "gen_rdna2_fasternet.exe")  @($R2Int8Dir, "--int8")
@@ -609,7 +609,7 @@ try {
         if ([IO.Path]::GetFullPath($r2Int8Out) -ne [IO.Path]::GetFullPath($r2Int8Cache))    { Copy-Item $r2Int8Out $r2Int8Cache -Force }
         if ([IO.Path]::GetFullPath($r2Int8SOut) -ne [IO.Path]::GetFullPath($r2Int8SCache))  { Copy-Item $r2Int8SOut $r2Int8SCache -Force }
         if ([IO.Path]::GetFullPath($OrigDllAbs) -ne [IO.Path]::GetFullPath($coreCache))     { Copy-Item $OrigDllAbs $coreCache -Force }
-        Set-Content (Join-Path $LocalCache "shader_pack_ver.txt") "v1.5.4" -NoNewline
+        Set-Content (Join-Path $LocalCache "shader_pack_ver.txt") "v1.5.5.2" -NoNewline
     }
     Write-Host "SUCCESS! Local shader packs & global FSR 4.0.2 core ready:" -ForegroundColor Green
     Write-Host "  - $r3Out" -ForegroundColor Green

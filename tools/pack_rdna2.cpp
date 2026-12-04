@@ -100,7 +100,7 @@ int main(int argc, char** argv) {
     comp.resize(finalComp);
 
     PackHeader hdr;
-    hdr.magic    = (int8Mode == 2) ? 0x53493252u : ((int8Mode == 1) ? 0x38493252u : 0x48533252u); // 'R2IS', 'R2I8', or 'R2SH'
+    hdr.magic    = (int8Mode == 2) ? 0x32533252u : ((int8Mode == 1) ? 0x38493252u : 0x48533252u); // 'R2S2', 'R2I8', or 'R2SH'
     hdr.count    = (uint32_t)entries.size();
     hdr.rawSize  = (uint32_t)raw.size();
     hdr.compSize = (uint32_t)comp.size();

@@ -22,7 +22,7 @@ $ScriptDir  = $PSScriptRoot
 $LocalCache = Join-Path $env:LOCALAPPDATA "RDNA3-MLFG"
 
 Write-Host "=====================================================================" -ForegroundColor Cyan
-Write-Host "  RDNA 4 / 3 / 2 FSR 4.0.2 MLFG + 2x/3x/4x/DFG Universal Installer" -ForegroundColor Cyan
+Write-Host "  NoExcuse (noexcuse-fg) — RDNA 4 / 3 / 2 MLFG 2x-6x / DFG Installer" -ForegroundColor Cyan
 Write-Host "=====================================================================" -ForegroundColor Cyan
 
 # Locate our built Universal Proxy DLL
@@ -154,7 +154,7 @@ function Test-IsOurWrapper([string]$DllPath) {
     $len = (Get-Item $DllPath).Length
     if ($len -lt 15MB) {
         $fvi = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($DllPath)
-        if ($fvi.FileDescription -like "*RDNA*" -or $fvi.ProductName -like "*RDNA*" -or $fvi.OriginalFilename -like "*mlfg*" -or $fvi.LegalCopyright -like "*Zero Derived*") {
+        if ($fvi.FileDescription -like "*NoExcuse*" -or $fvi.ProductName -like "*NoExcuse*" -or $fvi.FileDescription -like "*RDNA*" -or $fvi.ProductName -like "*RDNA*" -or $fvi.OriginalFilename -like "*mlfg*" -or $fvi.LegalCopyright -like "*Zero Derived*" -or $fvi.LegalCopyright -like "*versodv*") {
             return $true
         }
     }
@@ -325,8 +325,8 @@ function Find-TargetDir([string]$Root) {
 # =====================================================================
 # ADIM 1/2: Global FSR 4.0.2 & Shader Onbellegi (Gerekiyorsa ilk asamada!)
 # =====================================================================
-$ShaderPackVer = "v1.5.4"
-$CompatShaderPackVers = @("v1.5.4", "v1.5.4-preview.2", "v1.5.4-preview.3")
+$ShaderPackVer = "v1.5.5.2"
+$CompatShaderPackVers = @("v1.5.5.2")
 if (!$Uninstall) {
     if ($PreGameDir) { $PreTargetDir = Find-TargetDir $PreGameDir }
 

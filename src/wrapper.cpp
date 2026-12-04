@@ -591,11 +591,11 @@ static void ensureLoaded() {
         }
         char exePath[MAX_PATH] = {};
         GetModuleFileNameA(nullptr, exePath, MAX_PATH);
-        const char* kBanner = "NoExcuse v1.5.5.1 (noexcuse-fg | RDNA-MLFG-MFG-6X)";
+        const char* kBanner = "NoExcuse v1.5.5.2 (noexcuse-fg | RDNA-MLFG-MFG-6X)";
         logMsg("[RDNA-MLFG] %s Initializing (mode=%s self=%s pid=%lu exe=%s dir=%s scratchTarget=%llu B)\n",
             kBanner, g_monolithicMode ? "MONOLITHIC(amd_fidelityfx_dx12)" : "MODULAR(framegeneration)",
             selfFileName.c_str(), (unsigned long)GetCurrentProcessId(), exePath, dir.c_str(), (unsigned long long)NEW_SCRATCH_SIZE);
-        mfg::initEngine(logMsg, iniPath, initOverlayCfg, dir, g_localDir, exePath, "1.5.5.1", g_cfgTelemetry, g_cfgGpuTimestamps);
+        mfg::initEngine(logMsg, iniPath, initOverlayCfg, dir, g_localDir, exePath, "1.5.5.2", g_cfgTelemetry, g_cfgGpuTimestamps);
         mfg::setRdna2HotSwapCallbacks(ensureR2PackBySet, lookupR2ShaderBySet, quantizeR2ArenaCallback);
         logMsg("[RDNA-MLFG] Config: FrameGenMultiplier=%dx AutoVrrCap=%d ForceSyncPacing=%d TargetBaseFps=%d EnablePacingStats=%d DebugPacingLines=%d ForceRDNA2=%d RDNA2Int8=%d NeuralScale=%d AllowAbove4K=%d DisableLog=%d GpuTimestamps=%d Telemetry=%d (ini=%s)\n",
             g_cfgFrameGenMultiplier, (int)g_cfgAutoVrrCap, (int)g_cfgForceSync, g_cfgTargetBaseFps, (int)g_cfgEnablePacingStats, (int)g_cfgDebugPacingLines,
@@ -782,7 +782,7 @@ static bool loadExternalShaderPack(
     ShaderPackHeader hdr{};
     memcpy(&hdr, fileBytes.data(), sizeof(hdr));
     if (hdr.magic != expectedMagic || sizeof(hdr) + hdr.compSize > fileBytes.size() || hdr.rawSize == 0) {
-        logMsg("[RDNA-MLFG] ERROR: Corrupt %s header in %s (magic=0x%08X)\n", label, foundPath.c_str(), hdr.magic);
+        logMsg("[RDNA-MLFG] ERROR: Outdated or corrupt %s header in %s (magic=0x%08X, expected=0x%08X) - re-run setup_shaders.bat\n", label, foundPath.c_str(), hdr.magic, expectedMagic);
         return false;
     }
 
@@ -829,7 +829,7 @@ static bool loadR2Int8ShaderPack(int mode) {
     if (packMode == 2) {
         if (g_r2Int8HybLoaded) return !g_r2Int8HybShaders.empty();
         g_r2Int8HybLoaded = true;
-        return loadExternalShaderPack("rdna2_int8_static_shaders.bin", 0x53493252u, "RDNA2 INT8-HYBRID shader pack (BALANCED/FAST)", g_r2Int8HybDecompBuf, g_r2Int8HybShaders);
+        return loadExternalShaderPack("rdna2_int8_static_shaders.bin", 0x32533252u, "RDNA2 INT8-HYBRID shader pack (BALANCED/FAST)", g_r2Int8HybDecompBuf, g_r2Int8HybShaders);
     }
     if (packMode == 1) {
         if (g_r2Int8DynLoaded) return !g_r2Int8DynShaders.empty();

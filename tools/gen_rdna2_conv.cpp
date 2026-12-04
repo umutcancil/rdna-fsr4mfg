@@ -3408,10 +3408,10 @@ int main(int argc, char** argv) {
         writeS(186, gen186_int8(arena));
         writeS(188, gen188());
         for (const auto& p : kPlanarStride2) writeS(p.passId, genPlanarStride2_static(p, arena));
-        for (const auto& p : kUpsample2x2)   writeS(p.passId, genUpsample2x2_static(p, arena));
+        for (const auto& p : kUpsample2x2)   writeS(p.passId, (p.passId == 50) ? genUpsample2x2_int8(p, arena) : genUpsample2x2_static(p, arena));
         for (const auto& p : kConv32)        writeS(p.passId, (p.passId == 117) ? genConv32_static(p, arena) : genConv32(p));
         for (size_t i = 0; i < kRes48.size(); ++i)  writeS(kRes48[i].passId,  genRes48_static(kRes48[i],  arena, i > 0, i + 1 < kRes48.size()));
-        for (const auto& p : kPlanar3x3)     writeS(p.passId, genPlanar3x3_static(p, arena));
+        for (const auto& p : kPlanar3x3)     writeS(p.passId, (p.passId == 88) ? genPlanar3x3_int8(p, arena) : genPlanar3x3_static(p, arena));
         for (const auto& p : kStride2)       writeS(p.passId, genStride2_static(p, arena));
         for (size_t i = 0; i < kRes96.size(); ++i)  writeS(kRes96[i].passId,  genRes96_static(kRes96[i],  arena, i > 0, i + 1 < kRes96.size()));
         for (size_t i = 0; i < kRes128.size(); ++i) writeS(kRes128[i].passId, genRes128_static(kRes128[i], arena, i > 0, i + 1 < kRes128.size()));
@@ -3431,13 +3431,13 @@ int main(int argc, char** argv) {
         for (const auto& p : kPlanarStride2) writeS(p.passId, genPlanarStride2(p));
         for (const auto& p : kUpsample2x2)   writeS(p.passId, genUpsample2x2_int8(p, arena));
         for (const auto& p : kConv32)        writeS(p.passId, genConv32(p));
-        for (const auto& p : kRes48)         writeS(p.passId, genRes48(p));
+        for (size_t i = 0; i < kRes48.size(); ++i)  writeS(kRes48[i].passId,  genRes48_preq(kRes48[i],  arena, i > 0, i + 1 < kRes48.size()));
         for (const auto& p : kPlanar3x3)     writeS(p.passId, genPlanar3x3_int8(p, arena));
         for (const auto& p : kStride2)       writeS(p.passId, genStride2(p));
-        for (const auto& p : kRes96)         writeS(p.passId, genRes96(p));
+        for (size_t i = 0; i < kRes96.size(); ++i)  writeS(kRes96[i].passId,  genRes96_preq(kRes96[i],  arena, i > 0, i + 1 < kRes96.size()));
         for (size_t i = 0; i < kRes128.size(); ++i) writeS(kRes128[i].passId, genRes128_preq(kRes128[i], arena, i > 0, i + 1 < kRes128.size()));
-        for (const auto& p : kRes192)        writeS(p.passId, genRes192(p));
-        std::printf("Generated 56 Experimental INT8 DP4A Safe-Dynamic (Selective + 61/90/145 + 8ch pass154) RDNA 2 shaders!\n");
+        for (size_t i = 0; i < kRes192.size(); ++i) writeS(kRes192[i].passId, genRes192_preq(kRes192[i], arena, i > 0, i + 1 < kRes192.size()));
+        std::printf("Generated 56 Experimental INT8 DP4A Safe-Dynamic (+Res192/96/128/48 PreQ + 61/90/145) RDNA 2 shaders!\n");
     } else {
         writeS(22,  gen22());
         writeS(24,  gen24());
