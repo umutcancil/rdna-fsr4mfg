@@ -231,6 +231,9 @@ struct EngineState {
     ID3D12CommandQueue* presentQueue = nullptr;
     ID3D12Device*       presentDev = nullptr;
     HWND                gameHwnd = nullptr;
+    std::atomic<bool>   realScCanTear{false};
+    std::atomic<bool>   realScIsFullscreen{false};
+    std::atomic<bool>   tearingOverrideBlocked{false};
 
     // 8-slot non-stalling CommandAllocator ring on presentQueue
     ID3D12CommandAllocator*    cmdAlloc[CMD_RING_SLOTS] = {};
@@ -944,7 +947,7 @@ static void markAmdAntiLag2Ext(void* pExt, bool isInterpolated) {
 static void initEngine(
     LogFn logFn, const std::string& iniPath, const OverlaySettings& initialCfg,
     const std::string& dllDir = "", const std::string& localDir = "", const std::string& exePath = "",
-    const char* version = "1.5.5.4-preview.1", bool enableTelemetry = true, bool enableGpuTimestamps = true,
+    const char* version = "1.5.5.4-preview.2", bool enableTelemetry = true, bool enableGpuTimestamps = true,
     bool blockInputInMenu = true)
 {
     g_mfg.log = logFn;
@@ -1045,10 +1048,26 @@ static void onConfigureFg(bool enabled, bool hasPresentCb) {
 }
 
 static void onSlowPathFgDispatched() {
-    g_mfg.lastFgDispatchTick.store(GetTickCount64(), std::memory_order_release);
+    const uint64_t nowTick = GetTickCount64();
+    const uint64_t prevTick = g_mfg.lastFgDispatchTick.exchange(nowTick, std::memory_order_acq_rel);
     g_mfg.dispatchedFrameSeq.fetch_add(1, std::memory_order_acq_rel);
     std::lock_guard<std::mutex> qlk(g_mfg.queueMtx);
-    while (g_mfg.presentQueueFifo.size() > 6) g_mfg.presentQueueFifo.pop_front();
+    if (prevTick == 0 || (nowTick - prevTick) > 500ULL) {
+        g_mfg.presentQueueFifo.clear();
+    }
+    while (!g_mfg.presentQueueFifo.empty() && !g_mfg.presentQueueFifo.front().isGenerated && g_mfg.presentQueueFifo.front().mult <= 1) {
+        g_mfg.presentQueueFifo.pop_front();
+    }
+    while (g_mfg.presentQueueFifo.size() >= 4) {
+        if (g_mfg.presentQueueFifo.front().isGenerated) {
+            g_mfg.presentQueueFifo.pop_front();
+            if (!g_mfg.presentQueueFifo.empty()) g_mfg.presentQueueFifo.pop_front();
+        } else if (g_mfg.presentQueueFifo.size() >= 5) {
+            g_mfg.presentQueueFifo.erase(g_mfg.presentQueueFifo.begin() + 1, g_mfg.presentQueueFifo.begin() + 3);
+        } else {
+            break;
+        }
+    }
     g_mfg.presentQueueFifo.push_back({true,  2, -1, 0});
     g_mfg.presentQueueFifo.push_back({false, 2, -1, 0});
 }
@@ -1222,6 +1241,7 @@ static void waitForActiveDispatchesZero(DWORD maxMs) {
 }
 
 static void releaseAllPresentObjects() {
+    g_mfg.overlay.detachInputBlocker();
     releasePresentGpuResources();
     g_mfg.tele.releaseGpu();
     g_mfg.lastFgDevice.store(nullptr, std::memory_order_release);
@@ -1232,6 +1252,7 @@ static void releaseAllPresentObjects() {
     }
     if (g_mfg.fence)        { g_mfg.fence->Release();        g_mfg.fence = nullptr; }
     if (g_mfg.fenceEv)      { CloseHandle(g_mfg.fenceEv);    g_mfg.fenceEv = nullptr; }
+    g_mfg.fenceVal = 0;
     if (g_mfg.presentDev)   { g_mfg.presentDev->Release();   g_mfg.presentDev = nullptr; }
     if (g_mfg.presentQueue) { g_mfg.presentQueue->Release(); g_mfg.presentQueue = nullptr; }
     g_mfg.realSC = nullptr;
@@ -2267,6 +2288,15 @@ static HRESULT handleProxyPresent(
     if (nowTick - g_mfg.lastMonitorPollTick >= 1000ULL) {
         g_mfg.lastMonitorPollTick = nowTick;
         refreshMonitorHz(g_mfg.gameHwnd, false);
+        if (g_mfg.realSC) {
+            BOOL isFs = FALSE;
+            if (SUCCEEDED(g_mfg.realSC->GetFullscreenState(&isFs, nullptr))) {
+                bool wasFs = g_mfg.realScIsFullscreen.exchange(isFs != FALSE, std::memory_order_acq_rel);
+                if (wasFs && !isFs) {
+                    g_mfg.tearingOverrideBlocked.store(false, std::memory_order_release);
+                }
+            }
+        }
     }
     const int monHz = g_mfg.cachedMonitorHz.load(std::memory_order_relaxed);
 
@@ -2655,12 +2685,16 @@ static HRESULT handleProxyPresent(
         }
     }
 
-    // 4. If FG was OFF / menu (dispatchFrameGenMfg was NOT called), push a single non-generated Real entry!
-    //    (When FG IS active, dispatchFrameGenMfg ALREADY pushed the exact {true, false} pair BEFORE AMD woke its Present Thread!)
-    if (SUCCEEDED(hr) && !frameDispatched) {
+    // 4. If FG was OFF / menu (dispatchFrameGenMfg was NOT called), keep FIFO clean!
+    //    Never accumulate stale {false, 1} ghost entries during FG=OFF / DXGI_STATUS_OCCLUDED / warmup frames
+    //    (e.g. UE5 titles like Mafia: The Old Country), which would otherwise pin presentQueueFifo 3-4 frames behind realSC->Present()!
+    if (hr == S_OK && !(flags & DXGI_PRESENT_TEST) && !frameDispatched) {
         std::lock_guard<std::mutex> qlk(g_mfg.queueMtx);
-        while (g_mfg.presentQueueFifo.size() > 8) g_mfg.presentQueueFifo.pop_front();
-        g_mfg.presentQueueFifo.push_back({false, 1, -1, 0});
+        if (!fgOn) {
+            g_mfg.presentQueueFifo.clear();
+        } else if (g_mfg.presentQueueFifo.size() < 2) {
+            g_mfg.presentQueueFifo.push_back({false, 1, -1, 0});
+        }
     }
 
     return hr;
@@ -2779,7 +2813,20 @@ static HRESULT handleRealPresent(
         const double subDtMs = (qpcMs > 0.0) ? ((double)subTicks / qpcMs) : 0.0;
         const LARGE_INTEGER tG0 = enterQpc;
 
-        const UINT subFlags = (flags & DXGI_PRESENT_ALLOW_TEARING);
+        const bool canInjectTearing = g_mfg.realScCanTear.load(std::memory_order_acquire) &&
+                                      !g_mfg.realScIsFullscreen.load(std::memory_order_acquire) &&
+                                      !g_mfg.tearingOverrideBlocked.load(std::memory_order_acquire);
+        const UINT baseSubFlags = (flags & DXGI_PRESENT_ALLOW_TEARING);
+        UINT subFlags = (baseSubFlags == 0 && canInjectTearing) ? DXGI_PRESENT_ALLOW_TEARING : baseSubFlags;
+        auto presentSubFrame = [&](UINT& useFl) -> HRESULT {
+            HRESULT h = callOrig(0, useFl);
+            if (h == DXGI_ERROR_INVALID_CALL && (useFl & DXGI_PRESENT_ALLOW_TEARING) && baseSubFlags == 0) {
+                g_mfg.tearingOverrideBlocked.store(true, std::memory_order_release);
+                useFl = 0;
+                h = callOrig(0, 0);
+            }
+            return h;
+        };
         UINT idx0 = sc4->GetCurrentBackBufferIndex();
         ID3D12Resource* bb0 = nullptr;
         if (SUCCEEDED(sc4->GetBuffer(idx0, IID_PPV_ARGS(&bb0))) && bb0 && ensurePresentCmd(bb0)) {
@@ -2791,7 +2838,7 @@ static HRESULT handleRealPresent(
 
             LARGE_INTEGER c0{}, c1{};
             QueryPerformanceCounter(&c0);
-            HRESULT hr = callOrig(0, subFlags);
+            HRESULT hr = presentSubFrame(subFlags);
             QueryPerformanceCounter(&c1);
             double call0Ms = 1000.0 * double(c1.QuadPart - c0.QuadPart) / double(g_mfg.qpcFreq.QuadPart);
 
@@ -2814,7 +2861,7 @@ static HRESULT handleRealPresent(
                     bbE->Release();
                     if (al2Ext) markAmdAntiLag2Ext(al2Ext, true); // INTERPOLATED (0x0C) ONLY — AMD handles single REAL (0x04) on R_n!
                     QueryPerformanceCounter(&c0);
-                    hr = callOrig(0, subFlags);
+                    hr = presentSubFrame(subFlags);
                     QueryPerformanceCounter(&c1);
                     double callMs = 1000.0 * double(c1.QuadPart - c0.QuadPart) / double(g_mfg.qpcFreq.QuadPart);
                     if (e + 1 == ent.extraCnt) {
@@ -2875,14 +2922,31 @@ static HRESULT handleRealPresent(
     if (!ent.isGenerated) {
         g_mfg.lastRealFramePresentQpc.store(r0.QuadPart, std::memory_order_release);
     }
-    HRESULT hr = callOrig(syncInterval, flags);
+    const bool fgVsyncBypass = fgActive && (g_mfg.multiplier.load(std::memory_order_relaxed) >= 2);
+    const UINT useSi = (fgVsyncBypass && syncInterval > 0) ? 0 : syncInterval;
+    UINT useFlags = flags;
+    bool addedTearing = false;
+    if (fgVsyncBypass && useSi == 0 && !(useFlags & DXGI_PRESENT_ALLOW_TEARING) &&
+        g_mfg.realScCanTear.load(std::memory_order_acquire) &&
+        !g_mfg.realScIsFullscreen.load(std::memory_order_acquire) &&
+        !g_mfg.tearingOverrideBlocked.load(std::memory_order_acquire))
+    {
+        useFlags |= DXGI_PRESENT_ALLOW_TEARING;
+        addedTearing = true;
+    }
+    HRESULT hr = callOrig(useSi, useFlags);
+    if (hr == DXGI_ERROR_INVALID_CALL && addedTearing) {
+        g_mfg.tearingOverrideBlocked.store(true, std::memory_order_release);
+        useFlags = flags;
+        hr = callOrig(useSi, useFlags);
+    }
     QueryPerformanceCounter(&r1);
     if (doDiag && g_mfg.log) {
         double rMs = 1000.0 * double(r1.QuadPart - r0.QuadPart) / double(g_mfg.qpcFreq.QuadPart);
         double gapLastToRealMs = (!ent.isGenerated && ent.mult >= 3 && g_mfg.lastGenLastPresentQpc > 0 && g_mfg.qpcFreq.QuadPart > 0)
             ? (1000.0 * double(r0.QuadPart - g_mfg.lastGenLastPresentQpc) / double(g_mfg.qpcFreq.QuadPart)) : 0.0;
         g_mfg.log("[RDNA-MLFG] MFG-DIAG REAL: isGen=%d mult=%d fifo=%zu si=%u fl=0x%X dtPrev=%.2fms gapG2R=%.2fms callMs=%.2fms\n",
-            ent.isGenerated ? 1 : 0, ent.mult, fifoLeft, syncInterval, flags, dtSincePrevRealMs, gapLastToRealMs, rMs);
+            ent.isGenerated ? 1 : 0, ent.mult, fifoLeft, useSi, useFlags, dtSincePrevRealMs, gapLastToRealMs, rMs);
     }
     return hr;
 }
@@ -2910,6 +2974,16 @@ static HRESULT STDMETHODCALLTYPE hook_RealResizeBuffers(
         releasePresentGpuResources();
         if (g_mfg.log) g_mfg.log("[RDNA-MLFG] MFG: ResizeBuffers(%u->%u, %ux%u, fmt=%d)\n", bufCount, adjBufCount, w, h, (int)fmt);
         hr = g_mfg.origResizeBuffers(sc, adjBufCount, w, h, fmt, flags);
+        if (SUCCEEDED(hr) && g_mfg.realSC) {
+            DXGI_SWAP_CHAIN_DESC1 sd1{};
+            if (SUCCEEDED(g_mfg.realSC->GetDesc1(&sd1))) {
+                g_mfg.realScCanTear.store((sd1.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) != 0, std::memory_order_release);
+            }
+            BOOL isFs = FALSE;
+            g_mfg.realSC->GetFullscreenState(&isFs, nullptr);
+            g_mfg.realScIsFullscreen.store(isFs != FALSE, std::memory_order_release);
+            g_mfg.tearingOverrideBlocked.store(false, std::memory_order_release);
+        }
     }
     g_mfg.scResizing.store(false, std::memory_order_seq_cst);
     return hr;
@@ -2946,6 +3020,16 @@ static HRESULT STDMETHODCALLTYPE hook_RealResizeBuffers1(
         releasePresentGpuResources();
         if (g_mfg.log) g_mfg.log("[RDNA-MLFG] MFG: ResizeBuffers1(%u->%u, %ux%u, fmt=%d)\n", bufCount, adjBufCount, w, h, (int)fmt);
         hr = g_mfg.origResizeBuffers1(sc, adjBufCount, w, h, fmt, flags, passMasks, passQueues);
+        if (SUCCEEDED(hr) && g_mfg.realSC) {
+            DXGI_SWAP_CHAIN_DESC1 sd1{};
+            if (SUCCEEDED(g_mfg.realSC->GetDesc1(&sd1))) {
+                g_mfg.realScCanTear.store((sd1.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) != 0, std::memory_order_release);
+            }
+            BOOL isFs = FALSE;
+            g_mfg.realSC->GetFullscreenState(&isFs, nullptr);
+            g_mfg.realScIsFullscreen.store(isFs != FALSE, std::memory_order_release);
+            g_mfg.tearingOverrideBlocked.store(false, std::memory_order_release);
+        }
     }
     g_mfg.scResizing.store(false, std::memory_order_seq_cst);
     return hr;
@@ -3011,6 +3095,9 @@ static void hookRealSwapChain(IDXGISwapChain4* realSC, ID3D12CommandQueue* prese
     if (SUCCEEDED(realSC->GetDesc1(&sd1))) {
         BOOL isFs = FALSE;
         realSC->GetFullscreenState(&isFs, nullptr);
+        g_mfg.realScCanTear.store((sd1.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) != 0, std::memory_order_release);
+        g_mfg.realScIsFullscreen.store(isFs != FALSE, std::memory_order_release);
+        g_mfg.tearingOverrideBlocked.store(false, std::memory_order_release);
         g_mfg.tele.onSwapChainInfo(sd1.Width, sd1.Height, sd1.Format, sd1.BufferCount, sd1.Flags,
             g_mfg.cachedMonitorHz.load(std::memory_order_relaxed), isFs != FALSE);
         if (sd1.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) {
@@ -3336,17 +3423,33 @@ static uint32_t dispatchFrameGenMfg(
     void* contextPtr, const void* desc,
     uint32_t (*origDispatch)(void*, const void*))
 {
-    g_mfg.lastFgDispatchTick.store(GetTickCount64(), std::memory_order_release);
+    const uint64_t nowDispTick = GetTickCount64();
+    const uint64_t prevDispTick = g_mfg.lastFgDispatchTick.exchange(nowDispTick, std::memory_order_acq_rel);
+    const bool fgJustResumed = (prevDispTick == 0 || (nowDispTick - prevDispTick) > 500ULL);
     g_mfg.dispatchedFrameSeq.fetch_add(1, std::memory_order_acq_rel);
     ActiveGuard activeDispatchGuard(g_mfg.activeMfgDispatches);
 
     const int mult = g_mfg.multiplier.load(std::memory_order_acquire);
     auto pushFgPair = [&](int m, int sl, int ex) {
         std::lock_guard<std::mutex> qlk(g_mfg.queueMtx);
-        // Always trim in WHOLE PAIRS (2 entries) so {isGen=true, isGen=false} phase can NEVER invert!
-        while (g_mfg.presentQueueFifo.size() >= 8) {
+        if (fgJustResumed) {
+            g_mfg.presentQueueFifo.clear();
+        }
+        // Strip any stale FG=OFF/warmup {false, 1} entries at the front so extraRing[slot] stays 1:1 locked to realSC->Present()!
+        while (!g_mfg.presentQueueFifo.empty() && !g_mfg.presentQueueFifo.front().isGenerated && g_mfg.presentQueueFifo.front().mult <= 1) {
             g_mfg.presentQueueFifo.pop_front();
-            if (!g_mfg.presentQueueFifo.empty()) g_mfg.presentQueueFifo.pop_front();
+        }
+        // Cap at <= 2 base frames (4 entries, matching AMD FrameInterpolationSwapChain s_maxQueuedFrames=2)
+        // while trimming ONLY whole {true, false} pairs so phase can NEVER invert!
+        while (g_mfg.presentQueueFifo.size() >= 4) {
+            if (g_mfg.presentQueueFifo.front().isGenerated) {
+                g_mfg.presentQueueFifo.pop_front();
+                if (!g_mfg.presentQueueFifo.empty()) g_mfg.presentQueueFifo.pop_front();
+            } else if (g_mfg.presentQueueFifo.size() >= 5) {
+                g_mfg.presentQueueFifo.erase(g_mfg.presentQueueFifo.begin() + 1, g_mfg.presentQueueFifo.begin() + 3);
+            } else {
+                break;
+            }
         }
         g_mfg.presentQueueFifo.push_back({true,  m, sl, ex});
         g_mfg.presentQueueFifo.push_back({false, m, -1, 0});

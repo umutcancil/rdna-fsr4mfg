@@ -1,13 +1,15 @@
-# NoExcuse __TAG__ (`noexcuse-fg`) — Base-Preserving DFG, Home Arrow Lock, Pacer Ratchet Fix & English Installer/Uninstaller
+# NoExcuse __TAG__ (`noexcuse-fg`) — Active-FG VSync Bypass, UE5 FIFO 1:1 Sync & Base-Preserving DFG
 
 > [!NOTE]
-> **Preview Release (`__TAG__`):** Built cleanly on the verified `v1.5.5.3` core with focused stability & UX upgrades:
-> - **Base-Preserving DFG (15% Base FPS Guard & Smooth Step-Down):** DFG only steps up when output deficit is `>=15%` (`maxOut < 85%` of goal) AND the next multiplier preserves at least `85%` of uncapped Base FPS (`>= 28 FPS`), with `2000 ms` post-switch grace, GPU `<78%` false `5x→6x` spike guard, softer direct Step-Down (`>=98%` or Base crushed `>18%`), and automatic `1.5s / 20s` anti-ping-pong unlock.
-> - **Pacer Self-Throttling Ratchet Fix & Instant VRR Ceiling Switching:** Fixed a long-standing `0.990 vs 0.965` pacer unwind deadlock where game startup, save-load hitches (`>400 ms`), or raising the VRR cap (`MANUAL 144Hz → AUTO 240Hz / OFF`) could pin GPU utilization at `60–70%` for `6–15 s`. VRR ceiling changes now release stale pacer/EMA state immediately, and Presenter ratchet traps unwind automatically in `~0.5 s` without touching Anti-Lag 2 or adding frame-pacing jitter.
-> - **`[Home]` Menu Arrow-Key Lock (`BlockInputInMenu=1`):** While the `[Home]` overlay menu is open, only the 4 arrow keys (`↑/↓/←/→`) and `Home` are reserved for the menu via a clean WndProc + Raw Input filter (zero system-DLL hooks / zero `SetWindowsHookEx`); WASD, mouse, and all other keys stay active in-game, and every hook detaches cleanly on exit.
-> - **1-Click English Installer & Uninstaller:** Fully English `install_game.bat` / `setup_shaders.bat` plus a dedicated **`uninstall_game.bat`** (and `[U]` menu option) that restores the game's original `.dll.old` cleanly.
-> - **Verified Live (*Crimson Desert*, RX 7800 XT 1440p FSR Quality, Anti-Lag 2 ACTIVE):** `2X: 56.8 → 113.8 FPS (0.34 ms jitter, 98% GPU)` · `3X: 54.2 → 162.6 (0.24 ms, 98% GPU)` · `4X: 49.6 → 198.3 (0.27 ms, 95% GPU)` · `5X: 46.8 → 238.6 (0.25 ms, 94% GPU)` · `6X: 48.4 → 293.1 (0.25 ms, 90% GPU, zero post-load GPU drop)`.
-> **Upgrading from `v1.5.5.2` / `v1.5.5.3`:** **Zero shader rebuild required** — just replace the DLL (or run `install_game.bat`).
+> **Preview Release (`__TAG__`):** Adds verified UE5 / forced-VSync game fixes on top of `v1.5.5.4-preview.1`:
+> - **Active-FG `VSync=1` Bypass:** For titles that force `Present(SyncInterval=1)` while Frame Generation is enabled (e.g. *Mafia: The Old Country* with `bUseVSync=True`), automatically converts `si=1 → 0` with safe `DXGI_PRESENT_ALLOW_TEARING` fallback while FG is active (`FG=OFF` and `si=0` games stay completely untouched).
+> - **1:1 Lock-Step FIFO Sync (`UE5` / Menu-Warmup Fix):** Strips stale `FG=OFF` / warmup entries from `presentQueueFifo` on FG resume and caps queue depth in whole `{G, R}` pairs matching AMD's 2-frame queue — eliminating backwards-frame judder (`fifo=5/6 → fifo=2/3`) in `3x–6x` modes on UE5 titles.
+> - **SwapChain Cleanup Hardening:** Resets `fenceVal=0` and detaches `[Home]` input hooks cleanly inside `releaseAllPresentObjects()`.
+> - **Verified Live (*Mafia: The Old Country* HDR10 PQ `VSync=1` + *Crimson Desert* SDR, RX 7800 XT 1440p):**
+>   - *Mafia 4:* `DFG AUTO 46.3 → 231.6 FPS (0.23 ms jitter, 92–96% GPU)` · `4X 51.7–53.4 → 207–213.6 FPS (0.31 ms, 96% GPU)` · `3X 54.3 → 160.1 FPS (95% GPU)` — zero stutter.
+>   - *Crimson Desert:* Zero regression (`2X–6X` `0.24–0.34 ms` jitter, `90–98% GPU`).
+> - **Includes everything from `v1.5.5.4-preview.1`:** Base-Preserving DFG (`15%` Base FPS guard & smooth Step-Down), Pacer self-throttling ratchet fix & instant VRR ceiling switching, `[Home]` arrow-key-only input lock (`BlockInputInMenu=1`), and 1-click English installer + `uninstall_game.bat`.
+> **Upgrading from `v1.5.5.2` / `v1.5.5.3` / `preview.1`:** **Zero shader rebuild required** — just replace the DLL (or run `install_game.bat`).
 > **Upgrading from `v1.5.5.1` or earlier:** Running **`install_game.bat`** (or `setup_shaders.bat`) automatically refreshes local shader packs to `v1.5.5.2` (~20 s) on RDNA 2/3/3.5; RDNA 4 continues with zero shader packs.
 
 > [!CAUTION]
