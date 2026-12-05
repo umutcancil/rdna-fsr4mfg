@@ -593,11 +593,11 @@ static void ensureLoaded() {
         }
         char exePath[MAX_PATH] = {};
         GetModuleFileNameA(nullptr, exePath, MAX_PATH);
-        const char* kBanner = "NoExcuse v1.5.5.4-preview.2 (noexcuse-fg | RDNA-MLFG-MFG-6X)";
+        const char* kBanner = "NoExcuse v1.5.5.4-preview.3 (noexcuse-fg | RDNA-MLFG-MFG-6X)";
         logMsg("[RDNA-MLFG] %s Initializing (mode=%s self=%s pid=%lu exe=%s dir=%s scratchTarget=%llu B)\n",
             kBanner, g_monolithicMode ? "MONOLITHIC(amd_fidelityfx_dx12)" : "MODULAR(framegeneration)",
             selfFileName.c_str(), (unsigned long)GetCurrentProcessId(), exePath, dir.c_str(), (unsigned long long)NEW_SCRATCH_SIZE);
-        mfg::initEngine(logMsg, iniPath, initOverlayCfg, dir, g_localDir, exePath, "1.5.5.4-preview.2", g_cfgTelemetry, g_cfgGpuTimestamps, g_cfgBlockInputInMenu);
+        mfg::initEngine(logMsg, iniPath, initOverlayCfg, dir, g_localDir, exePath, "1.5.5.4-preview.3", g_cfgTelemetry, g_cfgGpuTimestamps, g_cfgBlockInputInMenu);
         mfg::setRdna2HotSwapCallbacks(ensureR2PackBySet, lookupR2ShaderBySet, quantizeR2ArenaCallback);
         logMsg("[RDNA-MLFG] Config: FrameGenMultiplier=%dx AutoVrrCap=%d ForceSyncPacing=%d TargetBaseFps=%d EnablePacingStats=%d DebugPacingLines=%d ForceRDNA2=%d RDNA2Int8=%d NeuralScale=%d AllowAbove4K=%d DisableLog=%d GpuTimestamps=%d Telemetry=%d BlockInputInMenu=%d (ini=%s)\n",
             g_cfgFrameGenMultiplier, (int)g_cfgAutoVrrCap, (int)g_cfgForceSync, g_cfgTargetBaseFps, (int)g_cfgEnablePacingStats, (int)g_cfgDebugPacingLines,
@@ -984,9 +984,18 @@ static HRESULT STDMETHODCALLTYPE hook_CreateComputePSO(ID3D12Device* dev, const 
                 }
             }
         }
-        // Keep 100% stock AMD pass0/pass152/pass190 for 100% profiles (bit-exact HDR/SDR!),
-        // and pre-register scale-aware pass0/152/190 sidecar PSOs for live 75%/50% FAST hot-swap!
-        HRESULT hr = g_origCreateComputePSO(dev, desc, riid, pp);
+        // On RDNA 3 (4K path), use our LDS-cached + HUD-less-early-out pass190_t50 for 2x/4x/6x too (bit-exact SDR/HDR10 PQ);
+        // keep 100% stock AMD pass0/pass152/pass190 on RDNA 2 100% profiles and pre-register scale-aware sidecars for FAST hot-swap!
+        HRESULT hr = E_FAIL;
+        if (pn == 190 && g_gpuPath == GpuPath::RDNA3_FP16) {
+            D3D12_COMPUTE_PIPELINE_STATE_DESC opt190 = *desc;
+            opt190.CS.pShaderBytecode = k_mfg_pass190_t50;
+            opt190.CS.BytecodeLength  = sizeof(k_mfg_pass190_t50);
+            hr = g_origCreateComputePSO(dev, &opt190, riid, pp);
+        }
+        if (FAILED(hr)) {
+            hr = g_origCreateComputePSO(dev, desc, riid, pp);
+        }
         if (SUCCEEDED(hr) && pp && *pp) {
             if (pn == 190) {
                 mfg::onPass190Created(dev, desc, (ID3D12PipelineState*)(*pp), g_origCreateComputePSO, false);

@@ -130,16 +130,21 @@ struct EngineState {
     // Per-context cloned pass190_t PSOs (4K & >4K/8K, covers 2x, 3x, 4x, 5x, 6x uniform time samples!)
     struct Pass190Set {
         ID3D12PipelineState* psoStock190 = nullptr; // t = 0.50 (2x, 4x, 6x)
-        ID3D12PipelineState* psoT17 = nullptr;      // t = 1/6  (6x)
-        ID3D12PipelineState* psoT20 = nullptr;      // t = 1/5  (5x)
-        ID3D12PipelineState* psoT25 = nullptr;      // t = 1/4  (4x)
-        ID3D12PipelineState* psoT33 = nullptr;      // t = 1/3  (3x, 6x)
-        ID3D12PipelineState* psoT40 = nullptr;      // t = 2/5  (5x)
-        ID3D12PipelineState* psoT60 = nullptr;      // t = 3/5  (5x)
-        ID3D12PipelineState* psoT67 = nullptr;      // t = 2/3  (3x, 6x)
-        ID3D12PipelineState* psoT75 = nullptr;      // t = 3/4  (4x)
-        ID3D12PipelineState* psoT80 = nullptr;      // t = 4/5  (5x)
-        ID3D12PipelineState* psoT83 = nullptr;      // t = 5/6  (6x)
+        ID3D12PipelineState* psoT17 = nullptr;      // t = 1/6  (6x fallback)
+        ID3D12PipelineState* psoT20 = nullptr;      // t = 1/5  (5x fallback)
+        ID3D12PipelineState* psoT25 = nullptr;      // t = 1/4  (4x fallback)
+        ID3D12PipelineState* psoT33 = nullptr;      // t = 1/3  (3x, 6x fallback)
+        ID3D12PipelineState* psoT40 = nullptr;      // t = 2/5  (5x fallback)
+        ID3D12PipelineState* psoT60 = nullptr;      // t = 3/5  (5x fallback)
+        ID3D12PipelineState* psoT67 = nullptr;      // t = 2/3  (3x, 6x fallback)
+        ID3D12PipelineState* psoT75 = nullptr;      // t = 3/4  (4x fallback)
+        ID3D12PipelineState* psoT80 = nullptr;      // t = 4/5  (5x fallback)
+        ID3D12PipelineState* psoT83 = nullptr;      // t = 5/6  (6x fallback)
+        // Fused 1-dispatch multi-output PSOs (zero CopyResource, zero intermediate barriers!)
+        ID3D12PipelineState* psoMulti3 = nullptr;   // 3X: u1=t33, u2=t67
+        ID3D12PipelineState* psoMulti4 = nullptr;   // 4X: u1=t25, u2=t50, u3=t75
+        ID3D12PipelineState* psoMulti5 = nullptr;   // 5X: u1=t20, u2=t40, u3=t60, u4=t80
+        ID3D12PipelineState* psoMulti6 = nullptr;   // 6X: u1=t17, u2=t33, u3=t50, u4=t67, u5=t83
     };
     struct NeuralScaleState {
         struct ScaledDisp { UINT gx, gy; uint8_t kind; }; // 0=keep, 1=2D override, 4=1D border (+4 safe)
@@ -194,6 +199,10 @@ struct EngineState {
         Pass190Set       set4k{};
         Pass190Set       set8k{};
         ID3D12Device*    fgDevice = nullptr;
+        ID3D12RootSignature*  multiRootSig = nullptr;
+        ID3D12DescriptorHeap* multiHeap    = nullptr;
+        UINT                  multiDescInc = 0;
+        uint32_t              multiSliceSeq = 0;
         NeuralScaleState scale{};
         HotSwapState     hotSwap{};
         bool hasAny() const { return set4k.psoStock190 != nullptr || set8k.psoStock190 != nullptr; }
@@ -369,22 +378,56 @@ struct EngineState {
     //      implementation. We therefore check live vtable slots directly (catching heap-address reuse and
     //      Reset vtable swaps) and ONLY consume an override entry if a genuinely DIFFERENT (origDispatch,
     //      origSetPSO) function pair appears -> zero leak & unlimited SwapChain/CL recreations!
-    using PfnClSetPSO   = void (STDMETHODCALLTYPE *)(ID3D12GraphicsCommandList*, ID3D12PipelineState*);
-    using PfnClDispatch = void (STDMETHODCALLTYPE *)(ID3D12GraphicsCommandList*, UINT, UINT, UINT);
-    using PfnClSetCBV   = void (STDMETHODCALLTYPE *)(ID3D12GraphicsCommandList*, UINT, D3D12_GPU_VIRTUAL_ADDRESS);
+    using PfnClSetPSO     = void (STDMETHODCALLTYPE *)(ID3D12GraphicsCommandList*, ID3D12PipelineState*);
+    using PfnClDispatch   = void (STDMETHODCALLTYPE *)(ID3D12GraphicsCommandList*, UINT, UINT, UINT);
+    using PfnClSetCBV     = void (STDMETHODCALLTYPE *)(ID3D12GraphicsCommandList*, UINT, D3D12_GPU_VIRTUAL_ADDRESS);
+    using PfnClSetHeaps   = void (STDMETHODCALLTYPE *)(ID3D12GraphicsCommandList*, UINT, ID3D12DescriptorHeap* const*);
+    using PfnClSetRootSig = void (STDMETHODCALLTYPE *)(ID3D12GraphicsCommandList*, ID3D12RootSignature*);
+    using PfnClSetRootTbl = void (STDMETHODCALLTYPE *)(ID3D12GraphicsCommandList*, UINT, D3D12_GPU_DESCRIPTOR_HANDLE);
+    using PfnDevCopySimple = void (STDMETHODCALLTYPE *)(ID3D12Device*, UINT, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DESCRIPTOR_HEAP_TYPE);
     struct ClVtOverride {
         void** vt = nullptr;
-        std::atomic<PfnClSetPSO>   origSetPSO{nullptr};
-        std::atomic<PfnClDispatch> origDispatch{nullptr};
-        std::atomic<PfnClSetCBV>   origSetCBV{nullptr};
+        std::atomic<PfnClSetPSO>     origSetPSO{nullptr};
+        std::atomic<PfnClDispatch>   origDispatch{nullptr};
+        std::atomic<PfnClSetCBV>     origSetCBV{nullptr};
+        std::atomic<PfnClSetHeaps>   origSetHeaps{nullptr};
+        std::atomic<PfnClSetRootSig> origSetRootSig{nullptr};
+        std::atomic<PfnClSetRootTbl> origSetRootTbl{nullptr};
     };
     static constexpr int MAX_CL_VT_OVERRIDES = 32;
-    ClVtOverride               clVtOverrides[MAX_CL_VT_OVERRIDES]{};
-    std::atomic<int>           clVtOverrideCount{0};
-    std::atomic<uint64_t>      clHookPatchCount{0};
-    std::atomic<PfnClSetPSO>   origSetPSO{nullptr};
-    std::atomic<PfnClDispatch> origDispatch{nullptr};
-    std::atomic<PfnClSetCBV>   origSetCBV{nullptr};
+    ClVtOverride                 clVtOverrides[MAX_CL_VT_OVERRIDES]{};
+    std::atomic<int>             clVtOverrideCount{0};
+    std::atomic<uint64_t>        clHookPatchCount{0};
+    std::atomic<PfnClSetPSO>     origSetPSO{nullptr};
+    std::atomic<PfnClDispatch>   origDispatch{nullptr};
+    std::atomic<PfnClSetCBV>     origSetCBV{nullptr};
+    std::atomic<PfnClSetHeaps>   origSetHeaps{nullptr};
+    std::atomic<PfnClSetRootSig> origSetRootSig{nullptr};
+    std::atomic<PfnClSetRootTbl> origSetRootTbl{nullptr};
+
+    struct DevCopyOverride {
+        void** vt = nullptr;
+        std::atomic<PfnDevCopySimple> orig{nullptr};
+    };
+    static constexpr int MAX_DEV_COPY_OVERRIDES = 8;
+    DevCopyOverride               devCopyOverrides[MAX_DEV_COPY_OVERRIDES]{};
+    std::atomic<int>              devCopyOverrideCount{0};
+    std::atomic<PfnDevCopySimple> origDevCopySimple{nullptr};
+    std::atomic<DWORD>            curDispatchTid{0};
+    struct RecentDescCopy { SIZE_T dst; SIZE_T src; UINT num; };
+    static constexpr uint32_t RECENT_COPY_CAP = 32u;
+    RecentDescCopy       recentCopies[RECENT_COPY_CAP]{};
+    uint32_t             recentCopyHead = 0;
+    ID3D12DescriptorHeap* curAmdHeaps[2] = {};
+    UINT                  curAmdHeapCount = 0;
+    SIZE_T                curAmdHeapCpu = 0;
+    UINT64                curAmdHeapGpu = 0;
+    ID3D12RootSignature*  curAmdRootSig = nullptr;
+    UINT64                curAmdRootTbl[4] = {};
+    UINT64                curAmdCbv[4] = {};
+    bool                  multiDispatchLogged = false;
+    bool                  multiFallbackLogged = false;
+
     std::atomic<ID3D12GraphicsCommandList*> curDispatchCl{nullptr};
     ID3D12PipelineState* curClPso = nullptr;
     int                  curClPassId = -1;
@@ -392,6 +435,24 @@ struct EngineState {
     int                  curDispatchMult = 2;
     int                  curDispatchSlot = 0;
     bool                 dispatchedExtra = false;
+
+    // HUD-Fix: GPU UI-transfer from G0 (after game presentCallback) onto extra frames G1..G4.
+    // Enabled ONLY on games with presentCallback (e.g. Mafia 4) — zero overhead on HUDLess=1 games!
+    bool                 hudFixEnabled = true;
+    bool                 hudFixFailed = false;
+    bool                 hudFixLogged = false;
+    bool                 extraUavCapable = false;
+    bool                 hudRawUavCapable = false;
+    ID3D12Resource*      g0RawRing[RING_SLOTS] = {};
+    std::atomic<bool>    g0RawFilled[RING_SLOTS] = {};
+    ID3D12Resource*      curHudRaw = nullptr;
+    ID3D12Resource*      hudTex = nullptr;
+    ID3D12Device*        hudDev = nullptr;
+    ID3D12RootSignature* hudRootSig = nullptr;
+    ID3D12PipelineState* hudPso = nullptr;
+    ID3D12DescriptorHeap* hudHeap = nullptr;
+    UINT                 hudDescInc = 0;
+    int                  hudDescLayers = 0;
 };
 
 static EngineState g_mfg;
@@ -947,11 +1008,12 @@ static void markAmdAntiLag2Ext(void* pExt, bool isInterpolated) {
 static void initEngine(
     LogFn logFn, const std::string& iniPath, const OverlaySettings& initialCfg,
     const std::string& dllDir = "", const std::string& localDir = "", const std::string& exePath = "",
-    const char* version = "1.5.5.4-preview.2", bool enableTelemetry = true, bool enableGpuTimestamps = true,
+    const char* version = "1.5.5.4-preview.3", bool enableTelemetry = true, bool enableGpuTimestamps = true,
     bool blockInputInMenu = true)
 {
     g_mfg.log = logFn;
     g_mfg.iniPath = iniPath;
+    g_mfg.hudFixEnabled = (GetPrivateProfileIntA("Settings", "HudFix", 1, iniPath.c_str()) != 0);
     g_mfg.overlay.setInputBlockEnabled(blockInputInMenu);
     OverlaySettings cfg = initialCfg;
     if (cfg.selectedMode != MODE_DFG && (cfg.selectedMode < 2 || cfg.selectedMode > 6)) cfg.selectedMode = 2;
@@ -1158,7 +1220,13 @@ static void releaseExtraTextures() {
         for (int i = 0; i < MAX_EXTRA_FRAMES; i++) {
             if (g_mfg.extraRing[s][i]) { g_mfg.extraRing[s][i]->Release(); g_mfg.extraRing[s][i] = nullptr; }
         }
+        if (g_mfg.g0RawRing[s]) { g_mfg.g0RawRing[s]->Release(); g_mfg.g0RawRing[s] = nullptr; }
+        g_mfg.g0RawFilled[s].store(false, std::memory_order_release);
     }
+    if (g_mfg.hudTex) { g_mfg.hudTex->Release(); g_mfg.hudTex = nullptr; }
+    g_mfg.hudDescLayers = 0;
+    g_mfg.extraUavCapable = false;
+    g_mfg.hudRawUavCapable = false;
     g_mfg.extraLayersAlloc = 0;
     g_mfg.extraW = g_mfg.extraH = 0;
     g_mfg.extraFmt = DXGI_FORMAT_UNKNOWN;
@@ -1245,6 +1313,11 @@ static void releaseAllPresentObjects() {
     releasePresentGpuResources();
     g_mfg.tele.releaseGpu();
     g_mfg.lastFgDevice.store(nullptr, std::memory_order_release);
+    if (g_mfg.hudPso)     { g_mfg.hudPso->Release();     g_mfg.hudPso = nullptr; }
+    if (g_mfg.hudRootSig) { g_mfg.hudRootSig->Release(); g_mfg.hudRootSig = nullptr; }
+    if (g_mfg.hudHeap)    { g_mfg.hudHeap->Release();    g_mfg.hudHeap = nullptr; }
+    g_mfg.hudDev = nullptr;
+    g_mfg.hudDescLayers = 0;
     for (int i = 0; i < CMD_RING_SLOTS; i++) {
         if (g_mfg.cmdList[i])  { g_mfg.cmdList[i]->Release();  g_mfg.cmdList[i] = nullptr; }
         if (g_mfg.cmdAlloc[i]) { g_mfg.cmdAlloc[i]->Release(); g_mfg.cmdAlloc[i] = nullptr; }
@@ -1278,12 +1351,20 @@ static void releasePass190Set(EngineState::Pass190Set& s) {
     if (s.psoT75) { s.psoT75->Release(); s.psoT75 = nullptr; }
     if (s.psoT80) { s.psoT80->Release(); s.psoT80 = nullptr; }
     if (s.psoT83) { s.psoT83->Release(); s.psoT83 = nullptr; }
+    if (s.psoMulti3) { s.psoMulti3->Release(); s.psoMulti3 = nullptr; }
+    if (s.psoMulti4) { s.psoMulti4->Release(); s.psoMulti4 = nullptr; }
+    if (s.psoMulti5) { s.psoMulti5->Release(); s.psoMulti5 = nullptr; }
+    if (s.psoMulti6) { s.psoMulti6->Release(); s.psoMulti6 = nullptr; }
     s.psoStock190 = nullptr;
 }
 
 static void releaseContextPsos(EngineState::ContextPsos& cp) {
     releasePass190Set(cp.set4k);
     releasePass190Set(cp.set8k);
+    if (cp.multiRootSig) { cp.multiRootSig->Release(); cp.multiRootSig = nullptr; }
+    if (cp.multiHeap)    { cp.multiHeap->Release();    cp.multiHeap = nullptr; }
+    cp.multiDescInc = 0;
+    cp.multiSliceSeq = 0;
     if (cp.scale.cbBuf) { cp.scale.cbBuf->Release(); cp.scale.cbBuf = nullptr; }
     cp.scale.slot75 = {};
     cp.scale.slot50 = {};
@@ -1735,18 +1816,127 @@ static void onPass190Created(
             registerMlfgPassPso(190, dst.psoT80); registerMlfgPassPso(190, dst.psoT83);
         }
     }
-    if (g_mfg.log) {
-        g_mfg.log("[RDNA-MLFG] MFG: Cloned 10 %s pass190_t PSOs for 2x-6x (stock=%p t17=%p t20=%p t25=%p t33=%p t40=%p t60=%p t67=%p t75=%p t80=%p t83=%p)\n",
-            is8k ? "8K" : "4K", stockPso, dst.psoT17, dst.psoT20, dst.psoT25, dst.psoT33,
-            dst.psoT40, dst.psoT60, dst.psoT67, dst.psoT75, dst.psoT80, dst.psoT83);
+    // Build fused 1-dispatch multi-output RootSignature, DescriptorHeap, and PSOs (3X..6X)!
+    auto& pending = g_mfg.pendingCreatePsos;
+    if (!pending.multiRootSig) {
+        D3D12_DESCRIPTOR_RANGE uavRange = {};
+        uavRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+        uavRange.NumDescriptors = 7; // u0..u6
+        uavRange.BaseShaderRegister = 0;
+        uavRange.OffsetInDescriptorsFromTableStart = 0;
+
+        D3D12_DESCRIPTOR_RANGE srvRange = {};
+        srvRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+        srvRange.NumDescriptors = 7; // t1..t7
+        srvRange.BaseShaderRegister = 1;
+        srvRange.OffsetInDescriptorsFromTableStart = 0;
+
+        D3D12_ROOT_PARAMETER params[5] = {};
+        params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        params[0].DescriptorTable = {1, &uavRange};
+        params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        params[1].DescriptorTable = {1, &srvRange};
+        params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+        params[2].Descriptor = {0, 0}; // b0
+        params[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        params[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+        params[3].Descriptor = {1, 0}; // b1
+        params[3].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        params[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+        params[4].Constants = {2, 0, 1}; // b2: writeHudRaw
+        params[4].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+        D3D12_STATIC_SAMPLER_DESC samp = {};
+        samp.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+        samp.AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        samp.AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        samp.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        samp.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
+        samp.MaxLOD = D3D12_FLOAT32_MAX;
+        samp.ShaderRegister = 0;
+        samp.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+        D3D12_ROOT_SIGNATURE_DESC rsd = {};
+        rsd.NumParameters = 5;
+        rsd.pParameters = params;
+        rsd.NumStaticSamplers = 1;
+        rsd.pStaticSamplers = &samp;
+
+        ID3DBlob* sig = nullptr;
+        ID3DBlob* sigErr = nullptr;
+        if (SUCCEEDED(D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &sigErr)) && sig) {
+            dev->CreateRootSignature(0, sig->GetBufferPointer(), sig->GetBufferSize(), IID_PPV_ARGS(&pending.multiRootSig));
+            sig->Release();
+        }
+        if (sigErr) sigErr->Release();
     }
+    if (pending.multiRootSig && !pending.multiHeap) {
+        D3D12_DESCRIPTOR_HEAP_DESC hd = {};
+        hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        hd.NumDescriptors = 16 * 16; // 16 rotating slices x 16 descriptors (u0..u6 + t1..t7)
+        hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+        if (SUCCEEDED(dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&pending.multiHeap)))) {
+            pending.multiDescInc = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        }
+    }
+    if (pending.multiRootSig && pending.multiHeap) {
+        auto cloneMulti = [&](const uint8_t* bc, size_t len, const char* tag) -> ID3D12PipelineState* {
+            D3D12_COMPUTE_PIPELINE_STATE_DESC d = *desc;
+            d.pRootSignature = pending.multiRootSig;
+            d.CS.pShaderBytecode = bc;
+            d.CS.BytecodeLength = len;
+            ID3D12PipelineState* p = nullptr;
+            HRESULT hr = origCreateComputePSO(dev, &d, IID_PPV_ARGS(&p));
+            if (FAILED(hr) && g_mfg.log) {
+                g_mfg.log("[RDNA-MLFG] MFG ERROR: clone %s pass190_%s failed hr=0x%08lX\n", is8k ? "8K" : "4K", tag, hr);
+            }
+            return p;
+        };
+        if (is8k) {
+            dst.psoMulti3 = cloneMulti(k_mfg_pass190_8k_m3, sizeof(k_mfg_pass190_8k_m3), "m3");
+            dst.psoMulti4 = cloneMulti(k_mfg_pass190_8k_m4, sizeof(k_mfg_pass190_8k_m4), "m4");
+            dst.psoMulti5 = cloneMulti(k_mfg_pass190_8k_m5, sizeof(k_mfg_pass190_8k_m5), "m5");
+            dst.psoMulti6 = cloneMulti(k_mfg_pass190_8k_m6, sizeof(k_mfg_pass190_8k_m6), "m6");
+        } else {
+            dst.psoMulti3 = cloneMulti(k_mfg_pass190_m3, sizeof(k_mfg_pass190_m3), "m3");
+            dst.psoMulti4 = cloneMulti(k_mfg_pass190_m4, sizeof(k_mfg_pass190_m4), "m4");
+            dst.psoMulti5 = cloneMulti(k_mfg_pass190_m5, sizeof(k_mfg_pass190_m5), "m5");
+            dst.psoMulti6 = cloneMulti(k_mfg_pass190_m6, sizeof(k_mfg_pass190_m6), "m6");
+        }
+    }
+    if (g_mfg.log) {
+        g_mfg.log("[RDNA-MLFG] MFG: Cloned 10+4 %s pass190 PSOs (stock=%p fused m3=%p m4=%p m5=%p m6=%p)\n",
+            is8k ? "8K" : "4K", stockPso, dst.psoMulti3, dst.psoMulti4, dst.psoMulti5, dst.psoMulti6);
+    }
+}
+
+static DXGI_FORMAT hudFixStripSrgb(DXGI_FORMAT f) {
+    if (f == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB || f == DXGI_FORMAT_R8G8B8A8_TYPELESS) return DXGI_FORMAT_R8G8B8A8_UNORM;
+    if (f == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB || f == DXGI_FORMAT_B8G8R8A8_TYPELESS) return DXGI_FORMAT_B8G8R8A8_UNORM;
+    if (f == DXGI_FORMAT_R10G10B10A2_TYPELESS)  return DXGI_FORMAT_R10G10B10A2_UNORM;
+    if (f == DXGI_FORMAT_R16G16B16A16_TYPELESS) return DXGI_FORMAT_R16G16B16A16_FLOAT;
+    return f;
+}
+
+static bool hudFixFormatOk(DXGI_FORMAT f) {
+    f = hudFixStripSrgb(f);
+    return f == DXGI_FORMAT_R10G10B10A2_UNORM || f == DXGI_FORMAT_R16G16B16A16_FLOAT ||
+           f == DXGI_FORMAT_R8G8B8A8_UNORM    || f == DXGI_FORMAT_B8G8R8A8_UNORM ||
+           f == DXGI_FORMAT_R11G11B10_FLOAT;
 }
 
 static bool ensureExtraTextures(ID3D12Device* dev, ID3D12Resource* refOut, int neededLayers) {
     if (!dev || !refOut) return false;
     neededLayers = std::clamp(neededLayers, 1, MAX_EXTRA_FRAMES);
     D3D12_RESOURCE_DESC rd = refOut->GetDesc();
-    if (g_mfg.extraW != (UINT)rd.Width || g_mfg.extraH != rd.Height || g_mfg.extraFmt != rd.Format) {
+    // Enable UAV on ALL games whose output format supports UAV -> powers fused 1-dispatch pass190_multi (zero CopyResource!)
+    const bool needUav = hudFixFormatOk(rd.Format);
+    const DXGI_FORMAT wantFmt = needUav ? hudFixStripSrgb(rd.Format) : rd.Format;
+    if (g_mfg.extraW != (UINT)rd.Width || g_mfg.extraH != rd.Height ||
+        (g_mfg.extraFmt != wantFmt && g_mfg.extraFmt != rd.Format) ||
+        (needUav && g_mfg.extraLayersAlloc > 0 && !g_mfg.extraUavCapable)) {
         releaseExtraTextures();
     }
     if (g_mfg.extraLayersAlloc >= neededLayers && g_mfg.extraRing[0][neededLayers - 1]) {
@@ -1757,11 +1947,24 @@ static bool ensureExtraTextures(ID3D12Device* dev, ID3D12Resource* refOut, int n
     nd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
     nd.Width = rd.Width; nd.Height = rd.Height;
     nd.DepthOrArraySize = 1; nd.MipLevels = 1;
-    nd.Format = rd.Format; nd.SampleDesc.Count = 1;
+    nd.SampleDesc.Count = 1;
+    if (g_mfg.extraLayersAlloc == 0) {
+        g_mfg.extraUavCapable = needUav;
+    }
+    nd.Format = g_mfg.extraUavCapable ? hudFixStripSrgb(rd.Format) : rd.Format;
+    nd.Flags = g_mfg.extraUavCapable ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE;
     for (int i = g_mfg.extraLayersAlloc; i < neededLayers; i++) {
         for (int s = 0; s < RING_SLOTS; s++) {
-            if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &nd,
-                    D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&g_mfg.extraRing[s][i])))) {
+            HRESULT hrc = dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &nd,
+                    D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&g_mfg.extraRing[s][i]));
+            if (FAILED(hrc) && nd.Flags != D3D12_RESOURCE_FLAG_NONE) {
+                g_mfg.extraUavCapable = false;
+                nd.Format = rd.Format;
+                nd.Flags = D3D12_RESOURCE_FLAG_NONE;
+                hrc = dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &nd,
+                    D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&g_mfg.extraRing[s][i]));
+            }
+            if (FAILED(hrc)) {
                 // Clean up partially allocated layer i without breaking previously allocated layers!
                 for (int k = 0; k < s; k++) {
                     if (g_mfg.extraRing[k][i]) { g_mfg.extraRing[k][i]->Release(); g_mfg.extraRing[k][i] = nullptr; }
@@ -1773,7 +1976,7 @@ static bool ensureExtraTextures(ID3D12Device* dev, ID3D12Resource* refOut, int n
     }
     g_mfg.extraW = (UINT)rd.Width;
     g_mfg.extraH = rd.Height;
-    g_mfg.extraFmt = rd.Format;
+    g_mfg.extraFmt = nd.Format;
     if (g_mfg.log) {
         g_mfg.log("[RDNA-MLFG] MFG: Allocated %dx%d ring buffers lazily (%ux%u fmt=%d)\n",
             RING_SLOTS, g_mfg.extraLayersAlloc, g_mfg.extraW, g_mfg.extraH, (int)g_mfg.extraFmt);
@@ -1831,6 +2034,278 @@ static void submitPresentCmdAsync(uint32_t slot) {
     UINT64 fv = ++g_mfg.fenceVal;
     g_mfg.presentQueue->Signal(g_mfg.fence, fv);
     g_mfg.cmdFenceVal[slot] = fv;
+}
+
+// ============================================================================
+// HUD-Fix: fused 1-dispatch GPU UI transfer onto G1..G4 (no game callback re-entry!)
+// ============================================================================
+static const char kHudFixHlsl[] =
+    "Texture2D<float4> HudSrc : register(t0);\n"
+    "Texture2D<float4> RawSrc : register(t1);\n"
+    "RWTexture2D<float4> Dst0 : register(u0);\n"
+    "RWTexture2D<float4> Dst1 : register(u1);\n"
+    "RWTexture2D<float4> Dst2 : register(u2);\n"
+    "RWTexture2D<float4> Dst3 : register(u3);\n"
+    "cbuffer C : register(b0) { uint W; uint H; float Thr; uint Cnt; };\n"
+    "float DiffAt(int2 p) {\n"
+    "  p = clamp(p, int2(0, 0), int2((int)W - 1, (int)H - 1));\n"
+    "  float3 d = abs(HudSrc[p].rgb - RawSrc[p].rgb);\n"
+    "  return max(d.r, max(d.g, d.b));\n"
+    "}\n"
+    "[numthreads(8, 8, 1)]\n"
+    "void main(uint3 id : SV_DispatchThreadID) {\n"
+    "  if (id.x >= W || id.y >= H) return;\n"
+    "  int2 p = int2(id.xy);\n"
+    "  float m = 0.0f;\n"
+    "  [unroll] for (int y = -1; y <= 1; y++) {\n"
+    "    [unroll] for (int x = -1; x <= 1; x++) { m = max(m, DiffAt(p + int2(x, y))); }\n"
+    "  }\n"
+    "  if (m > Thr) {\n"
+    "    float4 c = HudSrc[p];\n"
+    "    Dst0[id.xy] = c;\n"
+    "    if (Cnt > 1u) Dst1[id.xy] = c;\n"
+    "    if (Cnt > 2u) Dst2[id.xy] = c;\n"
+    "    if (Cnt > 3u) Dst3[id.xy] = c;\n"
+    "  }\n"
+    "}\n";
+
+static void hudFixDisable(const char* why) {
+    g_mfg.hudFixFailed = true;
+    if (g_mfg.log) g_mfg.log("[RDNA-MLFG] HUD-FIX: disabled (%s)\n", why);
+}
+
+static bool ensureHudFixPipeline(ID3D12Device* dev) {
+    if (g_mfg.hudFixFailed || !dev) return false;
+    if (g_mfg.hudPso && g_mfg.hudRootSig && g_mfg.hudHeap && g_mfg.hudDev == dev) return true;
+    if (g_mfg.hudPso)     { g_mfg.hudPso->Release();     g_mfg.hudPso = nullptr; }
+    if (g_mfg.hudRootSig) { g_mfg.hudRootSig->Release(); g_mfg.hudRootSig = nullptr; }
+    if (g_mfg.hudHeap)    { g_mfg.hudHeap->Release();    g_mfg.hudHeap = nullptr; }
+    g_mfg.hudDescLayers = 0;
+
+    using PfnD3DCompile = HRESULT (WINAPI*)(LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER_MACRO*, ID3DInclude*,
+                                            LPCSTR, LPCSTR, UINT, UINT, ID3DBlob**, ID3DBlob**);
+    HMODULE hc = LoadLibraryExA("d3dcompiler_47.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!hc) hc = LoadLibraryA("d3dcompiler_47.dll");
+    auto pCompile = hc ? (PfnD3DCompile)GetProcAddress(hc, "D3DCompile") : nullptr;
+    if (!pCompile) { hudFixDisable("d3dcompiler_47.dll not found"); return false; }
+
+    LARGE_INTEGER c0{}, c1{};
+    QueryPerformanceCounter(&c0);
+    ID3DBlob* cs = nullptr;
+    ID3DBlob* err = nullptr;
+    HRESULT hr = pCompile(kHudFixHlsl, sizeof(kHudFixHlsl) - 1, "noexcuse_hudfix", nullptr, nullptr,
+                          "main", "cs_5_0", (1u << 15), 0, &cs, &err);
+    QueryPerformanceCounter(&c1);
+    if (FAILED(hr) || !cs) {
+        if (g_mfg.log && err) g_mfg.log("[RDNA-MLFG] HUD-FIX: shader compile error: %s\n", (const char*)err->GetBufferPointer());
+        if (err) err->Release();
+        if (cs) cs->Release();
+        hudFixDisable("shader compile failed");
+        return false;
+    }
+    if (err) err->Release();
+
+    D3D12_DESCRIPTOR_RANGE ranges[2] = {};
+    ranges[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+    ranges[0].NumDescriptors = 2;
+    ranges[0].BaseShaderRegister = 0;
+    ranges[0].OffsetInDescriptorsFromTableStart = 0;
+    ranges[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+    ranges[1].NumDescriptors = MAX_EXTRA_FRAMES;
+    ranges[1].BaseShaderRegister = 0;
+    ranges[1].OffsetInDescriptorsFromTableStart = 2;
+    D3D12_ROOT_PARAMETER params[2] = {};
+    params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    params[0].Constants = {0, 0, 4};
+    params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    params[1].DescriptorTable = {2, ranges};
+    params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    D3D12_ROOT_SIGNATURE_DESC rsd = {};
+    rsd.NumParameters = 2;
+    rsd.pParameters = params;
+    ID3DBlob* sig = nullptr;
+    ID3DBlob* sigErr = nullptr;
+    hr = D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &sigErr);
+    if (sigErr) sigErr->Release();
+    if (FAILED(hr) || !sig) { cs->Release(); hudFixDisable("root signature serialize failed"); return false; }
+    hr = dev->CreateRootSignature(0, sig->GetBufferPointer(), sig->GetBufferSize(), IID_PPV_ARGS(&g_mfg.hudRootSig));
+    sig->Release();
+    if (FAILED(hr)) { cs->Release(); hudFixDisable("CreateRootSignature failed"); return false; }
+
+    D3D12_COMPUTE_PIPELINE_STATE_DESC pd = {};
+    pd.pRootSignature = g_mfg.hudRootSig;
+    pd.CS = {cs->GetBufferPointer(), cs->GetBufferSize()};
+    hr = dev->CreateComputePipelineState(&pd, IID_PPV_ARGS(&g_mfg.hudPso));
+    cs->Release();
+    if (FAILED(hr)) { hudFixDisable("CreateComputePipelineState failed"); return false; }
+
+    D3D12_DESCRIPTOR_HEAP_DESC hd = {};
+    hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    hd.NumDescriptors = RING_SLOTS * (2 + MAX_EXTRA_FRAMES);
+    hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    if (FAILED(dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&g_mfg.hudHeap)))) { hudFixDisable("CreateDescriptorHeap failed"); return false; }
+    g_mfg.hudDescInc = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    g_mfg.hudDev = dev;
+    if (g_mfg.log && g_mfg.qpcFreq.QuadPart > 0) {
+        g_mfg.log("[RDNA-MLFG] HUD-FIX: fused 1-dispatch pipeline ready (cs_5_0 compiled in %.1f ms)\n",
+            1000.0 * double(c1.QuadPart - c0.QuadPart) / double(g_mfg.qpcFreq.QuadPart));
+    }
+    return true;
+}
+
+static bool ensureHudRawTextures(ID3D12Device* dev) {
+    if (!dev || !g_mfg.extraUavCapable || g_mfg.extraW == 0) return false;
+    if (g_mfg.g0RawRing[RING_SLOTS - 1]) return true;
+    D3D12_HEAP_PROPERTIES hp = {D3D12_HEAP_TYPE_DEFAULT};
+    D3D12_RESOURCE_DESC nd = {};
+    nd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    nd.Width = g_mfg.extraW; nd.Height = g_mfg.extraH;
+    nd.DepthOrArraySize = 1; nd.MipLevels = 1;
+    nd.Format = hudFixStripSrgb(g_mfg.extraFmt); nd.SampleDesc.Count = 1;
+    nd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    bool uavOk = true;
+    for (int s = 0; s < RING_SLOTS; s++) {
+        if (g_mfg.g0RawRing[s]) continue;
+        HRESULT hrc = dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &nd,
+                D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&g_mfg.g0RawRing[s]));
+        if (FAILED(hrc) && nd.Flags != D3D12_RESOURCE_FLAG_NONE) {
+            uavOk = false;
+            nd.Format = g_mfg.extraFmt;
+            nd.Flags = D3D12_RESOURCE_FLAG_NONE;
+            hrc = dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &nd,
+                D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&g_mfg.g0RawRing[s]));
+        }
+        if (FAILED(hrc)) {
+            return false;
+        }
+        g_mfg.g0RawFilled[s].store(false, std::memory_order_release);
+    }
+    g_mfg.hudRawUavCapable = uavOk;
+    return true;
+}
+
+static bool hudFixWanted() {
+    return g_mfg.hudFixEnabled && !g_mfg.hudFixFailed && g_mfg.extraUavCapable &&
+           g_mfg.hasPresentCb.load(std::memory_order_acquire);
+}
+
+static void submitHudFix(ID3D12Resource* bb0, int slot, int cnt) {
+    if (!bb0 || slot < 0 || slot >= RING_SLOTS || cnt <= 0 || cnt > MAX_EXTRA_FRAMES) return;
+    if (!hudFixWanted() || !g_mfg.g0RawRing[slot] || !g_mfg.g0RawFilled[slot].load(std::memory_order_acquire)) return;
+    for (int e = 0; e < cnt; ++e) if (!g_mfg.extraRing[slot][e]) return;
+    ID3D12Device* dev = g_mfg.presentDev;
+    if (!ensureHudFixPipeline(dev)) return;
+
+    D3D12_RESOURCE_DESC bd = bb0->GetDesc();
+    if ((UINT)bd.Width != g_mfg.extraW || bd.Height != g_mfg.extraH || hudFixStripSrgb(bd.Format) != hudFixStripSrgb(g_mfg.extraFmt)) {
+        if (!g_mfg.hudFixLogged && g_mfg.log) {
+            g_mfg.hudFixLogged = true;
+            g_mfg.log("[RDNA-MLFG] HUD-FIX: skipped (backbuffer %llux%u fmt=%d != FG output %ux%u fmt=%d)\n",
+                (unsigned long long)bd.Width, bd.Height, (int)bd.Format, g_mfg.extraW, g_mfg.extraH, (int)g_mfg.extraFmt);
+        }
+        return;
+    }
+    if (!g_mfg.hudTex) {
+        D3D12_HEAP_PROPERTIES hp = {D3D12_HEAP_TYPE_DEFAULT};
+        D3D12_RESOURCE_DESC nd = {};
+        nd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        nd.Width = g_mfg.extraW; nd.Height = g_mfg.extraH;
+        nd.DepthOrArraySize = 1; nd.MipLevels = 1;
+        nd.Format = g_mfg.extraFmt; nd.SampleDesc.Count = 1;
+        if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &nd,
+                D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&g_mfg.hudTex)))) {
+            hudFixDisable("hudTex allocation failed");
+            return;
+        }
+        g_mfg.hudDescLayers = 0;
+    }
+    constexpr int STRIDE = 2 + MAX_EXTRA_FRAMES;
+    if (g_mfg.hudDescLayers != g_mfg.extraLayersAlloc) {
+        D3D12_CPU_DESCRIPTOR_HANDLE base = g_mfg.hudHeap->GetCPUDescriptorHandleForHeapStart();
+        D3D12_SHADER_RESOURCE_VIEW_DESC sv = {};
+        sv.Format = g_mfg.extraFmt;
+        sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        sv.Texture2D.MipLevels = 1;
+        D3D12_UNORDERED_ACCESS_VIEW_DESC uv = {};
+        uv.Format = g_mfg.extraFmt;
+        uv.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+        for (int s = 0; s < RING_SLOTS; s++) {
+            if (!g_mfg.g0RawRing[s] || !g_mfg.extraRing[s][0]) continue;
+            SIZE_T idx = (SIZE_T)(s * STRIDE);
+            D3D12_CPU_DESCRIPTOR_HANDLE h0 = {base.ptr + idx * g_mfg.hudDescInc};
+            dev->CreateShaderResourceView(g_mfg.hudTex, &sv, h0);
+            dev->CreateShaderResourceView(g_mfg.g0RawRing[s], &sv, {h0.ptr + g_mfg.hudDescInc});
+            for (int e = 0; e < MAX_EXTRA_FRAMES; e++) {
+                ID3D12Resource* target = (e < g_mfg.extraLayersAlloc && g_mfg.extraRing[s][e])
+                    ? g_mfg.extraRing[s][e] : g_mfg.extraRing[s][0];
+                dev->CreateUnorderedAccessView(target, nullptr, &uv, {h0.ptr + (SIZE_T)(2 + e) * g_mfg.hudDescInc});
+            }
+        }
+        g_mfg.hudDescLayers = g_mfg.extraLayersAlloc;
+    }
+
+    uint32_t cmdSlot = 0;
+    ID3D12GraphicsCommandList* cl = beginPresentCmd(cmdSlot);
+    ID3D12Resource* raw = g_mfg.g0RawRing[slot];
+
+    D3D12_RESOURCE_BARRIER b1[2] = {};
+    b1[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b1[0].Transition = {bb0, 0, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE};
+    b1[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b1[1].Transition = {g_mfg.hudTex, 0, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST};
+    cl->ResourceBarrier(2, b1);
+    cl->CopyResource(g_mfg.hudTex, bb0);
+
+    D3D12_RESOURCE_BARRIER b2[3 + MAX_EXTRA_FRAMES] = {};
+    UINT n2 = 0;
+    b2[n2].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b2[n2++].Transition = {bb0, 0, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT};
+    b2[n2].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b2[n2++].Transition = {g_mfg.hudTex, 0, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+    b2[n2].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b2[n2++].Transition = {raw, 0, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+    for (int e = 0; e < cnt; ++e) {
+        b2[n2].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b2[n2++].Transition = {g_mfg.extraRing[slot][e], 0, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+    }
+    cl->ResourceBarrier(n2, b2);
+
+    ID3D12DescriptorHeap* heaps[] = {g_mfg.hudHeap};
+    cl->SetDescriptorHeaps(1, heaps);
+    cl->SetComputeRootSignature(g_mfg.hudRootSig);
+    cl->SetPipelineState(g_mfg.hudPso);
+    const float thr = (g_mfg.extraFmt == DXGI_FORMAT_R10G10B10A2_UNORM) ? (2.5f / 1023.0f)
+                    : (g_mfg.extraFmt == DXGI_FORMAT_R8G8B8A8_UNORM || g_mfg.extraFmt == DXGI_FORMAT_B8G8R8A8_UNORM) ? (2.5f / 255.0f)
+                    : 0.004f;
+    uint32_t thrBits = 0;
+    memcpy(&thrBits, &thr, sizeof(thrBits));
+    const uint32_t consts[4] = {g_mfg.extraW, g_mfg.extraH, thrBits, (uint32_t)cnt};
+    cl->SetComputeRoot32BitConstants(0, 4, consts, 0);
+    const D3D12_GPU_DESCRIPTOR_HANDLE gbase = g_mfg.hudHeap->GetGPUDescriptorHandleForHeapStart();
+    D3D12_GPU_DESCRIPTOR_HANDLE gh = {gbase.ptr + (UINT64)(slot * STRIDE) * g_mfg.hudDescInc};
+    cl->SetComputeRootDescriptorTable(1, gh);
+    cl->Dispatch((g_mfg.extraW + 7u) / 8u, (g_mfg.extraH + 7u) / 8u, 1);
+
+    D3D12_RESOURCE_BARRIER b3[2 + MAX_EXTRA_FRAMES] = {};
+    UINT n3 = 0;
+    b3[n3].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b3[n3++].Transition = {g_mfg.hudTex, 0, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON};
+    b3[n3].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b3[n3++].Transition = {raw, 0, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON};
+    for (int e = 0; e < cnt; ++e) {
+        b3[n3].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b3[n3++].Transition = {g_mfg.extraRing[slot][e], 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON};
+    }
+    cl->ResourceBarrier(n3, b3);
+    submitPresentCmdAsync(cmdSlot);
+
+    if (!g_mfg.hudFixLogged && g_mfg.log) {
+        g_mfg.hudFixLogged = true;
+        g_mfg.log("[RDNA-MLFG] HUD-FIX: ACTIVE (1-dispatch G0 UI -> %d extra frame(s), %ux%u fmt=%d thr=%.4f)\n",
+            cnt, g_mfg.extraW, g_mfg.extraH, (int)g_mfg.extraFmt, thr);
+    }
 }
 
 static HANDLE getThreadHiResTimer() {
@@ -1922,7 +2397,7 @@ static void recordCopy(ID3D12GraphicsCommandList* cl, ID3D12Resource* dst, ID3D1
         sh = sd.Height;
         sfmt = sd.Format;
     }
-    if (sw == g_mfg.cachedBbW && sh == g_mfg.cachedBbH && sfmt == g_mfg.cachedBbFmt) {
+    if (sw == g_mfg.cachedBbW && sh == g_mfg.cachedBbH && hudFixStripSrgb(sfmt) == hudFixStripSrgb(g_mfg.cachedBbFmt)) {
         cl->CopyResource(dst, src);
     } else {
         UINT cw = std::min(sw, g_mfg.cachedBbW);
@@ -2052,6 +2527,137 @@ static void STDMETHODCALLTYPE hook_MfgSetPSO(ID3D12GraphicsCommandList* cl, ID3D
     psoFn(cl, pso);
 }
 
+static EngineState::PfnDevCopySimple resolveDevCopySimple(ID3D12Device* dev) {
+    auto fn = g_mfg.origDevCopySimple.load(std::memory_order_relaxed);
+    const int ovCnt = g_mfg.devCopyOverrideCount.load(std::memory_order_relaxed);
+    if (ovCnt > 0 && dev) {
+        std::atomic_thread_fence(std::memory_order_acquire);
+        void** vt = *(void***)dev;
+        for (int i = 0; i < ovCnt; ++i) {
+            if (g_mfg.devCopyOverrides[i].vt == vt) {
+                return g_mfg.devCopyOverrides[i].orig.load(std::memory_order_acquire);
+            }
+        }
+    }
+    return fn;
+}
+
+static void STDMETHODCALLTYPE hook_MfgCopyDescSimple(
+    ID3D12Device* dev, UINT num,
+    D3D12_CPU_DESCRIPTOR_HANDLE dst, D3D12_CPU_DESCRIPTOR_HANDLE src,
+    D3D12_DESCRIPTOR_HEAP_TYPE heapType)
+{
+    if (heapType == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV &&
+        g_mfg.curDispatchCl.load(std::memory_order_acquire) != nullptr &&
+        GetCurrentThreadId() == g_mfg.curDispatchTid.load(std::memory_order_relaxed))
+    {
+        uint32_t w = (g_mfg.recentCopyHead++) & (EngineState::RECENT_COPY_CAP - 1u);
+        g_mfg.recentCopies[w] = { dst.ptr, src.ptr, num };
+    }
+    auto origFn = resolveDevCopySimple(dev);
+    origFn(dev, num, dst, src, heapType);
+}
+
+static bool ensureDevCopyHookedLocked(ID3D12Device* dev) {
+    if (!dev) return false;
+    void** dvt = *(void***)dev;
+    if (!dvt) return false;
+    auto curFn = (EngineState::PfnDevCopySimple)dvt[24];
+    if (curFn == &hook_MfgCopyDescSimple) return true;
+    if (!curFn) return false;
+
+    auto primFn = g_mfg.origDevCopySimple.load(std::memory_order_relaxed);
+    const int ovCnt = g_mfg.devCopyOverrideCount.load(std::memory_order_relaxed);
+    if (!primFn) {
+        g_mfg.origDevCopySimple.store(curFn, std::memory_order_release);
+    } else if (curFn != primFn) {
+        int found = -1;
+        for (int i = 0; i < ovCnt; ++i) {
+            if (g_mfg.devCopyOverrides[i].vt == dvt) {
+                g_mfg.devCopyOverrides[i].orig.store(curFn, std::memory_order_release);
+                found = i;
+                break;
+            }
+        }
+        if (found < 0) {
+            if (ovCnt >= EngineState::MAX_DEV_COPY_OVERRIDES) return false;
+            g_mfg.devCopyOverrides[ovCnt].vt = dvt;
+            g_mfg.devCopyOverrides[ovCnt].orig.store(curFn, std::memory_order_release);
+            g_mfg.devCopyOverrideCount.store(ovCnt + 1, std::memory_order_release);
+        }
+    }
+    DWORD oldP = 0;
+    if (!VirtualProtect(&dvt[24], sizeof(void*), PAGE_READWRITE, &oldP)) return false;
+    InterlockedExchangePointer(&dvt[24], (void*)&hook_MfgCopyDescSimple);
+    if (oldP != PAGE_READWRITE) VirtualProtect(&dvt[24], sizeof(void*), oldP, &oldP);
+    return true;
+}
+
+static void STDMETHODCALLTYPE hook_MfgSetHeaps(ID3D12GraphicsCommandList* cl, UINT numHeaps, ID3D12DescriptorHeap* const* heaps) {
+    if (cl == g_mfg.curDispatchCl.load(std::memory_order_acquire) && heaps && numHeaps > 0) {
+        const UINT cnt = std::min<UINT>(numHeaps, 2u);
+        g_mfg.curAmdHeapCount = cnt;
+        for (UINT i = 0; i < cnt; ++i) {
+            g_mfg.curAmdHeaps[i] = heaps[i];
+            if (heaps[i] && heaps[i]->GetDesc().Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
+                g_mfg.curAmdHeapCpu = heaps[i]->GetCPUDescriptorHandleForHeapStart().ptr;
+                g_mfg.curAmdHeapGpu = heaps[i]->GetGPUDescriptorHandleForHeapStart().ptr;
+            }
+        }
+    }
+    auto fn = g_mfg.origSetHeaps.load(std::memory_order_relaxed);
+    const int ovCnt = g_mfg.clVtOverrideCount.load(std::memory_order_relaxed);
+    if (ovCnt > 0) {
+        std::atomic_thread_fence(std::memory_order_acquire);
+        void** vt = *(void***)cl;
+        for (int i = 0; i < ovCnt; ++i) {
+            if (g_mfg.clVtOverrides[i].vt == vt) {
+                fn = g_mfg.clVtOverrides[i].origSetHeaps.load(std::memory_order_acquire);
+                break;
+            }
+        }
+    }
+    fn(cl, numHeaps, heaps);
+}
+
+static void STDMETHODCALLTYPE hook_MfgSetRootSig(ID3D12GraphicsCommandList* cl, ID3D12RootSignature* rs) {
+    if (cl == g_mfg.curDispatchCl.load(std::memory_order_acquire)) {
+        g_mfg.curAmdRootSig = rs;
+    }
+    auto fn = g_mfg.origSetRootSig.load(std::memory_order_relaxed);
+    const int ovCnt = g_mfg.clVtOverrideCount.load(std::memory_order_relaxed);
+    if (ovCnt > 0) {
+        std::atomic_thread_fence(std::memory_order_acquire);
+        void** vt = *(void***)cl;
+        for (int i = 0; i < ovCnt; ++i) {
+            if (g_mfg.clVtOverrides[i].vt == vt) {
+                fn = g_mfg.clVtOverrides[i].origSetRootSig.load(std::memory_order_acquire);
+                break;
+            }
+        }
+    }
+    fn(cl, rs);
+}
+
+static void STDMETHODCALLTYPE hook_MfgSetRootTbl(ID3D12GraphicsCommandList* cl, UINT slot, D3D12_GPU_DESCRIPTOR_HANDLE gh) {
+    if (cl == g_mfg.curDispatchCl.load(std::memory_order_acquire) && slot < 4u) {
+        g_mfg.curAmdRootTbl[slot] = gh.ptr;
+    }
+    auto fn = g_mfg.origSetRootTbl.load(std::memory_order_relaxed);
+    const int ovCnt = g_mfg.clVtOverrideCount.load(std::memory_order_relaxed);
+    if (ovCnt > 0) {
+        std::atomic_thread_fence(std::memory_order_acquire);
+        void** vt = *(void***)cl;
+        for (int i = 0; i < ovCnt; ++i) {
+            if (g_mfg.clVtOverrides[i].vt == vt) {
+                fn = g_mfg.clVtOverrides[i].origSetRootTbl.load(std::memory_order_acquire);
+                break;
+            }
+        }
+    }
+    fn(cl, slot, gh);
+}
+
 static void STDMETHODCALLTYPE hook_MfgSetCBV(ID3D12GraphicsCommandList* cl, UINT slot, D3D12_GPU_VIRTUAL_ADDRESS addr) {
     if (cl == g_mfg.curDispatchCl.load(std::memory_order_acquire)) {
         const auto* cp = g_mfg.activeDispatchCtx;
@@ -2064,6 +2670,9 @@ static void STDMETHODCALLTYPE hook_MfgSetCBV(ID3D12GraphicsCommandList* cl, UINT
             if (isTensorSizes) {
                 addr = sl->cbGpuAddr;
             }
+        }
+        if (slot < 4u) {
+            g_mfg.curAmdCbv[slot] = addr;
         }
     }
     auto cbvFn = g_mfg.origSetCBV.load(std::memory_order_relaxed);
@@ -2079,6 +2688,163 @@ static void STDMETHODCALLTYPE hook_MfgSetCBV(ID3D12GraphicsCommandList* cl, UINT
         }
     }
     cbvFn(cl, slot, addr);
+}
+
+static bool tryFusedMultiDispatch(
+    ID3D12GraphicsCommandList* cl,
+    EngineState::ContextPsos* cp,
+    const EngineState::Pass190Set* ps,
+    ID3D12PipelineState* psoT50,
+    UINT gx, UINT gy, UINT gz,
+    int matchedOv,
+    EngineState::PfnClDispatch dispFn,
+    EngineState::PfnClSetPSO psoFn)
+{
+    if (!cp || !ps || !cp->fgDevice || !cp->multiRootSig || !cp->multiHeap || cp->multiDescInc == 0) return false;
+    if (!g_mfg.extraUavCapable || !g_mfg.curDispatchOut) return false;
+    if (g_mfg.curAmdHeapCount == 0 || g_mfg.curAmdHeapCpu == 0 || g_mfg.curAmdHeapGpu == 0 || !g_mfg.curAmdRootSig) return false;
+    if (g_mfg.curAmdRootTbl[0] < g_mfg.curAmdHeapGpu || g_mfg.curAmdRootTbl[1] < g_mfg.curAmdHeapGpu) return false;
+    if (g_mfg.curAmdCbv[2] == 0 || g_mfg.curAmdCbv[3] == 0) return false;
+
+    const int mult = g_mfg.curDispatchMult;
+    const int s    = g_mfg.curDispatchSlot;
+    const int extraCnt = mult - 2;
+    if (extraCnt < 1 || extraCnt > MAX_EXTRA_FRAMES || s < 0 || s >= RING_SLOTS) return false;
+    ID3D12PipelineState* multiPso = (mult == 3) ? ps->psoMulti3
+                                  : (mult == 4) ? ps->psoMulti4
+                                  : (mult == 5) ? ps->psoMulti5
+                                  : (mult == 6) ? ps->psoMulti6 : nullptr;
+    if (!multiPso) return false;
+    for (int e = 0; e < extraCnt; ++e) {
+        if (!g_mfg.extraRing[s][e]) return false;
+    }
+
+    auto copyFn = resolveDevCopySimple(cp->fgDevice);
+    if (!copyFn) return false;
+
+    const UINT inc = cp->multiDescInc;
+    const SIZE_T uavBaseCpu = g_mfg.curAmdHeapCpu + (SIZE_T)(g_mfg.curAmdRootTbl[0] - g_mfg.curAmdHeapGpu);
+    const SIZE_T srvBaseCpu = g_mfg.curAmdHeapCpu + (SIZE_T)(g_mfg.curAmdRootTbl[1] - g_mfg.curAmdHeapGpu);
+
+    auto findCapturedSrc = [&](SIZE_T targetDst) -> SIZE_T {
+        const uint32_t head = g_mfg.recentCopyHead;
+        const uint32_t avail = std::min<uint32_t>(head, EngineState::RECENT_COPY_CAP);
+        for (uint32_t k = 1; k <= avail; ++k) {
+            const auto& r = g_mfg.recentCopies[(head - k) & (EngineState::RECENT_COPY_CAP - 1u)];
+            if (r.num == 0) continue;
+            if (targetDst >= r.dst && targetDst < r.dst + (SIZE_T)r.num * inc) {
+                return r.src + (targetDst - r.dst);
+            }
+        }
+        return 0;
+    };
+
+    const SIZE_T capU0 = findCapturedSrc(uavBaseCpu + 0u * inc);
+    SIZE_T capT[7] = {};
+    for (int k = 0; k < 7; ++k) {
+        capT[k] = findCapturedSrc(srvBaseCpu + (SIZE_T)(k + 1) * inc);
+    }
+    if (capU0 == 0 || capT[0] == 0 || capT[1] == 0 || capT[2] == 0 || capT[3] == 0 || capT[4] == 0 || capT[5] == 0) {
+        if (!g_mfg.multiFallbackLogged && g_mfg.log) {
+            g_mfg.multiFallbackLogged = true;
+            g_mfg.log("[RDNA-MLFG] MFG: pass190_multi descriptor capture incomplete (u0=%d t1..t6=%d%d%d%d%d%d) -> fallback to multi-dispatch\n",
+                capU0 ? 1 : 0, capT[0]?1:0, capT[1]?1:0, capT[2]?1:0, capT[3]?1:0, capT[4]?1:0, capT[5]?1:0);
+        }
+        return false;
+    }
+    const bool hasT7 = (capT[6] != 0);
+    if (!hasT7) capT[6] = capT[1]; // safe valid dummy SRV when HUDLess=NO
+
+    const uint32_t sliceIdx = (cp->multiSliceSeq++) & 15u;
+    const SIZE_T sliceCpu = cp->multiHeap->GetCPUDescriptorHandleForHeapStart().ptr + (SIZE_T)(sliceIdx * 16u) * inc;
+    const UINT64 sliceGpu = cp->multiHeap->GetGPUDescriptorHandleForHeapStart().ptr + (UINT64)(sliceIdx * 16u) * inc;
+
+    // 1. Copy u0 (ScratchBuffer) & t1..t7 directly from AMD's non-shader-visible CPU heap into our shader-visible slice!
+    copyFn(cp->fgDevice, 1, {sliceCpu + 0u * inc}, {capU0}, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    for (int k = 0; k < 7; ++k) {
+        copyFn(cp->fgDevice, 1, {sliceCpu + (SIZE_T)(7 + k) * inc}, {capT[k]}, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    }
+
+    // 2. Create UAVs u1 (out0), u2..u5 (extraRing[s][0..3]), u6 (curHudRaw or dummy out0)
+    D3D12_UNORDERED_ACCESS_VIEW_DESC uavOut = {};
+    uavOut.Format = hudFixStripSrgb(g_mfg.curDispatchOut->GetDesc().Format);
+    uavOut.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+    cp->fgDevice->CreateUnorderedAccessView(g_mfg.curDispatchOut, nullptr, &uavOut, {sliceCpu + 1u * inc});
+
+    D3D12_UNORDERED_ACCESS_VIEW_DESC uavEx = {};
+    uavEx.Format = hudFixStripSrgb(g_mfg.extraFmt);
+    uavEx.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+    for (int e = 0; e < MAX_EXTRA_FRAMES; ++e) {
+        ID3D12Resource* res = (e < extraCnt) ? g_mfg.extraRing[s][e] : g_mfg.curDispatchOut;
+        const D3D12_UNORDERED_ACCESS_VIEW_DESC* vd = (e < extraCnt) ? &uavEx : &uavOut;
+        cp->fgDevice->CreateUnorderedAccessView(res, nullptr, vd, {sliceCpu + (SIZE_T)(2 + e) * inc});
+    }
+    const bool fuseHudRaw = (g_mfg.curHudRaw != nullptr && g_mfg.hudRawUavCapable);
+    cp->fgDevice->CreateUnorderedAccessView(
+        fuseHudRaw ? g_mfg.curHudRaw : g_mfg.curDispatchOut,
+        nullptr, fuseHudRaw ? &uavEx : &uavOut, {sliceCpu + 6u * inc});
+
+    auto setHeapsFn   = (matchedOv >= 0) ? g_mfg.clVtOverrides[matchedOv].origSetHeaps.load(std::memory_order_acquire)   : g_mfg.origSetHeaps.load(std::memory_order_relaxed);
+    auto setRootSigFn = (matchedOv >= 0) ? g_mfg.clVtOverrides[matchedOv].origSetRootSig.load(std::memory_order_acquire) : g_mfg.origSetRootSig.load(std::memory_order_relaxed);
+    auto setRootTblFn = (matchedOv >= 0) ? g_mfg.clVtOverrides[matchedOv].origSetRootTbl.load(std::memory_order_acquire) : g_mfg.origSetRootTbl.load(std::memory_order_relaxed);
+    auto cbvFn        = (matchedOv >= 0) ? g_mfg.clVtOverrides[matchedOv].origSetCBV.load(std::memory_order_acquire)     : g_mfg.origSetCBV.load(std::memory_order_relaxed);
+
+    // 3. Batch transition extraRing (+ curHudRaw if fused): COMMON -> UNORDERED_ACCESS
+    D3D12_RESOURCE_BARRIER bIn[MAX_EXTRA_FRAMES + 1] = {};
+    UINT nB = 0;
+    for (int e = 0; e < extraCnt; ++e) {
+        bIn[nB].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        bIn[nB++].Transition = {g_mfg.extraRing[s][e], D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+    }
+    if (fuseHudRaw) {
+        bIn[nB].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        bIn[nB++].Transition = {g_mfg.curHudRaw, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+    }
+    cl->ResourceBarrier(nB, bIn);
+
+    // 4. Bind fused pass190_multi pipeline & execute ONE SINGLE DISPATCH for all N-1 frames!
+    ID3D12DescriptorHeap* myHeaps[1] = { cp->multiHeap };
+    setHeapsFn(cl, 1, myHeaps);
+    setRootSigFn(cl, cp->multiRootSig);
+    psoFn(cl, multiPso);
+    setRootTblFn(cl, 0, {sliceGpu});
+    setRootTblFn(cl, 1, {sliceGpu + 7ULL * inc});
+    cbvFn(cl, 2, g_mfg.curAmdCbv[2]);
+    cbvFn(cl, 3, g_mfg.curAmdCbv[3]);
+    cl->SetComputeRoot32BitConstant(4, fuseHudRaw ? 1u : 0u, 0);
+    dispFn(cl, gx, gy, gz);
+
+    // 5. Batch transition extraRing (+ curHudRaw if fused): UNORDERED_ACCESS -> COMMON
+    D3D12_RESOURCE_BARRIER bOut[MAX_EXTRA_FRAMES + 1] = {};
+    for (UINT i = 0; i < nB; ++i) {
+        bOut[i] = bIn[i];
+        bOut[i].Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        bOut[i].Transition.StateAfter  = D3D12_RESOURCE_STATE_COMMON;
+    }
+    cl->ResourceBarrier(nB, bOut);
+
+    if (g_mfg.curHudRaw && !fuseHudRaw) {
+        copyOutToExtra(cl, g_mfg.curHudRaw);
+    }
+
+    // 6. Restore AMD's exact descriptor heap, root signature, PSO, and root bindings!
+    setHeapsFn(cl, g_mfg.curAmdHeapCount, g_mfg.curAmdHeaps);
+    setRootSigFn(cl, g_mfg.curAmdRootSig);
+    psoFn(cl, psoT50);
+    setRootTblFn(cl, 0, {g_mfg.curAmdRootTbl[0]});
+    setRootTblFn(cl, 1, {g_mfg.curAmdRootTbl[1]});
+    cbvFn(cl, 2, g_mfg.curAmdCbv[2]);
+    cbvFn(cl, 3, g_mfg.curAmdCbv[3]);
+
+    if (!g_mfg.multiDispatchLogged && g_mfg.log) {
+        g_mfg.multiDispatchLogged = true;
+        g_mfg.log("[RDNA-MLFG] MFG: Fused 1-dispatch pass190_multi ACTIVE (%dX -> %d frames, ZERO CopyResource, hudRawFused=%d, t7=%d)\n",
+            mult, mult - 1, fuseHudRaw ? 1 : 0, hasT7 ? 1 : 0);
+    }
+    g_mfg.dispatchedExtra = true;
+    return true;
 }
 
 static void STDMETHODCALLTYPE hook_MfgDispatch(ID3D12GraphicsCommandList* cl, UINT gx, UINT gy, UINT gz) {
@@ -2111,19 +2877,26 @@ static void STDMETHODCALLTYPE hook_MfgDispatch(ID3D12GraphicsCommandList* cl, UI
             // Eliminates savedLastTex + 2 full-frame 3D-queue CopyResource passes + 4 barriers EVERY frame!
             ID3D12PipelineState* psoT50 = (activeScaleSlot(cp->scale) && cp->hotSwap.psoPass190Scaled)
                 ? cp->hotSwap.psoPass190Scaled : ps->psoStock190;
+            // Fast path: FUSED 1-dispatch pass190_multi (writes u1..u5 + optional u6=g0Raw directly -> ZERO CopyResource!)
+            if (tryFusedMultiDispatch(cl, const_cast<EngineState::ContextPsos*>(cp), ps, psoT50, gx, gy, gz, matchedOv, dispFn, psoFn)) {
+                return;
+            }
+            auto finishExtraDispatch = [&]() {
+                if (g_mfg.curHudRaw) copyOutToExtra(cl, g_mfg.curHudRaw);
+                psoFn(cl, psoT50);
+                g_mfg.dispatchedExtra = true;
+            };
             if (g_mfg.curDispatchMult == 3 && ps->psoT33 && ps->psoT67 && g_mfg.extraRing[s][0]) {
                 psoFn(cl, ps->psoT67); dispFn(cl, gx, gy, gz); copyOutToExtra(cl, g_mfg.extraRing[s][0]);
                 psoFn(cl, ps->psoT33); dispFn(cl, gx, gy, gz);
-                psoFn(cl, psoT50);
-                g_mfg.dispatchedExtra = true;
+                finishExtraDispatch();
                 return;
             } else if (g_mfg.curDispatchMult == 4 && ps->psoT25 && ps->psoT75 &&
                        g_mfg.extraRing[s][0] && g_mfg.extraRing[s][1]) {
                 psoFn(cl, ps->psoT75); dispFn(cl, gx, gy, gz); copyOutToExtra(cl, g_mfg.extraRing[s][1]);
                 psoFn(cl, psoT50);     dispFn(cl, gx, gy, gz); copyOutToExtra(cl, g_mfg.extraRing[s][0]);
                 psoFn(cl, ps->psoT25); dispFn(cl, gx, gy, gz);
-                psoFn(cl, psoT50);
-                g_mfg.dispatchedExtra = true;
+                finishExtraDispatch();
                 return;
             } else if (g_mfg.curDispatchMult == 5 && ps->psoT20 && ps->psoT40 && ps->psoT60 && ps->psoT80 &&
                        g_mfg.extraRing[s][0] && g_mfg.extraRing[s][1] && g_mfg.extraRing[s][2]) {
@@ -2131,8 +2904,7 @@ static void STDMETHODCALLTYPE hook_MfgDispatch(ID3D12GraphicsCommandList* cl, UI
                 psoFn(cl, ps->psoT60); dispFn(cl, gx, gy, gz); copyOutToExtra(cl, g_mfg.extraRing[s][1]);
                 psoFn(cl, ps->psoT40); dispFn(cl, gx, gy, gz); copyOutToExtra(cl, g_mfg.extraRing[s][0]);
                 psoFn(cl, ps->psoT20); dispFn(cl, gx, gy, gz);
-                psoFn(cl, psoT50);
-                g_mfg.dispatchedExtra = true;
+                finishExtraDispatch();
                 return;
             } else if (g_mfg.curDispatchMult == 6 && ps->psoT17 && ps->psoT33 && ps->psoT67 && ps->psoT83 &&
                        g_mfg.extraRing[s][0] && g_mfg.extraRing[s][1] && g_mfg.extraRing[s][2] && g_mfg.extraRing[s][3]) {
@@ -2141,8 +2913,7 @@ static void STDMETHODCALLTYPE hook_MfgDispatch(ID3D12GraphicsCommandList* cl, UI
                 psoFn(cl, psoT50);     dispFn(cl, gx, gy, gz); copyOutToExtra(cl, g_mfg.extraRing[s][1]);
                 psoFn(cl, ps->psoT33); dispFn(cl, gx, gy, gz); copyOutToExtra(cl, g_mfg.extraRing[s][0]);
                 psoFn(cl, ps->psoT17); dispFn(cl, gx, gy, gz);
-                psoFn(cl, psoT50);
-                g_mfg.dispatchedExtra = true;
+                finishExtraDispatch();
                 return;
             }
         }
@@ -2172,34 +2943,52 @@ static bool ensureClVtableHookedLocked(ID3D12GraphicsCommandList* cl) {
     if (!clvt) return false;
 
     // 1. Live slot check (zero VirtualProtect, zero table scan; automatically catches heap-address reuse & Reset swaps!)
-    auto curDisp = (EngineState::PfnClDispatch)clvt[14];
-    auto curPso  = (EngineState::PfnClSetPSO)clvt[25];
-    auto curCbv  = (EngineState::PfnClSetCBV)clvt[37];
-    if (curDisp == &hook_MfgDispatch && curPso == &hook_MfgSetPSO && curCbv == &hook_MfgSetCBV) {
+    auto curDisp    = (EngineState::PfnClDispatch)clvt[14];
+    auto curPso     = (EngineState::PfnClSetPSO)clvt[25];
+    auto curHeaps   = (EngineState::PfnClSetHeaps)clvt[28];
+    auto curRootSig = (EngineState::PfnClSetRootSig)clvt[29];
+    auto curRootTbl = (EngineState::PfnClSetRootTbl)clvt[31];
+    auto curCbv     = (EngineState::PfnClSetCBV)clvt[37];
+    if (curDisp == &hook_MfgDispatch && curPso == &hook_MfgSetPSO &&
+        curHeaps == &hook_MfgSetHeaps && curRootSig == &hook_MfgSetRootSig &&
+        curRootTbl == &hook_MfgSetRootTbl && curCbv == &hook_MfgSetCBV) {
         return true;
     }
-    if (!curDisp || !curPso || !curCbv || curDisp == &hook_MfgDispatch || curPso == &hook_MfgSetPSO || curCbv == &hook_MfgSetCBV) {
+    if (!curDisp || !curPso || !curHeaps || !curRootSig || !curRootTbl || !curCbv ||
+        curDisp == &hook_MfgDispatch || curPso == &hook_MfgSetPSO ||
+        curHeaps == &hook_MfgSetHeaps || curRootSig == &hook_MfgSetRootSig ||
+        curRootTbl == &hook_MfgSetRootTbl || curCbv == &hook_MfgSetCBV) {
         return false;
     }
 
-    // 2. Deduplicate by actual implementation function triple (origDispatch, origSetPSO, origSetCBV):
-    auto primDisp = g_mfg.origDispatch.load(std::memory_order_relaxed);
-    auto primPso  = g_mfg.origSetPSO.load(std::memory_order_relaxed);
-    auto primCbv  = g_mfg.origSetCBV.load(std::memory_order_relaxed);
+    // 2. Deduplicate by actual implementation function tuple:
+    auto primDisp    = g_mfg.origDispatch.load(std::memory_order_relaxed);
+    auto primPso     = g_mfg.origSetPSO.load(std::memory_order_relaxed);
+    auto primHeaps   = g_mfg.origSetHeaps.load(std::memory_order_relaxed);
+    auto primRootSig = g_mfg.origSetRootSig.load(std::memory_order_relaxed);
+    auto primRootTbl = g_mfg.origSetRootTbl.load(std::memory_order_relaxed);
+    auto primCbv     = g_mfg.origSetCBV.load(std::memory_order_relaxed);
     const int ovCnt = g_mfg.clVtOverrideCount.load(std::memory_order_relaxed);
     bool isSharedFn = false;
 
-    if (!primDisp || !primPso || !primCbv) {
+    if (!primDisp || !primPso || !primCbv || !primHeaps || !primRootSig || !primRootTbl) {
         g_mfg.origDispatch.store(curDisp, std::memory_order_release);
         g_mfg.origSetPSO.store(curPso, std::memory_order_release);
+        g_mfg.origSetHeaps.store(curHeaps, std::memory_order_release);
+        g_mfg.origSetRootSig.store(curRootSig, std::memory_order_release);
+        g_mfg.origSetRootTbl.store(curRootTbl, std::memory_order_release);
         g_mfg.origSetCBV.store(curCbv, std::memory_order_release);
         isSharedFn = true;
-    } else if (curDisp == primDisp && curPso == primPso && curCbv == primCbv) {
+    } else if (curDisp == primDisp && curPso == primPso && curCbv == primCbv &&
+               curHeaps == primHeaps && curRootSig == primRootSig && curRootTbl == primRootTbl) {
         isSharedFn = true;
         for (int i = 0; i < ovCnt; ++i) {
             if (g_mfg.clVtOverrides[i].vt == clvt) {
                 g_mfg.clVtOverrides[i].origDispatch.store(curDisp, std::memory_order_release);
                 g_mfg.clVtOverrides[i].origSetPSO.store(curPso, std::memory_order_release);
+                g_mfg.clVtOverrides[i].origSetHeaps.store(curHeaps, std::memory_order_release);
+                g_mfg.clVtOverrides[i].origSetRootSig.store(curRootSig, std::memory_order_release);
+                g_mfg.clVtOverrides[i].origSetRootTbl.store(curRootTbl, std::memory_order_release);
                 g_mfg.clVtOverrides[i].origSetCBV.store(curCbv, std::memory_order_release);
                 break;
             }
@@ -2210,6 +2999,9 @@ static bool ensureClVtableHookedLocked(ID3D12GraphicsCommandList* cl) {
             if (g_mfg.clVtOverrides[i].vt == clvt) {
                 g_mfg.clVtOverrides[i].origDispatch.store(curDisp, std::memory_order_release);
                 g_mfg.clVtOverrides[i].origSetPSO.store(curPso, std::memory_order_release);
+                g_mfg.clVtOverrides[i].origSetHeaps.store(curHeaps, std::memory_order_release);
+                g_mfg.clVtOverrides[i].origSetRootSig.store(curRootSig, std::memory_order_release);
+                g_mfg.clVtOverrides[i].origSetRootTbl.store(curRootTbl, std::memory_order_release);
                 g_mfg.clVtOverrides[i].origSetCBV.store(curCbv, std::memory_order_release);
                 found = i;
                 break;
@@ -2226,6 +3018,9 @@ static bool ensureClVtableHookedLocked(ID3D12GraphicsCommandList* cl) {
             g_mfg.clVtOverrides[ovCnt].vt = clvt;
             g_mfg.clVtOverrides[ovCnt].origDispatch.store(curDisp, std::memory_order_release);
             g_mfg.clVtOverrides[ovCnt].origSetPSO.store(curPso, std::memory_order_release);
+            g_mfg.clVtOverrides[ovCnt].origSetHeaps.store(curHeaps, std::memory_order_release);
+            g_mfg.clVtOverrides[ovCnt].origSetRootSig.store(curRootSig, std::memory_order_release);
+            g_mfg.clVtOverrides[ovCnt].origSetRootTbl.store(curRootTbl, std::memory_order_release);
             g_mfg.clVtOverrides[ovCnt].origSetCBV.store(curCbv, std::memory_order_release);
             g_mfg.clVtOverrideCount.store(ovCnt + 1, std::memory_order_release);
         }
@@ -2235,6 +3030,9 @@ static bool ensureClVtableHookedLocked(ID3D12GraphicsCommandList* cl) {
     if (!VirtualProtect(&clvt[14], 26 * sizeof(void*), PAGE_READWRITE, &oldP)) return false;
     InterlockedExchangePointer(&clvt[14], (void*)&hook_MfgDispatch);
     InterlockedExchangePointer(&clvt[25], (void*)&hook_MfgSetPSO);
+    InterlockedExchangePointer(&clvt[28], (void*)&hook_MfgSetHeaps);
+    InterlockedExchangePointer(&clvt[29], (void*)&hook_MfgSetRootSig);
+    InterlockedExchangePointer(&clvt[31], (void*)&hook_MfgSetRootTbl);
     InterlockedExchangePointer(&clvt[37], (void*)&hook_MfgSetCBV);
     if (oldP != PAGE_READWRITE) {
         VirtualProtect(&clvt[14], 26 * sizeof(void*), oldP, &oldP);
@@ -2830,6 +3628,7 @@ static HRESULT handleRealPresent(
         UINT idx0 = sc4->GetCurrentBackBufferIndex();
         ID3D12Resource* bb0 = nullptr;
         if (SUCCEEDED(sc4->GetBuffer(idx0, IID_PPV_ARGS(&bb0))) && bb0 && ensurePresentCmd(bb0)) {
+            submitHudFix(bb0, ent.ringSlot, ent.extraCnt);
             if (needOverlay) {
                 submitSubFrameBlitAsync(bb0, nullptr, D3D12_RESOURCE_STATE_COMMON, true, true);
             }
@@ -3524,6 +4323,7 @@ static uint32_t dispatchFrameGenMfg(
     bool clHooked = false;
     int slot = -1;
     int effMult = mult;
+    ID3D12Resource* hudRawTarget = nullptr;
     if (cp && fgDev &&
         !g_mfg.scShuttingDown.load(std::memory_order_seq_cst) &&
         !g_mfg.scResizing.load(std::memory_order_seq_cst))
@@ -3535,8 +4335,12 @@ static uint32_t dispatchFrameGenMfg(
         if (wantMfg || wantScale || wantPsoOv) {
             effMult = wantMfg ? mult : 2;
             slot = wantMfg ? (int)(g_mfg.writeSlotSeq.fetch_add(1, std::memory_order_relaxed) % RING_SLOTS) : -1;
+            if (wantMfg && slot >= 0 && hudFixWanted() && ensureHudRawTextures(fgDev)) {
+                hudRawTarget = g_mfg.g0RawRing[slot];
+            }
             g_mfg.activeDispatchCtx = cp;
             clHooked = ensureClVtableHookedLocked(cl);
+            if (wantMfg) ensureDevCopyHookedLocked(fgDev);
             readyHook = true;
         }
     }
@@ -3556,13 +4360,26 @@ static uint32_t dispatchFrameGenMfg(
         return rc;
     }
 
+    if (slot >= 0 && slot < RING_SLOTS) {
+        g_mfg.g0RawFilled[slot].store(false, std::memory_order_release);
+    }
     g_mfg.curClPso = nullptr;
     g_mfg.curClPassId = -1;
     g_mfg.curDispatchOut = out0;
     g_mfg.curDispatchMult = effMult;
     g_mfg.curDispatchSlot = slot;
+    g_mfg.curHudRaw = hudRawTarget;
     g_mfg.dispatchedExtra = false;
+    g_mfg.recentCopyHead = 0;
+    memset(g_mfg.recentCopies, 0, sizeof(g_mfg.recentCopies));
+    g_mfg.curAmdHeapCount = 0;
+    g_mfg.curAmdHeapCpu = 0;
+    g_mfg.curAmdHeapGpu = 0;
+    g_mfg.curAmdRootSig = nullptr;
+    memset(g_mfg.curAmdRootTbl, 0, sizeof(g_mfg.curAmdRootTbl));
+    memset(g_mfg.curAmdCbv, 0, sizeof(g_mfg.curAmdCbv));
     if (clHooked) {
+        g_mfg.curDispatchTid.store(GetCurrentThreadId(), std::memory_order_release);
         g_mfg.curDispatchCl.store(cl, std::memory_order_release);
     }
 
@@ -3574,7 +4391,13 @@ static uint32_t dispatchFrameGenMfg(
     g_mfg.tele.gpuTs.endMlfg(cl, tsSlot);
 
     g_mfg.curDispatchCl.store(nullptr, std::memory_order_release);
+    g_mfg.curDispatchTid.store(0, std::memory_order_release);
     g_mfg.activeDispatchCtx = nullptr;
+    const bool didHudRaw = (rc == 0 && g_mfg.dispatchedExtra && g_mfg.curHudRaw != nullptr && slot >= 0 && slot < RING_SLOTS);
+    g_mfg.curHudRaw = nullptr;
+    if (didHudRaw) {
+        g_mfg.g0RawFilled[slot].store(true, std::memory_order_release);
+    }
 
     if (g_mfg.qpcFreq.QuadPart > 0) {
         g_mfg.lastDispatchMs.store(1000.0 * double(d1.QuadPart - d0.QuadPart) / double(g_mfg.qpcFreq.QuadPart), std::memory_order_relaxed);
