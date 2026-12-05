@@ -1,6 +1,7 @@
 # Build outputs & generated shader artifacts (built locally via scripts/build.ps1)
 build/
 dist/
+MEMORY.md
 *_orig.dll
 *.o
 *.res

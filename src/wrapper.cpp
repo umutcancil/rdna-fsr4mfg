@@ -258,6 +258,7 @@ static bool g_cfgEnablePacingStats = false;
 static bool g_cfgDebugPacingLines  = false;
 static bool g_cfgGpuTimestamps    = true;
 static bool g_cfgTelemetry        = true;
+static bool g_cfgBlockInputInMenu = true;
 static int  g_cfgAutoVrrCap        = mfg::VRR_AUTO; // 0=MANUAL, 1=AUTO, 2=OFF (uncapped)
 static int  g_cfgTargetBaseFps     = 0;
 static int  g_cfgFrameGenMultiplier = 2;
@@ -526,6 +527,7 @@ static void ensureLoaded() {
         g_cfgDebugPacingLines  = readBoolEnvOrIni("MLFG_DEBUG_PACING",  iniPath.c_str(), "DebugPacingLines",  false);
         g_cfgGpuTimestamps     = readBoolEnvOrIni("MLFG_GPU_TIMESTAMPS", iniPath.c_str(), "GpuTimestamps",    true);
         g_cfgTelemetry         = readBoolEnvOrIni("MLFG_TELEMETRY",     iniPath.c_str(), "Telemetry",         true);
+        g_cfgBlockInputInMenu  = readBoolEnvOrIni("MLFG_BLOCK_INPUT_IN_MENU", iniPath.c_str(), "BlockInputInMenu", true);
         {
             char vbuf[32] = {};
             int vmode = mfg::VRR_AUTO;
@@ -591,15 +593,15 @@ static void ensureLoaded() {
         }
         char exePath[MAX_PATH] = {};
         GetModuleFileNameA(nullptr, exePath, MAX_PATH);
-        const char* kBanner = "NoExcuse v1.5.5.3 (noexcuse-fg | RDNA-MLFG-MFG-6X)";
+        const char* kBanner = "NoExcuse v1.5.5.4-preview.1 (noexcuse-fg | RDNA-MLFG-MFG-6X)";
         logMsg("[RDNA-MLFG] %s Initializing (mode=%s self=%s pid=%lu exe=%s dir=%s scratchTarget=%llu B)\n",
             kBanner, g_monolithicMode ? "MONOLITHIC(amd_fidelityfx_dx12)" : "MODULAR(framegeneration)",
             selfFileName.c_str(), (unsigned long)GetCurrentProcessId(), exePath, dir.c_str(), (unsigned long long)NEW_SCRATCH_SIZE);
-        mfg::initEngine(logMsg, iniPath, initOverlayCfg, dir, g_localDir, exePath, "1.5.5.3", g_cfgTelemetry, g_cfgGpuTimestamps);
+        mfg::initEngine(logMsg, iniPath, initOverlayCfg, dir, g_localDir, exePath, "1.5.5.4-preview.1", g_cfgTelemetry, g_cfgGpuTimestamps, g_cfgBlockInputInMenu);
         mfg::setRdna2HotSwapCallbacks(ensureR2PackBySet, lookupR2ShaderBySet, quantizeR2ArenaCallback);
-        logMsg("[RDNA-MLFG] Config: FrameGenMultiplier=%dx AutoVrrCap=%d ForceSyncPacing=%d TargetBaseFps=%d EnablePacingStats=%d DebugPacingLines=%d ForceRDNA2=%d RDNA2Int8=%d NeuralScale=%d AllowAbove4K=%d DisableLog=%d GpuTimestamps=%d Telemetry=%d (ini=%s)\n",
+        logMsg("[RDNA-MLFG] Config: FrameGenMultiplier=%dx AutoVrrCap=%d ForceSyncPacing=%d TargetBaseFps=%d EnablePacingStats=%d DebugPacingLines=%d ForceRDNA2=%d RDNA2Int8=%d NeuralScale=%d AllowAbove4K=%d DisableLog=%d GpuTimestamps=%d Telemetry=%d BlockInputInMenu=%d (ini=%s)\n",
             g_cfgFrameGenMultiplier, (int)g_cfgAutoVrrCap, (int)g_cfgForceSync, g_cfgTargetBaseFps, (int)g_cfgEnablePacingStats, (int)g_cfgDebugPacingLines,
-            (int)g_cfgForceRdna2, (int)g_cfgRdna2Int8, (int)g_cfgNeuralScale, (int)g_cfgAllowAbove4K, (int)g_cfgDisableLog, (int)g_cfgGpuTimestamps, (int)g_cfgTelemetry, iniPath.c_str());
+            (int)g_cfgForceRdna2, (int)g_cfgRdna2Int8, (int)g_cfgNeuralScale, (int)g_cfgAllowAbove4K, (int)g_cfgDisableLog, (int)g_cfgGpuTimestamps, (int)g_cfgTelemetry, (int)g_cfgBlockInputInMenu, iniPath.c_str());
 
         // In Monolithic mode (amd_fidelityfx_dx12.dll), load the game's original monolithic DLL for Upscaler & non-FG effects
         if (g_monolithicMode) {
@@ -1839,6 +1841,7 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID) {
         g_selfMod = hinst;
         DisableThreadLibraryCalls(hinst);
     } else if (reason == DLL_PROCESS_DETACH) {
+        mfg::OverlayInputBlocker::instance().detachAll();
         mfg::flushPendingIniSave(true);
         mfg::flushSessionBenchmark("dll-detach");
         if (g_cfgEnablePacingStats) flushPacingReport("detach", true);

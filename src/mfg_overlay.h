@@ -13,11 +13,351 @@
 #include <cstring>
 #include <cmath>
 #include <atomic>
+#include <mutex>
 #include <algorithm>
 
 #include "mfg_overlay_shader.h"
 
 namespace mfg {
+
+#ifndef WM_MOUSEHWHEEL
+#define WM_MOUSEHWHEEL 0x020E
+#endif
+#ifndef WM_UNICHAR
+#define WM_UNICHAR 0x0109
+#endif
+
+// Clean Win32 WndProc + Raw Input (WM_INPUT) blocker reserving ONLY the 4 arrow keys
+// (Up/Down/Left/Right, plus Home) while the [Home] overlay menu is open — all other
+// keyboard keys (WASD, Esc, Space, Enter, etc.) and ALL mouse input keep working in-game.
+// - Zero system-DLL inline patching and zero SetWindowsHookEx (AV/VirusTotal & overlay-chain safe).
+// - Tracks swallowed Arrow KeyDown bitmasks so arrows held BEFORE opening the menu still release cleanly.
+class OverlayInputBlocker {
+public:
+    static OverlayInputBlocker& instance() {
+        static OverlayInputBlocker s_inst;
+        return s_inst;
+    }
+
+    void setEnabled(bool en) {
+        m_featureEnabled.store(en, std::memory_order_release);
+        if (!en) {
+            m_blocking.store(false, std::memory_order_release);
+        }
+    }
+
+    bool isEnabled() const {
+        return m_featureEnabled.load(std::memory_order_acquire);
+    }
+
+    void setBlocking(bool open, uint8_t closeVk = 0) {
+        const bool eff = open && m_featureEnabled.load(std::memory_order_acquire);
+        const bool prev = m_blocking.exchange(eff, std::memory_order_acq_rel);
+        if (prev && !eff && closeVk != 0) {
+            // Brief 120 ms grace for the key that closed the menu (Home) so render-thread
+            // pollInput() racing ahead of GUI-thread WM_KEYDOWN never leaks Home to the game.
+            m_graceVk.store(closeVk, std::memory_order_relaxed);
+            m_graceUntilTick.store(GetTickCount64() + 120ULL, std::memory_order_release);
+        }
+    }
+
+    void ensureAttached(HWND gameHwnd) {
+        if (!m_featureEnabled.load(std::memory_order_acquire)) return;
+        if (!gameHwnd || !IsWindow(gameHwnd)) return;
+
+        HWND rootHwnd = GetAncestor(gameHwnd, GA_ROOT);
+        if (!rootHwnd || !IsWindow(rootHwnd)) rootHwnd = gameHwnd;
+
+        const HWND s0 = m_slots[0].hwnd.load(std::memory_order_acquire);
+        const HWND s1 = m_slots[1].hwnd.load(std::memory_order_acquire);
+        if (s0 == gameHwnd && (rootHwnd == gameHwnd || s1 == rootHwnd)) {
+            return;
+        }
+
+        std::lock_guard<std::mutex> lk(m_attachMtx);
+        attachSlotLocked(0, gameHwnd);
+        if (rootHwnd != gameHwnd) {
+            attachSlotLocked(1, rootHwnd);
+        } else {
+            detachSlotLocked(1);
+        }
+    }
+
+    void detachAll() {
+        m_blocking.store(false, std::memory_order_release);
+        std::lock_guard<std::mutex> lk(m_attachMtx);
+        detachSlotLocked(0);
+        detachSlotLocked(1);
+        clearSwallowedState();
+    }
+
+private:
+    struct HookSlot {
+        std::atomic<HWND>    hwnd{nullptr};
+        std::atomic<WNDPROC> origProc{nullptr};
+        std::atomic<bool>    isUnicode{true};
+    };
+
+    HookSlot              m_slots[2];
+    std::mutex            m_attachMtx;
+    std::atomic<bool>     m_featureEnabled{true};
+    std::atomic<bool>     m_blocking{false};
+    std::atomic<uint8_t>  m_graceVk{0};
+    std::atomic<uint64_t> m_graceUntilTick{0};
+    std::atomic<uint64_t> m_swallowedVk[4]{{0}, {0}, {0}, {0}};
+    std::atomic<uint64_t> m_swallowedRawVk[4]{{0}, {0}, {0}, {0}};
+
+    static void setVkBit(std::atomic<uint64_t> (&bits)[4], uint8_t vk) {
+        bits[vk >> 6].fetch_or(1ULL << (vk & 63), std::memory_order_relaxed);
+    }
+    static void clearVkBit(std::atomic<uint64_t> (&bits)[4], uint8_t vk) {
+        bits[vk >> 6].fetch_and(~(1ULL << (vk & 63)), std::memory_order_relaxed);
+    }
+    static bool testAndClearVkBit(std::atomic<uint64_t> (&bits)[4], uint8_t vk) {
+        const uint64_t mask = 1ULL << (vk & 63);
+        return (bits[vk >> 6].fetch_and(~mask, std::memory_order_relaxed) & mask) != 0;
+    }
+
+    bool hasAnySwallowed() const {
+        uint64_t v = m_swallowedVk[0].load(std::memory_order_relaxed)
+                   | m_swallowedVk[1].load(std::memory_order_relaxed)
+                   | m_swallowedVk[2].load(std::memory_order_relaxed)
+                   | m_swallowedVk[3].load(std::memory_order_relaxed)
+                   | m_swallowedRawVk[0].load(std::memory_order_relaxed)
+                   | m_swallowedRawVk[1].load(std::memory_order_relaxed)
+                   | m_swallowedRawVk[2].load(std::memory_order_relaxed)
+                   | m_swallowedRawVk[3].load(std::memory_order_relaxed);
+        return v != 0;
+    }
+
+    void clearSwallowedState() {
+        for (int i = 0; i < 4; ++i) {
+            m_swallowedVk[i].store(0, std::memory_order_relaxed);
+            m_swallowedRawVk[i].store(0, std::memory_order_relaxed);
+        }
+        m_graceUntilTick.store(0, std::memory_order_relaxed);
+    }
+
+    static bool isArrowVk(uint8_t vk) {
+        return vk == VK_LEFT || vk == VK_UP || vk == VK_RIGHT || vk == VK_DOWN;
+    }
+
+    static bool isSystemPassthroughVk(uint8_t vk, bool isSysKey) {
+        if (vk == VK_LWIN || vk == VK_RWIN || vk == VK_SNAPSHOT) return true;
+        if (vk >= VK_VOLUME_MUTE && vk <= VK_MEDIA_PLAY_PAUSE) return true;
+        if (isSysKey) return true;
+        return false;
+    }
+
+    bool isInCloseGrace(uint8_t vk) const {
+        const uint64_t until = m_graceUntilTick.load(std::memory_order_acquire);
+        if (until == 0) return false;
+        if (m_graceVk.load(std::memory_order_relaxed) != vk) return false;
+        return GetTickCount64() < until;
+    }
+
+    void attachSlotLocked(int idx, HWND hwnd) {
+        HWND curHwnd = m_slots[idx].hwnd.load(std::memory_order_acquire);
+        if (curHwnd == hwnd && IsWindow(hwnd)) return;
+        if (curHwnd != nullptr && curHwnd != hwnd) {
+            detachSlotLocked(idx);
+        }
+        if (!hwnd || !IsWindow(hwnd)) return;
+        DWORD pid = 0;
+        GetWindowThreadProcessId(hwnd, &pid);
+        if (pid != GetCurrentProcessId()) return;
+
+        const BOOL uni = IsWindowUnicode(hwnd);
+        const LONG_PTR curProc = uni ? GetWindowLongPtrW(hwnd, GWLP_WNDPROC) : GetWindowLongPtrA(hwnd, GWLP_WNDPROC);
+        if (curProc == 0 || curProc == (LONG_PTR)&wndProcThunk) return;
+
+        // Publish slot BEFORE SetWindowLongPtr so GUI thread never sees an uninitialized slot.
+        m_slots[idx].isUnicode.store(uni != FALSE, std::memory_order_relaxed);
+        m_slots[idx].origProc.store((WNDPROC)curProc, std::memory_order_release);
+        m_slots[idx].hwnd.store(hwnd, std::memory_order_release);
+
+        const LONG_PTR prev = uni
+            ? SetWindowLongPtrW(hwnd, GWLP_WNDPROC, (LONG_PTR)&wndProcThunk)
+            : SetWindowLongPtrA(hwnd, GWLP_WNDPROC, (LONG_PTR)&wndProcThunk);
+        if (prev == 0) {
+            m_slots[idx].hwnd.store(nullptr, std::memory_order_release);
+            m_slots[idx].origProc.store(nullptr, std::memory_order_release);
+            return;
+        }
+        if (prev != curProc && prev != (LONG_PTR)&wndProcThunk) {
+            m_slots[idx].origProc.store((WNDPROC)prev, std::memory_order_release);
+        }
+    }
+
+    void detachSlotLocked(int idx) {
+        HWND hwnd = m_slots[idx].hwnd.load(std::memory_order_acquire);
+        WNDPROC orig = m_slots[idx].origProc.load(std::memory_order_acquire);
+        const bool uni = m_slots[idx].isUnicode.load(std::memory_order_relaxed);
+        if (!hwnd) return;
+        if (!IsWindow(hwnd)) {
+            m_slots[idx].hwnd.store(nullptr, std::memory_order_release);
+            m_slots[idx].origProc.store(nullptr, std::memory_order_release);
+            return;
+        }
+        if (orig) {
+            const LONG_PTR curProc = uni ? GetWindowLongPtrW(hwnd, GWLP_WNDPROC) : GetWindowLongPtrA(hwnd, GWLP_WNDPROC);
+            if (curProc == (LONG_PTR)&wndProcThunk) {
+                if (uni) SetWindowLongPtrW(hwnd, GWLP_WNDPROC, (LONG_PTR)orig);
+                else     SetWindowLongPtrA(hwnd, GWLP_WNDPROC, (LONG_PTR)orig);
+                m_slots[idx].hwnd.store(nullptr, std::memory_order_release);
+                m_slots[idx].origProc.store(nullptr, std::memory_order_release);
+            }
+            // If another overlay subclassed after us (curProc != wndProcThunk), keep the slot valid
+            // in pass-through mode (m_blocking == false) until WM_NCDESTROY so we never break their chain.
+        }
+    }
+
+    LRESULT handleMessage(int slotIdx, HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+        WNDPROC orig = m_slots[slotIdx].origProc.load(std::memory_order_acquire);
+        const bool uni = m_slots[slotIdx].isUnicode.load(std::memory_order_relaxed);
+        auto callOrig = [&]() -> LRESULT {
+            if (!orig) return uni ? DefWindowProcW(hwnd, msg, wParam, lParam) : DefWindowProcA(hwnd, msg, wParam, lParam);
+            return uni ? CallWindowProcW(orig, hwnd, msg, wParam, lParam) : CallWindowProcA(orig, hwnd, msg, wParam, lParam);
+        };
+        auto callDef = [&]() -> LRESULT {
+            return uni ? DefWindowProcW(hwnd, msg, wParam, lParam) : DefWindowProcA(hwnd, msg, wParam, lParam);
+        };
+
+        if (msg == WM_NCDESTROY) {
+            if (orig) {
+                const LONG_PTR curProc = uni ? GetWindowLongPtrW(hwnd, GWLP_WNDPROC) : GetWindowLongPtrA(hwnd, GWLP_WNDPROC);
+                if (curProc == (LONG_PTR)&wndProcThunk) {
+                    if (uni) SetWindowLongPtrW(hwnd, GWLP_WNDPROC, (LONG_PTR)orig);
+                    else     SetWindowLongPtrA(hwnd, GWLP_WNDPROC, (LONG_PTR)orig);
+                }
+            }
+            m_slots[slotIdx].hwnd.store(nullptr, std::memory_order_release);
+            m_slots[slotIdx].origProc.store(nullptr, std::memory_order_release);
+            return callOrig();
+        }
+
+        const bool featureOn = m_featureEnabled.load(std::memory_order_acquire);
+        if (!featureOn) return callOrig();
+
+        const bool blocking = m_blocking.load(std::memory_order_acquire);
+
+        // Always swallow VK_HOME so opening/closing NoExcuse never triggers an in-game Home binding.
+        if (msg == WM_KEYDOWN || msg == WM_KEYUP || msg == WM_SYSKEYDOWN || msg == WM_SYSKEYUP) {
+            const uint8_t vk = (uint8_t)(wParam & 0xFFu);
+            if (vk == VK_HOME) return 0;
+        }
+
+        // Fast pass-through path when menu is closed: only drain any orphan arrow key-ups.
+        if (!blocking) {
+            const bool hasPending = hasAnySwallowed();
+            const bool hasGrace   = (m_graceUntilTick.load(std::memory_order_relaxed) != 0);
+            if (!hasPending && !hasGrace) {
+                return callOrig();
+            }
+
+            switch (msg) {
+                case WM_KEYDOWN:
+                case WM_SYSKEYDOWN: {
+                    const uint8_t vk = (uint8_t)(wParam & 0xFFu);
+                    if (isArrowVk(vk)) {
+                        if (isInCloseGrace(vk)) {
+                            setVkBit(m_swallowedVk, vk);
+                            return 0;
+                        }
+                        clearVkBit(m_swallowedVk, vk);
+                    }
+                    return callOrig();
+                }
+                case WM_KEYUP:
+                case WM_SYSKEYUP: {
+                    const uint8_t vk = (uint8_t)(wParam & 0xFFu);
+                    if (isArrowVk(vk) && testAndClearVkBit(m_swallowedVk, vk)) return 0;
+                    return callOrig();
+                }
+                case WM_INPUT: {
+                    alignas(8) uint8_t buf[128];
+                    UINT sz = sizeof(buf);
+                    if (GetRawInputData((HRAWINPUT)lParam, RID_INPUT, buf, &sz, sizeof(RAWINPUTHEADER)) != (UINT)-1) {
+                        const RAWINPUT* raw = reinterpret_cast<const RAWINPUT*>(buf);
+                        if (raw->header.dwType == RIM_TYPEKEYBOARD) {
+                            const uint8_t vk = (uint8_t)(raw->data.keyboard.VKey & 0xFFu);
+                            const bool isBreak = (raw->data.keyboard.Flags & RI_KEY_BREAK) != 0;
+                            if (vk == VK_HOME) return callDef();
+                            if (isArrowVk(vk)) {
+                                if (!isBreak) {
+                                    if (isInCloseGrace(vk)) {
+                                        setVkBit(m_swallowedRawVk, vk);
+                                        return callDef();
+                                    }
+                                    clearVkBit(m_swallowedRawVk, vk);
+                                } else {
+                                    if (testAndClearVkBit(m_swallowedRawVk, vk)) return callDef();
+                                }
+                            }
+                        }
+                    }
+                    return callOrig();
+                }
+                default:
+                    return callOrig();
+            }
+        }
+
+        // Menu is OPEN: block ONLY arrow keys (Up/Down/Left/Right) in WndProc & WM_INPUT Raw Input;
+        // every other keyboard key (WASD, Esc, Space, Enter, etc.) and ALL mouse input pass straight through.
+        switch (msg) {
+            case WM_KEYDOWN:
+            case WM_SYSKEYDOWN: {
+                const uint8_t vk = (uint8_t)(wParam & 0xFFu);
+                if (!isArrowVk(vk) || isSystemPassthroughVk(vk, msg == WM_SYSKEYDOWN)) return callOrig();
+                setVkBit(m_swallowedVk, vk);
+                return 0;
+            }
+            case WM_KEYUP:
+            case WM_SYSKEYUP: {
+                const uint8_t vk = (uint8_t)(wParam & 0xFFu);
+                if (!isArrowVk(vk) || isSystemPassthroughVk(vk, msg == WM_SYSKEYUP)) return callOrig();
+                if (testAndClearVkBit(m_swallowedVk, vk)) return 0;
+                // Arrow was held BEFORE menu opened: let KeyUp pass so game movement/steering doesn't stick.
+                return callOrig();
+            }
+            case WM_INPUT: {
+                alignas(8) uint8_t buf[128];
+                UINT sz = sizeof(buf);
+                if (GetRawInputData((HRAWINPUT)lParam, RID_INPUT, buf, &sz, sizeof(RAWINPUTHEADER)) != (UINT)-1) {
+                    const RAWINPUT* raw = reinterpret_cast<const RAWINPUT*>(buf);
+                    if (raw->header.dwType == RIM_TYPEKEYBOARD) {
+                        const uint8_t vk = (uint8_t)(raw->data.keyboard.VKey & 0xFFu);
+                        const bool isBreak = (raw->data.keyboard.Flags & RI_KEY_BREAK) != 0;
+                        const bool altDown = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
+                        if (isSystemPassthroughVk(vk, altDown)) return callOrig();
+                        if (vk == VK_HOME) return callDef();
+                        if (isArrowVk(vk)) {
+                            if (!isBreak) {
+                                setVkBit(m_swallowedRawVk, vk);
+                                return callDef();
+                            }
+                            if (testAndClearVkBit(m_swallowedRawVk, vk)) return callDef();
+                        }
+                    }
+                }
+                return callOrig();
+            }
+            default:
+                return callOrig();
+        }
+    }
+
+    static LRESULT CALLBACK wndProcThunk(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+        auto& self = instance();
+        for (int i = 0; i < 2; ++i) {
+            if (self.m_slots[i].hwnd.load(std::memory_order_acquire) == hwnd) {
+                return self.handleMessage(i, hwnd, msg, wParam, lParam);
+            }
+        }
+        return IsWindowUnicode(hwnd) ? DefWindowProcW(hwnd, msg, wParam, lParam) : DefWindowProcA(hwnd, msg, wParam, lParam);
+    }
+};
 
 static constexpr UINT OVERLAY_MAX_W = 512;
 static constexpr UINT OVERLAY_MAX_H = 280;
@@ -76,6 +416,14 @@ public:
     bool m_prevF7 = false, m_prevF8 = false, m_prevF9 = false, m_prevF10 = false, m_prevF11 = false, m_prevF12 = false;
     bool m_prevDigit[10] = {};
     bool m_benchRecVisual = false;
+
+    void setInputBlockEnabled(bool en) {
+        OverlayInputBlocker::instance().setEnabled(en);
+    }
+
+    void detachInputBlocker() {
+        OverlayInputBlocker::instance().detachAll();
+    }
     uint32_t m_lastSeenLogSeq = 0;
     uint64_t m_logFeedUntilTick = 0;
     int      m_logFeedResult = 0; // 2=saved, 3=failed
@@ -141,6 +489,11 @@ public:
             GetWindowThreadProcessId(fg, &fgPid);
             if (fgPid != s_curPid) return false;
         }
+        if (gameHwnd) {
+            OverlayInputBlocker::instance().ensureAttached(gameHwnd);
+        } else if (fg) {
+            OverlayInputBlocker::instance().ensureAttached(fg);
+        }
         const bool isRdna2 = (backendArchGen == 2 || backendArchGen == 28 || backendArchGen == 29 || backendArchGen == 30);
         const int liveInt8 = (activeRdna2Int8 >= 0) ? activeRdna2Int8
                            : (backendArchGen == 30 ? 3 : (backendArchGen == 29 ? 2 : (backendArchGen == 28 ? 1 : 0)));
@@ -192,10 +545,12 @@ public:
             if (m_menuOpen) {
                 commitTyping(changed);
                 m_menuOpen = false;
+                OverlayInputBlocker::instance().setBlocking(false, VK_HOME);
             } else {
                 m_menuOpen = true;
                 syncMenuKeys();
                 menuJustOpened = true;
+                OverlayInputBlocker::instance().setBlocking(true);
             }
         }
         if (rising(VK_F7, m_prevF7)) {
