@@ -122,13 +122,13 @@ cbuffer OverlayCB : register(b0) {
     uint  compactMode;
     uint  transferMode;
     uint  numRows;
-    uint  selectedRow;      // 0=MODE, 1=VRR, 2=DFG_TARGET, 3=COLLECT_LOG, 4=HEADER_PROFILE
+    uint  selectedRow;      // RDNA3/4: 0=MODE,1=VRR,2=DFG,3=COLLECT_LOG | RDNA2: 0=MODE,1=VRR,2=DFG,3=RDNA2_RES,4=COLLECT_LOG
     uint  activeMult;       // 2..6 (live scale when DFG active)
     uint  telemetryEnabled; // 1=enabled, 0=disabled (dims COLLECT LOG row)
-    uint  headerPillX0;     // right-aligned header profile button left X (0=disabled)
-    uint  headerPillFlags;  // bit0=focused, bit1=pendingRestart, bit2=isRdna2, bit3=techInfo
-    uint  headerPillX1;     // right-aligned header profile button right X
-    uint4 textPacked[55];   // 880 bytes = 11 rows x 80 chars
+    uint  headerPillX0;     // right-aligned header badge left X (0=disabled)
+    uint  headerPillFlags;  // bit2=isRdna2, bits5..6=activeRdna2Opt(0=100%,1=75%,2=50%,3=INI/none)
+    uint  headerPillX1;     // right-aligned header badge right X
+    uint4 textPacked[60];   // 960 bytes = 12 rows x 80 chars (total CB = 1008 B <= 1024 B)
 };
 RWTexture2D<float4> g_patch : register(u0);
 )HLSL";
@@ -175,9 +175,14 @@ void main(uint3 tid : SV_DispatchThreadID) {
     float4 dst = g_patch[tid.xy];
     uint x = tid.x, y = tid.y;
 
+    bool hdrRdna2   = ((headerPillFlags & 4u) != 0u);
+    uint rdna2Opt   = (headerPillFlags >> 5u) & 3u; // 0=100%(BAL), 1=75%(FAST), 2=50%(MAX), 3=INI/none
+    uint yShift     = hdrRdna2 ? 26u : 0u;
+    uint logRowSel  = hdrRdna2 ? 4u : 3u;
+
     bool isBorder  = (x < 2u || y < 2u || x + 2u >= panelW || y + 2u >= panelH);
     bool isHeader  = (compactMode == 0u && y >= 2u && y < 30u);
-    bool isDivider = (compactMode == 0u && (y == 30u || y == 116u || y == 220u));
+    bool isDivider = (compactMode == 0u && (y == 30u || y == (116u + yShift) || y == (220u + yShift)));
 
     float3 accent = (selectedMode == 0u) ? float3(0.76f, 0.40f, 0.98f)
                   : ((selectedMode == 2u) ? float3(0.20f, 0.72f, 0.98f)
@@ -196,42 +201,35 @@ void main(uint3 tid : SV_DispatchThreadID) {
         cardAlpha = 0.85f;
     }
 
-    // Highlight currently focused interactive row (selectedRow: 0=MODE, 1=VRR, 2=DFG_TARGET, 3=COLLECT_LOG, 4=HEADER_PROFILE)
-    bool hdrFocused = ((headerPillFlags & 1u) != 0u);
-    bool hdrPending = ((headerPillFlags & 2u) != 0u);
-    bool hdrRdna2   = ((headerPillFlags & 4u) != 0u);
-    bool hdrTech    = ((headerPillFlags & 8u) != 0u);
-    float3 warnAmber = float3(1.00f, 0.78f, 0.20f);
-
     if (compactMode == 0u && !isBorder) {
+        // Right-aligned header arch/status badge
         if (headerPillX1 > headerPillX0 && y >= 5u && y < 27u && x >= headerPillX0 && x < headerPillX1) {
             bool pb = (x == headerPillX0 || x + 1u == headerPillX1 || y == 5u || y == 26u);
-            if (hdrFocused && x < headerPillX0 + 3u) {
-                cardCol = hdrPending ? warnAmber : accent;
-                cardAlpha = 0.98f;
-            } else if (pb) {
-                cardCol = hdrPending ? warnAmber : (hdrFocused ? accent : (hdrRdna2 ? float3(0.32f, 0.54f, 0.76f) : float3(0.22f, 0.34f, 0.46f)));
-                cardAlpha = 0.96f;
-            } else {
-                cardCol = hdrPending
-                    ? (hdrFocused ? float3(0.24f, 0.17f, 0.05f) : float3(0.16f, 0.12f, 0.04f))
-                    : (hdrFocused ? float3(0.11f, 0.22f, 0.34f) : float3(0.08f, 0.16f, 0.25f));
-                cardAlpha = 0.94f;
-            }
+            float3 badgeBdr = hdrRdna2
+                ? ((rdna2Opt == 0u) ? float3(0.22f, 0.68f, 0.98f)
+                 : ((rdna2Opt == 1u) ? float3(0.18f, 0.86f, 0.54f)
+                 : ((rdna2Opt == 2u) ? float3(0.98f, 0.64f, 0.18f) : float3(0.45f, 0.62f, 0.82f))))
+                : float3(0.24f, 0.38f, 0.52f);
+            cardCol = pb ? badgeBdr : float3(0.08f, 0.17f, 0.27f);
+            cardAlpha = 0.95f;
         }
-        if (selectedRow < 3u) {
-            uint hlY0 = (selectedRow == 0u) ? 34u : ((selectedRow == 1u) ? 62u : 88u);
+        // Highlight currently focused interactive row
+        uint maxBodySel = hdrRdna2 ? 4u : 3u;
+        if (selectedRow < maxBodySel) {
+            uint hlY0 = (selectedRow == 0u) ? 34u
+                      : ((selectedRow == 1u) ? 62u
+                      : ((selectedRow == 2u) ? 88u : 114u));
             uint hlY1 = hlY0 + 24u;
             if (y >= hlY0 && y < hlY1 && x >= 4u && x + 4u < panelW) {
                 if (x < 8u) {
                     cardCol = accent;
-                    cardAlpha = 0.96f;
+                    cardAlpha = 0.98f;
                 } else {
-                    cardCol = float3(0.09f, 0.15f, 0.22f);
-                    cardAlpha = 0.90f;
+                    cardCol = float3(0.10f, 0.17f, 0.25f);
+                    cardAlpha = 0.92f;
                 }
             }
-        } else if (selectedRow == 3u && y >= 253u && y < 266u && x >= 374u && x < 500u) {
+        } else if (selectedRow == logRowSel && y >= (253u + yShift) && y < (266u + yShift) && x >= 374u && x < 500u) {
             if (x < 377u) {
                 cardCol = (telemetryEnabled != 0u) ? accent : float3(0.38f, 0.42f, 0.48f);
                 cardAlpha = 0.96f;
@@ -242,9 +240,23 @@ void main(uint3 tid : SV_DispatchThreadID) {
         }
     }
 
-    // Exact pill alignment for "MODE: [DFG] [2X] [3X] [4X] [5X] [6X]" (startX=14, pitch=12 px/char, panelW=480)
-    // "[DFG]" cols 6..10 -> 82..148; "[2X]" 154..208; "[3X]" 214..268; "[4X]" 274..328; "[5X]" 334..388; "[6X]" 394..448
+    // Mode pills: "MODE: [DFG] [2X] [3X] [4X] [5X] [6X]" (inactive pills get subtle button frames, active pill glows!)
     if (compactMode == 0u && y >= 35u && y < 57u) {
+        // Subtle button frames for all 6 pills so users immediately see clickable/selectable buttons
+        bool inModeBtn = false;
+        bool onModeBdr = false;
+        uint mx0 = 0u, mx1 = 0u;
+        if      (x >=  82u && x < 148u) { mx0 =  82u; mx1 = 148u; inModeBtn = true; }
+        else if (x >= 154u && x < 208u) { mx0 = 154u; mx1 = 208u; inModeBtn = true; }
+        else if (x >= 214u && x < 268u) { mx0 = 214u; mx1 = 268u; inModeBtn = true; }
+        else if (x >= 274u && x < 328u) { mx0 = 274u; mx1 = 328u; inModeBtn = true; }
+        else if (x >= 334u && x < 388u) { mx0 = 334u; mx1 = 388u; inModeBtn = true; }
+        else if (x >= 394u && x < 448u) { mx0 = 394u; mx1 = 448u; inModeBtn = true; }
+        if (inModeBtn) {
+            onModeBdr = (x == mx0 || x + 1u == mx1 || y == 35u || y == 56u);
+            cardCol = onModeBdr ? float3(0.28f, 0.40f, 0.54f) : float3(0.07f, 0.12f, 0.18f);
+            cardAlpha = 0.92f;
+        }
         uint pillX0 = (selectedMode == 0u) ? 82u
                     : ((selectedMode == 2u) ? 154u
                     : ((selectedMode == 3u) ? 214u
@@ -265,6 +277,28 @@ void main(uint3 tid : SV_DispatchThreadID) {
         }
     }
 
+    // Dedicated RDNA 2 Neural Resolution pills: "RES : [100%] [75%] [50%]  BALANCED" (y=115..137)
+    // Always visible with unmistakable button frames + bright glowing active pill!
+    if (compactMode == 0u && hdrRdna2 && y >= 115u && y < 137u) {
+        uint rx0 = 0u, rx1 = 0u, rIdx = 99u;
+        if      (x >=  82u && x < 160u) { rx0 =  82u; rx1 = 160u; rIdx = 0u; } // [100%]
+        else if (x >= 166u && x < 232u) { rx0 = 166u; rx1 = 232u; rIdx = 1u; } // [75%]
+        else if (x >= 238u && x < 304u) { rx0 = 238u; rx1 = 304u; rIdx = 2u; } // [50%]
+        if (rIdx < 3u) {
+            bool pb = (x == rx0 || x + 1u == rx1 || y == 115u || y == 136u);
+            if (rIdx == rdna2Opt) {
+                float3 ac = (rIdx == 0u) ? float3(0.10f, 0.52f, 0.84f)
+                          : ((rIdx == 1u) ? float3(0.08f, 0.62f, 0.38f)
+                                          : float3(0.82f, 0.46f, 0.08f));
+                cardCol = pb ? float3(0.96f, 0.99f, 1.0f) : ac;
+                cardAlpha = 0.97f;
+            } else {
+                cardCol = pb ? float3(0.36f, 0.52f, 0.68f) : float3(0.08f, 0.14f, 0.21f);
+                cardAlpha = 0.94f;
+            }
+        }
+    }
+
     float3 outRgb = lerp(dst.rgb, encodeOutput(cardCol), cardAlpha);
 
     uint rowIdx = 99u;
@@ -274,10 +308,23 @@ void main(uint3 tid : SV_DispatchThreadID) {
 
     if (compactMode != 0u) {
         if (y >= 9u && y < 23u) { rowIdx = 0u; rowY0 = 9u; charScale = 2u; startX = 12u; }
+    } else if (hdrRdna2) {
+        if      (y >=   9u && y <  23u) { rowIdx =  0u; rowY0 =   9u; charScale = 2u; }
+        else if (y >=  39u && y <  53u) { rowIdx =  1u; rowY0 =  39u; charScale = 2u; }
+        else if (y >=  67u && y <  81u) { rowIdx =  2u; rowY0 =  67u; charScale = 2u; }
+        else if (y >=  93u && y < 107u) { rowIdx =  3u; rowY0 =  93u; charScale = 2u; }
+        else if (y >= 119u && y < 133u) { rowIdx =  4u; rowY0 = 119u; charScale = 2u; }
+        else if (y >= 150u && y < 164u) { rowIdx =  5u; rowY0 = 150u; charScale = 2u; }
+        else if (y >= 174u && y < 188u) { rowIdx =  6u; rowY0 = 174u; charScale = 2u; }
+        else if (y >= 198u && y < 212u) { rowIdx =  7u; rowY0 = 198u; charScale = 2u; }
+        else if (y >= 222u && y < 236u) { rowIdx =  8u; rowY0 = 222u; charScale = 2u; }
+        else if (y >= 254u && y < 261u) { rowIdx =  9u; rowY0 = 254u; charScale = 1u; }
+        else if (y >= 268u && y < 275u) { rowIdx = 10u; rowY0 = 268u; charScale = 1u; }
+        else if (y >= 282u && y < 289u) { rowIdx = 11u; rowY0 = 282u; charScale = 1u; }
     } else {
-        if      (y >=   9u && y <  23u) { rowIdx = 0u; rowY0 =   9u; charScale = 2u; }
-        else if (y >=  39u && y <  53u) { rowIdx = 1u; rowY0 =  39u; charScale = 2u; }
-        else if (y >=  67u && y <  81u) { rowIdx = 2u; rowY0 =  67u; charScale = 2u; }
+        if      (y >=   9u && y <  23u) { rowIdx =  0u; rowY0 =   9u; charScale = 2u; }
+        else if (y >=  39u && y <  53u) { rowIdx =  1u; rowY0 =  39u; charScale = 2u; }
+        else if (y >=  67u && y <  81u) { rowIdx =  2u; rowY0 =  67u; charScale = 2u; }
         else if (y >=  93u && y < 107u) { rowIdx =  3u; rowY0 =  93u; charScale = 2u; }
         else if (y >= 124u && y < 138u) { rowIdx =  4u; rowY0 = 124u; charScale = 2u; }
         else if (y >= 148u && y < 162u) { rowIdx =  5u; rowY0 = 148u; charScale = 2u; }
@@ -288,6 +335,8 @@ void main(uint3 tid : SV_DispatchThreadID) {
         else if (y >= 256u && y < 263u) { rowIdx = 10u; rowY0 = 256u; charScale = 1u; }
     }
 
+    uint helpRow0 = hdrRdna2 ? 9u : 8u;
+    uint botRow   = hdrRdna2 ? 11u : 10u;
     if (rowIdx < numRows && x >= startX) {
         uint pitch = 6u * charScale;
         uint relX = x - startX;
@@ -300,13 +349,18 @@ void main(uint3 tid : SV_DispatchThreadID) {
                 float3 textCol = float3(0.96f, 0.98f, 1.0f);
                 if (compactMode == 0u && rowIdx == 0u) {
                     if (col < 16u) textCol = accent;
-                    else if (hdrPending) textCol = float3(1.00f, 0.85f, 0.32f);
-                    else if (hdrFocused || hdrTech) textCol = float3(0.98f, 0.99f, 1.00f);
-                    else textCol = hdrRdna2 ? float3(0.84f, 0.92f, 1.00f) : float3(0.68f, 0.78f, 0.88f);
+                    else textCol = hdrRdna2 ? float3(0.92f, 0.97f, 1.00f) : float3(0.76f, 0.85f, 0.94f);
+                } else if (compactMode == 0u && hdrRdna2 && rowIdx == 4u && col >= 25u) {
+                    textCol = (rdna2Opt == 0u) ? float3(0.45f, 0.82f, 1.00f)
+                            : ((rdna2Opt == 1u) ? float3(0.35f, 0.96f, 0.65f)
+                            : ((rdna2Opt == 2u) ? float3(1.00f, 0.78f, 0.30f) : float3(0.82f, 0.88f, 0.94f)));
+                } else if (compactMode == 0u && rowIdx == botRow && col >= 50u) {
+                    textCol = (telemetryEnabled == 0u) ? float3(0.38f, 0.42f, 0.48f)
+                            : ((selectedRow == logRowSel) ? float3(0.96f, 0.98f, 1.0f) : float3(0.72f, 0.80f, 0.88f));
+                } else if (compactMode == 0u && rowIdx >= helpRow0) {
+                    textCol = (hdrRdna2 && selectedRow == 3u && rowIdx == helpRow0)
+                        ? float3(0.45f, 0.92f, 0.98f) : float3(0.72f, 0.80f, 0.88f);
                 }
-                else if (compactMode == 0u && rowIdx == 8u && hdrPending) textCol = warnAmber;
-                else if (compactMode == 0u && rowIdx == 10u && col >= 50u) textCol = (telemetryEnabled == 0u) ? float3(0.38f, 0.42f, 0.48f) : ((selectedRow == 3u) ? float3(0.96f, 0.98f, 1.0f) : float3(0.72f, 0.80f, 0.88f));
-                else if (compactMode == 0u && rowIdx >= 8u) textCol = float3(0.72f, 0.80f, 0.88f);
                 outRgb = encodeOutput(textCol);
             }
         }

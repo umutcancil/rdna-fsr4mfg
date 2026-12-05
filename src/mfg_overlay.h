@@ -360,7 +360,7 @@ private:
 };
 
 static constexpr UINT OVERLAY_MAX_W = 512;
-static constexpr UINT OVERLAY_MAX_H = 280;
+static constexpr UINT OVERLAY_MAX_H = 308;
 static constexpr UINT OVERLAY_POS_X = 24;
 static constexpr UINT OVERLAY_POS_Y = 24;
 
@@ -389,13 +389,13 @@ struct OverlayCB {
     uint32_t compactMode;
     uint32_t transferMode;
     uint32_t numRows;
-    uint32_t selectedRow;      // 0=MODE, 1=VRR, 2=DFG_TARGET, 3=COLLECT_LOG, 4=HEADER_PROFILE
+    uint32_t selectedRow;      // RDNA3/4: 0=MODE,1=VRR,2=DFG,3=COLLECT_LOG | RDNA2: 0=MODE,1=VRR,2=DFG,3=RDNA2_RES,4=COLLECT_LOG
     uint32_t activeMult;       // 2..6
     uint32_t telemetryEnabled; // 1=enabled, 0=disabled
-    uint32_t headerPillX0;     // right-aligned header profile button left X (0=disabled)
-    uint32_t headerPillFlags;  // bit0=focused, bit1=pendingRestart, bit2=isRdna2, bit3=techInfo
-    uint32_t headerPillX1;     // right-aligned header profile button right X
-    uint32_t textPacked[220];  // 55 x uint4 = 880 bytes (11 rows x 80 chars)
+    uint32_t headerPillX0;     // right-aligned header badge left X (0=disabled)
+    uint32_t headerPillFlags;  // bit2=isRdna2, bits5..6=activeRdna2Opt(0=100%,1=75%,2=50%,3=INI/none)
+    uint32_t headerPillX1;     // right-aligned header badge right X
+    uint32_t textPacked[240];  // 60 x uint4 = 960 bytes (12 rows x 80 chars, total CB = 1008 B <= 1024 B)
 };
 
 class OverlayRenderer {
@@ -582,13 +582,15 @@ public:
         }
 
         if (m_menuOpen && !menuJustOpened) {
+            const int numRowsNav = isRdna2 ? 5 : 4;
+            if (m_selectedRow >= numRowsNav) m_selectedRow = 0;
             if (rising(VK_UP, m_prevUp)) {
                 commitTyping(changed);
-                m_selectedRow = (m_selectedRow + 4) % 5;
+                m_selectedRow = (m_selectedRow + numRowsNav - 1) % numRowsNav;
             }
             if (rising(VK_DOWN, m_prevDown)) {
                 commitTyping(changed);
-                m_selectedRow = (m_selectedRow + 1) % 5;
+                m_selectedRow = (m_selectedRow + 1) % numRowsNav;
             }
 
             bool trigLeft   = rising(VK_LEFT,    m_prevLeft);
@@ -598,17 +600,55 @@ public:
             bool trigBksp   = rising(VK_BACK,    m_prevBksp);
             bool trigLClick = rising(VK_LBUTTON, m_prevLButton);
 
-            // Optional mouse left-click on top-right profile button when cursor is free in game menu
-            bool clickedHeaderPill = false;
+            auto applyRdna2Opt = [&](int opt) {
+                const uint64_t nowMs = GetTickCount64();
+                if (opt == 0) {
+                    cfg.rdna2Int8 = 2;    // 100% BALANCED (Hybrid INT8 at 100% neural res)
+                    cfg.neuralScale = 0;
+                } else if (opt == 1) {
+                    cfg.rdna2Int8 = 3;    // 75% FAST
+                    cfg.neuralScale = 75;
+                } else {
+                    cfg.rdna2Int8 = 3;    // 50% FAST
+                    cfg.neuralScale = 50;
+                }
+                changed = true;
+                m_restartToastUntilTick = nowMs + 2800ULL;
+                m_toastUntilTick = std::max(m_toastUntilTick, m_restartToastUntilTick);
+            };
+
+            // Direct mouse-click support on MODE pills, RDNA 2 [100%][75%][50%] pills, and header badge!
             if (trigLClick && gameHwnd) {
                 POINT pt{};
                 if (GetCursorPos(&pt) && ScreenToClient(gameHwnd, &pt)) {
                     int lx = pt.x - (int)OVERLAY_POS_X;
                     int ly = pt.y - (int)OVERLAY_POS_Y;
-                    if (lx >= (int)m_lastHeaderPillX0 && lx < (int)m_lastHeaderPillX1 && ly >= 4 && ly < 28) {
+                    if (ly >= 34 && ly < 58) {
+                        int mClick = -1;
+                        if      (lx >=  82 && lx < 148) mClick = MODE_DFG;
+                        else if (lx >= 154 && lx < 208) mClick = 2;
+                        else if (lx >= 214 && lx < 268) mClick = 3;
+                        else if (lx >= 274 && lx < 328) mClick = 4;
+                        else if (lx >= 334 && lx < 388) mClick = 5;
+                        else if (lx >= 394 && lx < 448) mClick = 6;
+                        if (mClick >= 0) {
+                            commitTyping(changed);
+                            m_selectedRow = 0;
+                            if (cfg.selectedMode != mClick) { cfg.selectedMode = mClick; changed = true; }
+                        }
+                    } else if (isRdna2 && ly >= 114 && ly < 138) {
+                        int rClick = -1;
+                        if      (lx >=  82 && lx < 160) rClick = 0;
+                        else if (lx >= 166 && lx < 232) rClick = 1;
+                        else if (lx >= 238 && lx < 304) rClick = 2;
+                        if (rClick >= 0) {
+                            commitTyping(changed);
+                            m_selectedRow = 3;
+                            applyRdna2Opt(rClick);
+                        }
+                    } else if (isRdna2 && lx >= (int)m_lastHeaderPillX0 && lx < (int)m_lastHeaderPillX1 && ly >= 4 && ly < 28) {
                         commitTyping(changed);
-                        m_selectedRow = 4;
-                        clickedHeaderPill = true;
+                        m_selectedRow = 3;
                     }
                 }
             }
@@ -723,47 +763,26 @@ public:
                         }
                     }
                 }
-            } else if (m_selectedRow == 3) {
-                // Row 3: COLLECT LOG [ENTER] (no-op when Telemetry=0)
+            } else if (isRdna2 && m_selectedRow == 3) {
+                // Row 3 (RDNA 2 ONLY): Dedicated live Neural Resolution switcher: [100%] (BALANCED) / [75%] (FAST) / [50%] (FAST MAX)
+                const int curEffPct = (cfg.neuralScale == 50 || cfg.neuralScale == 75) ? cfg.neuralScale : autoFastPct;
+                const int curOpt = (cfg.rdna2Int8 == 3) ? ((curEffPct == 50) ? 2 : 1)
+                                 : ((cfg.rdna2Int8 == 2) ? 0 : -1);
+                if (trigLeft) {
+                    applyRdna2Opt((curOpt < 0) ? 0 : (curOpt + 2) % 3);
+                } else if (trigRight || trigEnter || trigSpace) {
+                    applyRdna2Opt((curOpt < 0) ? 0 : (curOpt + 1) % 3);
+                } else if (pressedDigit == 1) {
+                    applyRdna2Opt(0);
+                } else if (pressedDigit == 2) {
+                    applyRdna2Opt(1);
+                } else if (pressedDigit == 3) {
+                    applyRdna2Opt(2);
+                }
+            } else if (m_selectedRow == (isRdna2 ? 4 : 3)) {
+                // COLLECT LOG [ENTER] (no-op when Telemetry=0)
                 if (telemetryEnabled && (trigEnter || trigSpace)) {
                     if (outCollectLog) *outCollectLog = true;
-                }
-            } else if (m_selectedRow == 4) {
-                // Row 4: Top-right Profile Button (RDNA 2: NATIVE / QUALITY / BALANCED / FAST [75%/50%]; RDNA 3/4: NATIVE info)
-                if (clickedHeaderPill || trigEnter || trigSpace || trigRight || trigLeft) {
-                    const uint64_t nowMs = GetTickCount64();
-                    m_archInfoUntilTick = nowMs + 4200ULL;
-                    if (isRdna2) {
-                        const int curEffPct = (cfg.neuralScale == 50 || cfg.neuralScale == 75) ? cfg.neuralScale : autoFastPct;
-                        if (clickedHeaderPill) {
-                            if (cfg.rdna2Int8 == 3) {
-                                if (curEffPct == autoFastPct) {
-                                    cfg.neuralScale = (autoFastPct == 75) ? 50 : 75;
-                                } else {
-                                    cfg.rdna2Int8 = 0;
-                                    cfg.neuralScale = 0;
-                                }
-                            } else {
-                                cfg.rdna2Int8 = (cfg.rdna2Int8 + 1) % 4;
-                                if (cfg.rdna2Int8 != 3) cfg.neuralScale = 0;
-                            }
-                        } else if (trigLeft || trigRight) {
-                            int delta = trigLeft ? 3 : 1;
-                            cfg.rdna2Int8 = (cfg.rdna2Int8 + delta) % 4;
-                            if (cfg.rdna2Int8 != 3) cfg.neuralScale = 0;
-                        } else {
-                            // Enter / Space: when on FAST, toggle 75% <-> 50%; otherwise advance profile
-                            if (cfg.rdna2Int8 == 3) {
-                                cfg.neuralScale = (curEffPct == 75) ? 50 : 75;
-                            } else {
-                                cfg.rdna2Int8 = (cfg.rdna2Int8 + 1) % 4;
-                                if (cfg.rdna2Int8 != 3) cfg.neuralScale = 0;
-                            }
-                        }
-                        changed = true;
-                        m_restartToastUntilTick = nowMs + 2800ULL;
-                        m_toastUntilTick = std::max(m_toastUntilTick, m_restartToastUntilTick);
-                    }
                 }
             }
         }
@@ -827,20 +846,18 @@ public:
         const bool showLiveProfToast = !showLogToast && isRdna2 && (nowTick < m_restartToastUntilTick);
         const bool compact = !m_menuOpen;
         const UINT pw = compact ? ((showLogToast || showLiveProfToast) ? 448u : 368u) : OVERLAY_MAX_W;
-        const UINT ph = compact ? 32u : OVERLAY_MAX_H;
+        const UINT ph = compact ? 32u : (isRdna2 ? 306u : 280u);
 
+        const uint32_t rdna2Opt = isRdna2
+            ? ((selInt8 == 2) ? 0u : ((selInt8 == 3) ? ((effScalePct == 50) ? 2u : 1u) : 3u))
+            : 3u;
         const char* profShort = isRdna2
-            ? ((selInt8 == 3) ? ((effScalePct == 50) ? "FAST 50" : "FAST 75")
-                              : ((selInt8 == 2) ? "BALANCED" : ((selInt8 == 1) ? "QUALITY" : "NATIVE")))
-            : "NATIVE";
-        const char* profTech =
-            (backendArchGen == 4) ? "NATIVE (RDNA4 FP8)" :
-            (backendArchGen == 3) ? "NATIVE (RDNA3 FP16)" :
-            isRdna2 ? ((selInt8 == 3) ? ((effScalePct == 50) ? "FAST (50% INT8)" : "FAST (75% INT8)") :
-                       (selInt8 == 2) ? "BALANCED (INT8 HYB)" :
-                       (selInt8 == 1) ? "QUALITY (INT8 DYN)" :
-                                        "NATIVE (SW-WMMA)") :
-                      "NATIVE";
+            ? ((rdna2Opt == 0u) ? "100% BAL"
+             : ((rdna2Opt == 1u) ? "75% FAST"
+             : ((rdna2Opt == 2u) ? "50% FAST"
+             : ((selInt8 == 1) ? "INI:QLT" : "INI:NAT"))))
+            : ((backendArchGen == 4) ? "RDNA4 FP8"
+             : ((backendArchGen == 3) ? "RDNA3 FP16" : "NATIVE"));
 
         const int effHz = (cfg.vrrMode == VRR_AUTO) ? (detectedMonHz > 0 ? detectedMonHz : 144) : cfg.vrrManualHz;
         const int vrrOutInt = (cfg.vrrMode == VRR_OFF) ? 0 : (int)std::lround((double)effHz * 0.965);
@@ -851,7 +868,7 @@ public:
         cb.selectedMode = (uint32_t)cfg.selectedMode;
         cb.compactMode = compact ? 1u : 0u;
         cb.transferMode = detectTransferMode(bbDesc.Format);
-        cb.numRows = compact ? 1u : 11u;
+        cb.numRows = compact ? 1u : (isRdna2 ? 12u : 11u);
         cb.selectedRow = (uint32_t)m_selectedRow;
         cb.activeMult = (uint32_t)activeMult;
         cb.telemetryEnabled = telemetryEnabled ? 1u : 0u;
@@ -866,7 +883,7 @@ public:
                     snprintf(line, sizeof(line), "LOG FAILED");
                 }
             } else if (showLiveProfToast) {
-                snprintf(line, sizeof(line), "PROFILE: %s (LIVE)", profShort);
+                snprintf(line, sizeof(line), "RDNA2 RES: %s (LIVE)", profShort);
             } else if (benchRec) {
                 int sec = (int)benchSec;
                 if (fgActive) {
@@ -886,16 +903,10 @@ public:
             }
             writeRow(cb, 0, line);
         } else {
-            // Row 0: Left title + right-aligned interactive profile button
-            const bool showTech = (m_selectedRow == 4) || (nowTick < m_archInfoUntilTick);
+            // Row 0: Left title + right-aligned architecture/status badge
             char hdrBtn[32];
-            if (showTech) {
-                snprintf(hdrBtn, sizeof(hdrBtn), "%s", profTech);
-            } else if (pendingRestart) {
-                snprintf(hdrBtn, sizeof(hdrBtn), "%s*", profShort);
-            } else {
-                snprintf(hdrBtn, sizeof(hdrBtn), "%s", profShort);
-            }
+            if (isRdna2) snprintf(hdrBtn, sizeof(hdrBtn), "RDNA2 %s", profShort);
+            else         snprintf(hdrBtn, sizeof(hdrBtn), "%s", profShort);
             char hdrLine[81];
             memset(hdrLine, ' ', 80);
             hdrLine[80] = '\0';
@@ -907,16 +918,13 @@ public:
             memcpy(hdrLine + bcol, hdrBtn, cpy);
             writeRow(cb, 0, hdrLine);
 
-            // Compute exact pill pixel bounds around right-aligned header button (startX=14, pitch=12, symmetric 12px margin)
             uint32_t pillX0 = 14u + (uint32_t)bcol * 12u - 6u;
             uint32_t pillX1 = 500u;
             cb.headerPillX0 = pillX0;
             cb.headerPillX1 = pillX1;
             cb.headerPillFlags =
-                ((m_selectedRow == 4) ? 1u : 0u) |
-                (pendingRestart       ? 2u : 0u) |
-                (isRdna2              ? 4u : 0u) |
-                (showTech             ? 8u : 0u);
+                (isRdna2 ? 4u : 0u) |
+                ((rdna2Opt & 3u) << 5u);
             m_lastHeaderPillX0 = pillX0;
             m_lastHeaderPillX1 = pillX1;
             writeRow(cb, 1, "MODE: [DFG] [2X] [3X] [4X] [5X] [6X]");
@@ -946,59 +954,58 @@ public:
             }
             writeRow(cb, 3, line);
 
+            // Row 4 (RDNA 2 ONLY): Always-visible glowing [100%] [75%] [50%] Neural Resolution switcher!
+            uint32_t rOff = 0u;
+            if (isRdna2) {
+                const char* rTag = (rdna2Opt == 0u) ? "BALANCED"
+                                 : ((rdna2Opt == 1u) ? "FAST 75%"
+                                 : ((rdna2Opt == 2u) ? "FAST 50%"
+                                 : ((selInt8 == 1) ? "INI:QLT" : "INI:NAT")));
+                snprintf(line, sizeof(line), "RES : [100%%] [75%%] [50%%]  %s", rTag);
+                writeRow(cb, 4, line);
+                rOff = 1u;
+            }
+
             const int dispMonHz = detectedMonHz > 0 ? detectedMonHz : effHz;
             if (fgActive) {
                 snprintf(line, sizeof(line), "BASE: %5.1f FPS   |  %5.1f MS", baseFps, baseMs);
-                writeRow(cb, 4, line);
+                writeRow(cb, 4u + rOff, line);
                 snprintf(line, sizeof(line), "OUT : %5.1f FPS   |  %5.1f MS  [%dX]", outFps, outMs, activeMult);
-                writeRow(cb, 5, line);
+                writeRow(cb, 5u + rOff, line);
                 snprintf(line, sizeof(line), "JIT : %5.2f MS    |  GPU : %3.0f%%", jitterMs, gpuUtilPct);
-                writeRow(cb, 6, line);
+                writeRow(cb, 6u + rOff, line);
                 if (mlfgGpuMs > 0.05f) {
                     snprintf(line, sizeof(line), "MLFG: %5.2f MS    |  MON : %3d HZ", mlfgGpuMs, dispMonHz);
                 } else {
                     snprintf(line, sizeof(line), "MLFG:   --  MS    |  MON : %3d HZ", dispMonHz);
                 }
-                writeRow(cb, 7, line);
+                writeRow(cb, 7u + rOff, line);
             } else {
                 snprintf(line, sizeof(line), "STAT: FG OFF      |  %5.1f FPS", baseFps);
-                writeRow(cb, 4, line);
+                writeRow(cb, 4u + rOff, line);
                 if (cfg.selectedMode == MODE_DFG) {
                     snprintf(line, sizeof(line), "NEXT: DFG AUTO    |  %3d FPS", cfg.dfgAuto ? vrrOutInt : cfg.dfgTargetFps);
                 } else {
                     snprintf(line, sizeof(line), "NEXT: FIXED %dX    |  FRAME GEN", cfg.selectedMode);
                 }
-                writeRow(cb, 5, line);
+                writeRow(cb, 5u + rOff, line);
                 snprintf(line, sizeof(line), "GPU : %3.0f%%        |  MON : %3d HZ", gpuUtilPct, dispMonHz);
-                writeRow(cb, 6, line);
+                writeRow(cb, 6u + rOff, line);
                 if (benchRec) {
                     int sec = (int)benchSec;
                     snprintf(line, sizeof(line), "REC : %02d:%02d LIVE  |  [F7] SAVE", sec / 60, sec % 60);
                 } else {
                     snprintf(line, sizeof(line), "REC : [F7] BENCH  |  CSV EXPORT");
                 }
-                writeRow(cb, 7, line);
+                writeRow(cb, 7u + rOff, line);
             }
 
-            if (pendingRestart) {
-                snprintf(line, sizeof(line), "! RESTART GAME TO APPLY: %s !", profTech);
-                writeRow(cb, 8, line);
-            } else if (m_selectedRow == 4) {
-                if (isRdna2) {
-                    if (selInt8 == 3) {
-                        writeRow(cb, 8, (effScalePct == 50)
-                            ? "[L/R] PROFILE  [ENTER/SPACE] SCALE: 75% / <50%>"
-                            : "[L/R] PROFILE  [ENTER/SPACE] SCALE: <75%> / 50%");
-                    } else {
-                        writeRow(cb, 8, "[ENTER/L/R] PROFILE: NATIVE / QUALITY / BALANCED / FAST");
-                    }
-                } else {
-                    writeRow(cb, 8, "NATIVE HARDWARE PROFILE ACTIVE (NO QUANTIZATION)");
-                }
+            if (isRdna2 && m_selectedRow == 3) {
+                writeRow(cb, 8u + rOff, "[L/R/1-3] RDNA2 LIVE: [100%] BALANCED  [75%] FAST  [50%] MAX");
             } else {
-                writeRow(cb, 8, "[UP/DN] ROW  [SPACE] AUTO/OFF/MAN  [L/R] ADJUST");
+                writeRow(cb, 8u + rOff, "[UP/DN] ROW  [SPACE] AUTO/OFF/MAN  [L/R] ADJUST");
             }
-            writeRow(cb, 9, "[1-6] MODE   [F7] BENCH REC/CSV   [SHIFT] STEP");
+            writeRow(cb, 9u + rOff, "[1-6] MODE   [F7] BENCH REC/CSV   [SHIFT] STEP");
             {
                 char bot[96];
                 memset(bot, ' ', 80);
@@ -1021,7 +1028,7 @@ public:
                 size_t rcol = (rlen < 80u && (80u - rlen) >= 50u) ? (80u - rlen) : 50u;
                 size_t cpy  = std::min<size_t>(rlen, 80u - rcol);
                 memcpy(bot + rcol, rightBuf, cpy);
-                writeRow(cb, 10, bot);
+                writeRow(cb, 10u + rOff, bot);
             }
         }
 
@@ -1107,7 +1114,7 @@ private:
         return 0u;
     }
     static void writeRow(OverlayCB& cb, uint32_t row, const char* s) {
-        if (row >= 11u || !s) return;
+        if (row >= 12u || !s) return;
         uint8_t* dst = (uint8_t*)cb.textPacked + row * 80u;
         for (uint32_t i = 0; i < 80u && s[i] != '\0'; i++) {
             char c = s[i];
